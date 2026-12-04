@@ -2,8 +2,35 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+
+
+def tree_distance(mod_a: str, mod_b: str) -> int:
+    """Compute structural hierarchy distance between two module identifiers."""
+    if mod_a == mod_b:
+        return 0
+    parts_a = [p for p in re.split(r"[/::.]+", mod_a) if p]
+    parts_b = [p for p in re.split(r"[/::.]+", mod_b) if p]
+    common = 0
+    for a, b in zip(parts_a, parts_b):
+        if a == b:
+            common += 1
+        else:
+            break
+    return max(1, (len(parts_a) - common) + (len(parts_b) - common))
+
+
+@dataclass(frozen=True)
+class ModuleGitStats:
+    """Git commit activity stats for a single module."""
+
+    commits: int = 0
+    churn_lines: int = 0
+    authors: int = 0
+    bus_factor_risk: bool = False
+    volatility: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -145,6 +172,16 @@ class TemporalCoupling:
 
 
 @dataclass(frozen=True)
+class GitAnalysis:
+    """Aggregated Git behavioral history output."""
+
+    available: bool
+    commits_analyzed: int
+    module_stats: Dict[str, ModuleGitStats]
+    temporal_couplings: Tuple[TemporalCoupling, ...]
+
+
+@dataclass(frozen=True)
 class WhatIfCut:
     """Simulated architectural gain from breaking a specific feedback edge."""
 
@@ -162,6 +199,20 @@ class WhatIfCut:
     upper_edges_before: int
     upper_edges_after: int
     suggested_pattern: str
+
+
+@dataclass(frozen=True)
+class ZeroCyclePlan:
+    """Greedy sequential minimal cut set that drives SCCs down to 0 (strict lower-triangular DAG)."""
+
+    steps: Tuple[WhatIfCut, ...]
+    initial_cyclic_modules: int
+    final_cyclic_modules: int
+    initial_sccs: int
+    final_sccs: int
+    initial_propagation_cost: float
+    final_propagation_cost: float
+    reaches_zero_cycles: bool
 
 
 @dataclass(frozen=True)
@@ -247,6 +298,7 @@ class ScanResult:
     smells: Tuple[CodeSmell, ...]
     what_if_cuts: Tuple[WhatIfCut, ...]
     actions: Tuple[RefactoringAction, ...]
+    zero_cycle_plan: Optional[ZeroCyclePlan] = None
     external_findings: Tuple[ExternalFinding, ...] = ()
     suppressed_action_ids: Tuple[str, ...] = ()
 
