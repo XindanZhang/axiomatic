@@ -10,9 +10,9 @@ from axiomatic.allowlist import filter_actions_with_allowlist, load_allowlist
 from axiomatic.deslop_bridge import run_deslop_bridge
 from axiomatic.dsm import evaluate_dsm
 from axiomatic.extractors import scan_repository
-from axiomatic.git_history import GitAnalysis, analyze_git_history
-from axiomatic.models import CodeSmell, ExternalFinding, ScanResult
-from axiomatic.optimizer import build_optimization_playbook, simulate_what_if_cuts
+from axiomatic.git_history import analyze_git_history
+from axiomatic.models import CodeSmell, ExternalFinding, GitAnalysis, ScanResult
+from axiomatic.optimizer import build_optimization_playbook, compute_zero_cycle_plan, simulate_what_if_cuts
 
 
 def run_full_scan(
@@ -27,6 +27,7 @@ def run_full_scan(
     since_days: Optional[int] = None,
     with_deslop: str = "auto",  # 'auto' | 'on' | 'off'
     allowlist_path: Optional[Path] = None,
+    use_cache: bool = True,
 ) -> ScanResult:
     """Execute the complete deterministic 5-Axis architectural scan."""
     root = repo_root.resolve()
@@ -38,6 +39,7 @@ def run_full_scan(
         languages=languages,
         include_tests=include_tests,
         exclude_patterns=exclude_patterns,
+        use_cache=use_cache,
     )
 
     file_to_module = {sf.rel_path: sf.module_id for sf in source_files}
@@ -75,6 +77,7 @@ def run_full_scan(
             )
 
     what_if_cuts = simulate_what_if_cuts(eval_res)
+    zero_cycle_plan = compute_zero_cycle_plan(eval_res)
     actions = build_optimization_playbook(
         eval_res=eval_res,
         temporal_couplings=git_analysis.temporal_couplings,
@@ -104,6 +107,7 @@ def run_full_scan(
         smells=tuple(all_smells),
         what_if_cuts=what_if_cuts,
         actions=actions,
+        zero_cycle_plan=zero_cycle_plan,
         external_findings=tuple(ext_findings),
         suppressed_action_ids=suppressed,
     )

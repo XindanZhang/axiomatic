@@ -218,6 +218,11 @@ def render_html_dashboard(
   </section>
 
   <section class="view" id="view-playbook">
+    <div class="card" id="roadmap-card" style="display:none;">
+      <h2>Zero-Cycle Minimal Cut Roadmap (Multi-Step Sequence)</h2>
+      <p class="hint" id="roadmap-summary"></p>
+      <div id="roadmap-list"></div>
+    </div>
     <div class="card" id="whatif-card" style="display:none;">
       <h2>What-If Highest-Leverage Cycle Cuts (Simulated)</h2>
       <p class="hint">Simulated exact impact on Propagation Cost and Strongly Connected Components from removing each feedback edge.</p>
@@ -409,7 +414,24 @@ document.getElementById('chk-cycles-only').addEventListener('change', renderDSM)
 document.getElementById('dsm-filter').addEventListener('input', renderDSM);
 renderDSM();
 
-// Playbook & What-If
+// Playbook, Zero-Cycle Roadmap & What-If
+if (scan.zero_cycle_plan && scan.zero_cycle_plan.steps && scan.zero_cycle_plan.steps.length) {{
+  const plan = scan.zero_cycle_plan;
+  document.getElementById('roadmap-card').style.display = 'block';
+  document.getElementById('roadmap-summary').innerHTML =
+    `${{plan.reaches_zero_cycles ? '<strong style="color:var(--green)">Reaches 0 cycles (Lower-Triangular DAG)</strong>' : '<strong>Partial reduction</strong>'}} in <strong>${{plan.steps.length}}</strong> sequential cut(s): ` +
+    `SCCs ${{plan.initial_sccs}} → <strong>${{plan.final_sccs}}</strong> · ` +
+    `Cyclic Modules ${{plan.initial_cyclic_modules}} → <strong>${{plan.final_cyclic_modules}}</strong> · ` +
+    `Propagation Cost ${{(plan.initial_propagation_cost*100).toFixed(1)}}% → <strong style="color:var(--green)">${{(plan.final_propagation_cost*100).toFixed(1)}}%</strong>`;
+  document.getElementById('roadmap-list').innerHTML = plan.steps.map((c, i) => `
+    <div class="action-card critical">
+      <h3>Step ${{i+1}}: Break <code>${{esc(c.edge_source)}} → ${{esc(c.edge_target)}}</code> (${{c.edge_weight}} site(s))</h3>
+      <div class="meta">SCCs: ${{c.sccs_before}} → ${{c.sccs_after}} · Cyclic Modules: ${{c.modules_in_cycles_before}} → ${{c.modules_in_cycles_after}} · Propagation Cost: ${{(c.propagation_cost_before*100).toFixed(1)}}% → <strong style="color:var(--green)">${{(c.propagation_cost_after*100).toFixed(1)}}%</strong></div>
+      <div class="how">${{esc(c.suggested_pattern)}}</div>
+      <ul class="ev-list">${{c.evidences.map(ev => `<li>${{esc(ev.source_file)}}:${{ev.line}} → ${{esc(ev.target_file)}} (<code>${{esc(ev.raw_import)}}</code>)</li>`).join('')}}</ul>
+    </div>
+  `).join('');
+}}
 if (scan.what_if_cuts && scan.what_if_cuts.length) {{
   document.getElementById('whatif-card').style.display = 'block';
   document.getElementById('whatif-list').innerHTML = scan.what_if_cuts.map((c, i) => `

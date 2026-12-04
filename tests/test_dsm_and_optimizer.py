@@ -17,9 +17,12 @@ from axiomatic.dsm import (
     compute_visibility_matrix,
     evaluate_dsm,
 )
-from axiomatic.git_history import GitAnalysis
-from axiomatic.models import DependencyEdge, DependencyEvidence, SourceFile
-from axiomatic.optimizer import build_optimization_playbook, simulate_what_if_cuts
+from axiomatic.models import DependencyEdge, DependencyEvidence, GitAnalysis, SourceFile
+from axiomatic.optimizer import (
+    build_optimization_playbook,
+    compute_zero_cycle_plan,
+    simulate_what_if_cuts,
+)
 
 
 def _sf(mod: str, loc: int = 100, pub: int = 4, priv: int = 6, abst: int = 1, conc: int = 4, cc: int = 10) -> SourceFile:
@@ -185,6 +188,39 @@ class TestDsmAndOptimizer(unittest.TestCase):
             {"summary": {"health_score": 78, "grade": "B", "matrix_classification": "COUPLED", "propagation_cost": 0.35, "upper_triangle_edges": 1, "scc_count": 1, "modules_in_cycles": 2, "sdp_violations": 0, "hidden_temporal_couplings": 0, "shallow_modules": 0}, "actions": []},
         )
         self.assertEqual(d.verdict, "REGRESSED")
+
+    def test_zero_cycle_multi_cut_roadmap_reaches_zero_cycles(self) -> None:
+        # Two independent SCCs: a <-> b and a 4-node coupled block c -> d -> e -> f -> c plus chord d -> f, f -> d
+        sfs = [_sf(x) for x in ("a", "b", "c", "d", "e", "f")]
+        edges = [
+            _edge("a", "b", 1),
+            _edge("b", "a", 3),
+            _edge("c", "d", 3),
+            _edge("d", "e", 3),
+            _edge("e", "f", 3),
+            _edge("f", "c", 1),
+            _edge("f", "d", 1),
+        ]
+        ev = evaluate_dsm(sfs, edges, "file", GitAnalysis(False, 0, {}, ()))
+        self.assertEqual(ev.summary.scc_count, 2)
+        self.assertEqual(ev.summary.modules_in_cycles, 6)
+
+        plan = compute_zero_cycle_plan(ev)
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertTrue(plan.reaches_zero_cycles)
+        self.assertEqual(plan.initial_sccs, 2)
+        self.assertEqual(plan.final_sccs, 0)
+        self.assertEqual(plan.final_cyclic_modules, 0)
+        self.assertLessEqual(len(plan.steps), 3)
+
+        # Actually removing all roadmap edges MUST produce a strictly lower-triangular DAG!
+        cut_pairs = {(st.edge_source, st.edge_target) for st in plan.steps}
+        remaining = [e for e in edges if (e.source, e.target) not in cut_pairs]
+        ev_after = evaluate_dsm(sfs, remaining, "file", GitAnalysis(False, 0, {}, ()))
+        self.assertEqual(ev_after.summary.matrix_classification, "DECOUPLED")
+        self.assertEqual(ev_after.summary.scc_count, 0)
+        self.assertEqual(ev_after.summary.upper_triangle_edges, 0)
 
 
 if __name__ == "__main__":

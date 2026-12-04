@@ -119,6 +119,90 @@ def render_dsm_ascii(
     return lines
 
 
+def _render_cut_sections(result: ScanResult, c: _Palette) -> List[str]:
+    out: List[str] = []
+    plan = result.zero_cycle_plan
+    if plan and plan.steps:
+        status_tag = (
+            f"{c.bold}{c.green}REACHES 0 CYCLES (DECOUPLED DAG){c.reset}"
+            if plan.reaches_zero_cycles
+            else f"{c.yellow}reduces SCCs {plan.initial_sccs}->{plan.final_sccs}{c.reset}"
+        )
+        out.append(
+            f"{c.bold}Zero-Cycle Minimal Cut Roadmap ({len(plan.steps)} sequential cut(s)){c.reset} — {status_tag}"
+        )
+        out.append(
+            f"  Trajectory: SCCs {plan.initial_sccs} -> {c.green}{plan.final_sccs}{c.reset} · "
+            f"Cyclic mods {plan.initial_cyclic_modules} -> {c.green}{plan.final_cyclic_modules}{c.reset} · "
+            f"Propagation Cost {plan.initial_propagation_cost:.1%} -> {c.green}{plan.final_propagation_cost:.1%}{c.reset}"
+        )
+        for idx, step in enumerate(plan.steps, 1):
+            out.append(
+                f"  {c.cyan}Step {idx}{c.reset} Break {c.bold}{step.edge_source} -> {step.edge_target}{c.reset} "
+                f"({step.edge_weight} site(s))  "
+                f"{c.dim}[SCCs {step.sccs_before}->{step.sccs_after}, "
+                f"Cyclic {step.modules_in_cycles_before}->{step.modules_in_cycles_after}, "
+                f"PC {step.propagation_cost_before:.1%}->{step.propagation_cost_after:.1%}]{c.reset}"
+            )
+            if step.evidences:
+                ev = step.evidences[0]
+                out.append(f"         {c.dim}at {ev.source_file}:{ev.line} (`{ev.raw_import}`){c.reset}")
+        out.append("")
+
+    if result.what_if_cuts:
+        out.append(f"{c.bold}What-If Highest-Leverage Cycle Cuts (Simulated){c.reset}")
+        for idx, cut in enumerate(result.what_if_cuts[:5], 1):
+            out.append(
+                f"  {c.cyan}#{idx}{c.reset} Cut {c.bold}{cut.edge_source} -> {cut.edge_target}{c.reset} "
+                f"({cut.edge_weight} site(s)): "
+                f"PC {cut.propagation_cost_before:.1%} -> {c.green}{cut.propagation_cost_after:.1%}{c.reset} "
+                f"({-cut.propagation_cost_delta:+.1%}), "
+                f"Cyclic mods {cut.modules_in_cycles_before}->{cut.modules_in_cycles_after}, "
+                f"SCCs {cut.sccs_before}->{cut.sccs_after}, "
+                f"Upper {cut.upper_edges_before}->{cut.upper_edges_after}"
+            )
+            for ev in cut.evidences[:2]:
+                out.append(f"       {c.dim}at {ev.source_file}:{ev.line} (`{ev.raw_import}`){c.reset}")
+        out.append("")
+    return out
+
+
+def _render_hotspots_and_playbook(result: ScanResult, c: _Palette, max_actions: int) -> List[str]:
+    out: List[str] = []
+    top_mods = sorted(result.modules.values(), key=lambda m: -m.pain_score)[:8]
+    if top_mods:
+        out.append(f"{c.bold}Top Modules by Khononov-Tornhill Pain Score{c.reset}")
+        out.append(
+            f"  {c.dim}{'Module':<28} {'Pain':>6} {'Role':<10} {'Ca/Ce':>7} {'Blast':>5} {'I':>5} {'CC':>5} {'Commits':>7} {'LOC':>6}{c.reset}"
+        )
+        for mm in top_mods:
+            name = mm.module_id if len(mm.module_id) <= 28 else "..." + mm.module_id[-25:]
+            p_col = c.bright_red if mm.pain_score >= 16 else (c.yellow if mm.pain_score >= 10 else c.dim)
+            out.append(
+                f"  {name:<28} {p_col}{mm.pain_score:6.1f}{c.reset} {mm.role:<10} "
+                f"{mm.fan_in:>3}/{mm.fan_out:<3} {mm.transitive_dependents:>5} {mm.instability:5.2f} "
+                f"{mm.cyclomatic_complexity:>5} {mm.commits:>7} {mm.loc:>6}"
+            )
+        out.append("")
+
+    if result.actions:
+        out.append(f"{c.bold}Prioritized First-Principles Optimization Playbook ({len(result.actions)} action(s)){c.reset}")
+        for act in result.actions[:max_actions]:
+            out.append(
+                f"  {c.bold}P{act.priority}{c.reset} {_sev_badge(act.severity, c)} "
+                f"{c.bold}{act.title}{c.reset} {c.dim}[{act.axis} · impact={act.impact_score}]{c.reset}"
+            )
+            out.append(f"     Why: {act.why}")
+            out.append(f"     How: {c.cyan}{act.how}{c.reset}")
+            for ev in act.evidence[:3]:
+                out.append(f"     {c.dim}--> {ev}{c.reset}")
+        if len(result.actions) > max_actions:
+            out.append(f"  {c.dim}... and {len(result.actions) - max_actions} more action(s) (use --json-out or HTML report){c.reset}")
+    else:
+        out.append(f"{c.bold}{c.green}Clean! Zero high-priority architectural optimization actions remaining.{c.reset}")
+    return out
+
+
 def render_scan_terminal(
     result: ScanResult,
     color: bool = True,
@@ -194,62 +278,12 @@ def render_scan_terminal(
         )
     out.append("")
 
-    # ASCII Matrix
     if show_matrix and result.ordered_modules:
         out.extend(render_dsm_ascii(result, c))
         out.append("")
 
-    # What-If Edge Cut Simulation
-    if result.what_if_cuts:
-        out.append(f"{c.bold}What-If Highest-Leverage Cycle Cuts (Simulated){c.reset}")
-        for idx, cut in enumerate(result.what_if_cuts[:5], 1):
-            out.append(
-                f"  {c.cyan}#{idx}{c.reset} Cut {c.bold}{cut.edge_source} -> {cut.edge_target}{c.reset} "
-                f"({cut.edge_weight} site(s)): "
-                f"PC {cut.propagation_cost_before:.1%} -> {c.green}{cut.propagation_cost_after:.1%}{c.reset} "
-                f"({-cut.propagation_cost_delta:+.1%}), "
-                f"Cyclic mods {cut.modules_in_cycles_before}->{cut.modules_in_cycles_after}, "
-                f"SCCs {cut.sccs_before}->{cut.sccs_after}, "
-                f"Upper {cut.upper_edges_before}->{cut.upper_edges_after}"
-            )
-            for ev in cut.evidences[:2]:
-                out.append(f"       {c.dim}at {ev.source_file}:{ev.line} (`{ev.raw_import}`){c.reset}")
-        out.append("")
-
-    # Top Pain Hotspots table
-    top_mods = sorted(result.modules.values(), key=lambda m: -m.pain_score)[:8]
-    if top_mods:
-        out.append(f"{c.bold}Top Modules by Khononov-Tornhill Pain Score{c.reset}")
-        out.append(
-            f"  {c.dim}{'Module':<28} {'Pain':>6} {'Role':<10} {'Ca/Ce':>7} {'Blast':>5} {'I':>5} {'CC':>5} {'Commits':>7} {'LOC':>6}{c.reset}"
-        )
-        for mm in top_mods:
-            name = mm.module_id if len(mm.module_id) <= 28 else "..." + mm.module_id[-25:]
-            p_col = c.bright_red if mm.pain_score >= 16 else (c.yellow if mm.pain_score >= 10 else c.dim)
-            out.append(
-                f"  {name:<28} {p_col}{mm.pain_score:6.1f}{c.reset} {mm.role:<10} "
-                f"{mm.fan_in:>3}/{mm.fan_out:<3} {mm.transitive_dependents:>5} {mm.instability:5.2f} "
-                f"{mm.cyclomatic_complexity:>5} {mm.commits:>7} {mm.loc:>6}"
-            )
-        out.append("")
-
-    # Prioritized Optimization Playbook
-    if result.actions:
-        out.append(f"{c.bold}Prioritized First-Principles Optimization Playbook ({len(result.actions)} action(s)){c.reset}")
-        for act in result.actions[:max_actions]:
-            out.append(
-                f"  {c.bold}P{act.priority}{c.reset} {_sev_badge(act.severity, c)} "
-                f"{c.bold}{act.title}{c.reset} {c.dim}[{act.axis} · impact={act.impact_score}]{c.reset}"
-            )
-            out.append(f"     Why: {act.why}")
-            out.append(f"     How: {c.cyan}{act.how}{c.reset}")
-            for ev in act.evidence[:3]:
-                out.append(f"     {c.dim}--> {ev}{c.reset}")
-        if len(result.actions) > max_actions:
-            out.append(f"  {c.dim}... and {len(result.actions) - max_actions} more action(s) (use --json-out or HTML report){c.reset}")
-    else:
-        out.append(f"{c.bold}{c.green}Clean! Zero high-priority architectural optimization actions remaining.{c.reset}")
-
+    out.extend(_render_cut_sections(result, c))
+    out.extend(_render_hotspots_and_playbook(result, c, max_actions))
     return "\n".join(out)
 
 

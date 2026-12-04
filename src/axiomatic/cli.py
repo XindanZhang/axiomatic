@@ -53,6 +53,7 @@ def _add_scan_args(p: argparse.ArgumentParser) -> None:
         help="Additional glob pattern(s) to exclude (repeatable)",
     )
     p.add_argument("--no-git", action="store_true", help="Skip Git history hotspot/temporal mining")
+    p.add_argument("--no-cache", action="store_true", help="Bypass incremental file extraction cache")
     p.add_argument("--max-commits", type=int, default=500, help="Max Git commits to analyze (default: 500)")
     p.add_argument("--since-days", type=int, default=None, help="Restrict Git mining to last N days")
     p.add_argument(
@@ -113,6 +114,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Filter language(s) when --repo is given (match scan/skeleton flags)",
     )
     p_ver.add_argument("--include-tests", action="store_true", help="Include test files when --repo is given")
+    p_ver.add_argument("--no-cache", action="store_true", help="Bypass incremental file extraction cache")
     p_ver.add_argument(
         "--exclude",
         action="append",
@@ -150,66 +152,61 @@ def _write_text_safe(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-    use_color = sys.stdout.isatty() and not getattr(args, "no_color", False)
+def _cmd_init_agents(args: argparse.Namespace) -> int:
+    if args.append is not None:
+        existing = args.append.read_text(encoding="utf-8") if args.append.is_file() else ""
+        sep = "\n\n" if existing and not existing.endswith("\n\n") else ""
+        _write_text_safe(args.append, existing + sep + AGENTS_MD_SNIPPET)
+        print(f"Appended axiomatic guidelines to {args.append}")
+    else:
+        print(AGENTS_MD_SNIPPET)
+    return 0
 
-    if args.command == "init-agents":
-        if args.append is not None:
-            existing = args.append.read_text(encoding="utf-8") if args.append.is_file() else ""
-            sep = "\n\n" if existing and not existing.endswith("\n\n") else ""
-            _write_text_safe(args.append, existing + sep + AGENTS_MD_SNIPPET)
-            print(f"Appended axiomatic guidelines to {args.append}")
-        else:
-            print(AGENTS_MD_SNIPPET)
-        return 0
 
-    if args.command == "diff":
-        try:
-            before_data = json.loads(args.before.read_text(encoding="utf-8"))
-            after_data = json.loads(args.after.read_text(encoding="utf-8"))
-            diff = compute_scan_diff(before_data, after_data)
-        except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError) as exc:
-            sys.stderr.write(f"axiomatic error: {exc}\n")
-            return 2
-        print(render_diff_terminal(diff, color=use_color))
-        if args.fail_on_regression and diff.verdict == "REGRESSED":
-            return 1
-        return 0
+def _cmd_diff(args: argparse.Namespace, use_color: bool) -> int:
+    try:
+        before_data = json.loads(args.before.read_text(encoding="utf-8"))
+        after_data = json.loads(args.after.read_text(encoding="utf-8"))
+        diff = compute_scan_diff(before_data, after_data)
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError) as exc:
+        sys.stderr.write(f"axiomatic error: {exc}\n")
+        return 2
+    print(render_diff_terminal(diff, color=use_color))
+    return 1 if (args.fail_on_regression and diff.verdict == "REGRESSED") else 0
 
-    if args.command == "verify":
-        try:
-            spec = load_fr_dp_spec(args.matrix_file)
-            scan_res = (
-                run_full_scan(
-                    args.repo,
-                    level=args.level,
-                    languages=args.languages,
-                    include_tests=args.include_tests,
-                    exclude_patterns=args.exclude,
-                    use_git=False,
-                    with_deslop="off",
-                )
-                if args.repo is not None
-                else None
+
+def _cmd_verify(args: argparse.Namespace, use_color: bool) -> int:
+    try:
+        spec = load_fr_dp_spec(args.matrix_file)
+        scan_res = (
+            run_full_scan(
+                args.repo,
+                level=args.level,
+                languages=args.languages,
+                include_tests=args.include_tests,
+                exclude_patterns=args.exclude,
+                use_git=False,
+                with_deslop="off",
+                use_cache=not args.no_cache,
             )
-        except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError, RuntimeError) as exc:
-            sys.stderr.write(f"axiomatic error: {exc}\n")
-            return 2
-        verdict = verify_axiomatic_design(spec, scan=scan_res)
-        print(render_axiomatic_verdict_terminal(verdict, color=use_color))
-        if args.json_out is not None:
-            _write_text_safe(
-                args.json_out,
-                json.dumps(verdict.to_dict(), indent=2, ensure_ascii=False) + "\n",
-            )
-        target = verdict.effective if verdict.effective is not None else verdict.conceptual
-        if args.fail_on_coupled and not target.is_lower_triangular:
-            return 1
-        return 0
+            if args.repo is not None
+            else None
+        )
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError, RuntimeError) as exc:
+        sys.stderr.write(f"axiomatic error: {exc}\n")
+        return 2
+    verdict = verify_axiomatic_design(spec, scan=scan_res)
+    print(render_axiomatic_verdict_terminal(verdict, color=use_color))
+    if args.json_out is not None:
+        _write_text_safe(
+            args.json_out,
+            json.dumps(verdict.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        )
+    target = verdict.effective if verdict.effective is not None else verdict.conceptual
+    return 1 if (args.fail_on_coupled and not target.is_lower_triangular) else 0
 
-    # Commands that scan a repository: scan, report, skeleton
+
+def _cmd_scan_family(args: argparse.Namespace, use_color: bool) -> int:
     try:
         result = run_full_scan(
             Path(args.path),
@@ -222,6 +219,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             since_days=args.since_days,
             with_deslop=args.with_deslop,
             allowlist_path=args.allow,
+            use_cache=not args.no_cache,
         )
     except (FileNotFoundError, RuntimeError) as exc:
         sys.stderr.write(f"axiomatic error: {exc}\n")
@@ -263,7 +261,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 0
 
-    # `scan`
     print(render_scan_terminal(result, color=use_color, show_matrix=not args.no_matrix))
     if args.json_out is not None:
         _write_text_safe(
@@ -273,12 +270,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.html_out is not None:
         _write_text_safe(args.html_out, render_html_dashboard(result))
 
-    exit_code = 0
-    if args.fail_on_coupled and result.summary.matrix_classification == "COUPLED":
-        exit_code = 1
-    if args.min_health is not None and result.summary.health_score < args.min_health:
-        exit_code = 1
-    return exit_code
+    failed = (args.fail_on_coupled and result.summary.matrix_classification == "COUPLED") or (
+        args.min_health is not None and result.summary.health_score < args.min_health
+    )
+    return 1 if failed else 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    use_color = sys.stdout.isatty() and not getattr(args, "no_color", False)
+
+    if args.command == "init-agents":
+        return _cmd_init_agents(args)
+    if args.command == "diff":
+        return _cmd_diff(args, use_color)
+    if args.command == "verify":
+        return _cmd_verify(args, use_color)
+    return _cmd_scan_family(args, use_color)
 
 
 if __name__ == "__main__":

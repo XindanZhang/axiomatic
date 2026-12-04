@@ -14,12 +14,12 @@ Asking an LLM to "analyze this repo with MIT Axiomatic Design" hallucinates depe
 | Axis | Foundational Theory | What `axiomatic` Computes Deterministically |
 |---|---|---|
 | **1. MIT Axiomatic Design** | Nam Pyo Suh (*Axiomatic Design*) | Exact `FR × DP` lower-triangularization (bipartite matching + peeling + SCC + Reangularity $R$ / Semangularity $S$) **AND** ground-truth code penetration $[A_{\text{eff}}] = \text{bool}([A]\cdot(I+D)^*)$ that exposes hidden transitive coupling |
-| **2. DSM & Propagation Cost** | MacCormack, Rusnak & Baldwin (Harvard/MIT) · Baldwin & Clark (*Design Rules*) | Multi-language `DP × DP` Design Structure Matrix, Tarjan SCC coupled blocks, exact/greedy Minimum Feedback Arc ordering, **Propagation Cost (%)**, Core-Periphery ratio, and **What-If Edge Cut Simulation** |
+| **2. DSM & Propagation Cost** | MacCormack, Rusnak & Baldwin (Harvard/MIT) · Baldwin & Clark (*Design Rules*) | Multi-language `DP × DP` Design Structure Matrix, Tarjan SCC coupled blocks, exact/greedy Minimum Feedback Arc ordering, **Propagation Cost (%)**, Core-Periphery ratio, **What-If Edge Cut Simulation**, and a **Zero-Cycle Minimal Cut Roadmap** |
 | **3. Stability & Main Sequence** | Robert C. Martin (*Clean Architecture*) | Afferent/Efferent coupling ($C_a, C_e$), Instability ($I$), Abstractness ($A$), Main Sequence Distance ($D = |A + I - 1|$), **SDP Stability Inversions**, and Khononov-weighted Zone of Pain |
 | **4. Information Hiding & Depth** | David Parnas · John Ousterhout · Meilir Page-Jones (Connascence) | Shallow / God module detection, Connascence smells (mutable globals, private/wildcard imports, positional high-arity functions, deep traversals), plus optional soft bridge to [`deslop-please`](https://github.com/deterministic-machines/deslop-please) |
 | **5. Behavioral Hotspots & Hidden Coupling** | Adam Tornhill (*CodeScene*) · Vlad Khononov (*Balancing Coupling*) · Kent Beck (*Tidy First?*) | `git log` Volatility × Complexity × Blast Radius (**Pain Score**), Bus Factor risk, and **Hidden Temporal Coupling** (modules co-changing in Git with *zero* static imports!) |
 
-Supports **Python, TypeScript, JavaScript, Go, Rust, Java, Kotlin, C#, C, C++, Swift, Ruby, and PHP** — zero external runtime dependencies (Python 3.9+ stdlib).
+Supports **Python, TypeScript, JavaScript, Go, Rust, Java, Kotlin, C#, C, C++, Swift, Ruby, and PHP** (including **pnpm/yarn/npm monorepo workspace resolution** and Rust `Cargo.toml` / `#[cfg(test)]` awareness) — zero external runtime dependencies (Python 3.9+ stdlib), parallel multi-core extraction, and an out-of-repo incremental file cache (`--no-cache` to bypass).
 
 ---
 
@@ -44,8 +44,8 @@ pip install -e .
 ```bash
 axiomatic scan /path/to/repo
 ```
-- Prints the 5-Axis Scorecard, Grade (`A+`–`F`), compact **ASCII DSM Lower-Triangular Matrix** (`●` healthy lower-tri, `▲` upper-tri pirate-ship feedback, `◆` hidden Git co-change), **What-If Highest-Leverage Cycle Cuts**, Top Pain Hotspots, and a prioritized First-Principles Optimization Playbook.
-- Add `--fail-on-coupled` or `--min-health 80` for CI quality gates.
+- Prints the 5-Axis Scorecard, Grade (`A+`–`F`), compact **ASCII DSM Lower-Triangular Matrix** (`●` healthy lower-tri, `▲` upper-tri pirate-ship feedback, `◆` hidden Git co-change), **Zero-Cycle Minimal Cut Roadmap** (ordered sequence of edge cuts driving SCCs to 0), **What-If Highest-Leverage Cycle Cuts**, Top Pain Hotspots, and a prioritized First-Principles Optimization Playbook.
+- Add `--fail-on-coupled` or `--min-health 80` for CI quality gates, or `--no-cache` to force a fresh full parse.
 - Ratchet legacy debt with `--update-allow .axiomatic.allow.json` and `--allow .axiomatic.allow.json`.
 
 ### 2. Generate a standalone Interactive HTML Dashboard
