@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "axiomatic-code"
+version = "0.1.0"
+description = "5-Axis Codebase Architecture Optimizer: MIT Axiomatic Design (FRxDP), DSM Lower-Triangularization, Propagation Cost, Martin SDP, Module Depth, and Git Behavioral Hotspots."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Axiomatic Contributors" }]
+keywords = [
+    "axiomatic-design",
+    "dsm",
+    "architecture",
+    "coupling",
+    "refactoring",
+    "linter",
+    "static-analysis",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/XindanZhang/axiomatic"
+Repository = "https://github.com/XindanZhang/axiomatic"
+Issues = "https://github.com/XindanZhang/axiomatic/issues"
+
+[project.scripts]
+axiomatic = "axiomatic.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
