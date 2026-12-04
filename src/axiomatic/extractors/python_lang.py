@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Set, Tuple
 
 from axiomatic.extractors.common import check_god_file_smell, count_lines, is_test_path
 from axiomatic.models import CodeSmell, RawImport, SourceFile

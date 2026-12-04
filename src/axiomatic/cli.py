@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Optional, Sequence
 
 from axiomatic import __version__
 from axiomatic.allowlist import compute_scan_diff, save_allowlist

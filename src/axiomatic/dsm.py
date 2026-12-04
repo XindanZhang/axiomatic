@@ -32,8 +32,6 @@ __all__ = [
     "compute_lower_triangular_ordering",
     "compute_visibility_matrix",
     "evaluate_dsm",
-    "order_scc_min_feedback",
-    "tarjan_scc",
 ]
 
 

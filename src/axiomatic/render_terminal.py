@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import List, Set, Tuple
 
 from axiomatic.allowlist import ScanDiff
 from axiomatic.models import AxiomaticVerdict, MatrixAnalysis, ScanResult

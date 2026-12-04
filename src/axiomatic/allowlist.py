@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
-from axiomatic.models import RefactoringAction, ScanResult
+from axiomatic.models import RefactoringAction
 
 
 def load_allowlist(path: Path) -> Set[str]:

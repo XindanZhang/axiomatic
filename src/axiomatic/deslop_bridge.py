@@ -28,11 +28,6 @@ _DESLOP_LANG_MAP: Dict[str, str] = {
 }
 
 
-def is_deslop_installed() -> bool:
-    """Return True if `deslop-please` binary is discoverable on PATH."""
-    return shutil.which("deslop-please") is not None
-
-
 def run_deslop_bridge(
     repo_root: Path,
     lang: Optional[str] = None,

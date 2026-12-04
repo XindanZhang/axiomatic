@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from axiomatic.models import CodeSmell, tree_distance
+from axiomatic.models import CodeSmell
 
 IGNORED_DIRS: Set[str] = {
     ".git",
