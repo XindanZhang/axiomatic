@@ -118,7 +118,8 @@ TEST_DIR_NAMES: Set[str] = {
 
 _TEST_FILE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"^test_.*\.\w+$"),
-    re.compile(r".*_test\.\w+$"),
+    re.compile(r"^tests?\.\w+$"),
+    re.compile(r".*_tests?\.\w+$"),
     re.compile(r".*\.test\.\w+$"),
     re.compile(r".*\.spec\.\w+$"),
     re.compile(r".*Test\.(java|kt|cs|swift)$"),

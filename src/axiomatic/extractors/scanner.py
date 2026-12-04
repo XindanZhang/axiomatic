@@ -221,7 +221,7 @@ def scan_repository(
         elif lang == "go":
             sf = extract_go_file(rel, text, mod_id)
         elif lang == "rust":
-            sf = extract_rust_file(rel, text, mod_id)
+            sf = extract_rust_file(rel, text, mod_id, include_tests=include_tests)
         else:
             sf = extract_polyglot_file(rel, text, mod_id, lang)
         source_files.append(sf)

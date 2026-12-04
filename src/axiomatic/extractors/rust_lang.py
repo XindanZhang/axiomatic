@@ -19,7 +19,7 @@ from axiomatic.extractors.common import (
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
 _USE_STMT_RE = re.compile(r"""(?ms)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(?P<tree>[^;]+);""")
-_MOD_DECL_RE = re.compile(r"""(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z_]\w*)\s*;""")
+_CFG_TEST_ATTR_RE = re.compile(r"""#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]""")
 _PUB_ITEM_RE = re.compile(
     r"""(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([a-zA-Z_]\w*)"""
 )
@@ -105,10 +105,105 @@ def _expand_use_tree(tree: str) -> List[str]:
     return results
 
 
-def extract_rust_file(rel_path: str, text: str, module_id: str) -> SourceFile:
-    """Extract Rust use/mod declarations, pub/private items, traits, and complexity."""
+_RUST_INLINE_CHAR_RE = re.compile(
+    r"'(?:[^'\\\n]|\\(?:['\"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))'"
+)
+
+
+def _strip_cfg_test_items(cleaned: str) -> str:
+    """Blank out `#[cfg(test)]` annotated items/modules while preserving exact line numbers."""
+    chars = list(cleaned)
+    n = len(chars)
+    pos = 0
+    while pos < n:
+        m = _CFG_TEST_ATTR_RE.search(cleaned, pos)
+        if not m:
+            break
+        start = m.start()
+        i = m.end()
+        # Advance past whitespace and any stacked `#[...]` attributes to the annotated item
+        while i < n:
+            while i < n and chars[i].isspace():
+                i += 1
+            if i < n and chars[i] == "#":
+                # Skip attribute `#[...]`
+                i += 1
+                if i < n and chars[i] == "[":
+                    b_depth = 1
+                    i += 1
+                    while i < n and b_depth > 0:
+                        if chars[i] == "[":
+                            b_depth += 1
+                        elif chars[i] == "]":
+                            b_depth -= 1
+                        i += 1
+                    continue
+            break
+
+        # Scan item until either `;` (at brace depth 0) or the matching `}` of its `{ ... }` body
+        brace_depth = 0
+        in_str = False
+        end = i
+        while end < n:
+            ch = cleaned[end]
+            if in_str:
+                if ch == "\\" and end + 1 < n:
+                    end += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+                end += 1
+                continue
+            if ch == '"':
+                in_str = True
+                end += 1
+                continue
+            if ch == "'":
+                cm = _RUST_INLINE_CHAR_RE.match(cleaned, end)
+                if cm:
+                    end = cm.end()
+                    continue
+                end += 1
+                continue
+            if ch == "{":
+                brace_depth += 1
+                end += 1
+                continue
+            if ch == "}":
+                brace_depth -= 1
+                end += 1
+                if brace_depth <= 0:
+                    break
+                continue
+            if ch == ";" and brace_depth == 0:
+                end += 1
+                break
+            end += 1
+
+        for k in range(start, min(end, n)):
+            if chars[k] != "\n":
+                chars[k] = " "
+        pos = max(end, m.end())
+    return "".join(chars)
+
+
+def extract_rust_file(
+    rel_path: str,
+    text: str,
+    module_id: str,
+    *,
+    include_tests: bool = False,
+) -> SourceFile:
+    """Extract Rust `use` dependencies, pub/private items, traits, and complexity.
+
+    Note: Pure `mod child;` declarations attach child files to the module tree and are NOT
+    treated as usage dependencies (matching Rust semantics and `deslop-please`). Inline
+    `#[cfg(test)]` blocks are stripped unless `include_tests=True`.
+    """
     loc, blank, comment = count_lines(text, comment_prefix="//")
     cleaned = strip_c_style_comments(text, rust_lifetimes=True)
+    if not include_tests:
+        cleaned = _strip_cfg_test_items(cleaned)
     imports: List[RawImport] = []
     smells: List[CodeSmell] = []
 
@@ -129,10 +224,6 @@ def extract_rust_file(rel_path: str, text: str, module_id: str) -> SourceFile:
                         connascence_level="static",
                     )
                 )
-
-    for m in _MOD_DECL_RE.finditer(cleaned):
-        line = line_number_at(cleaned, m.start())
-        imports.append(RawImport(raw_target=f"self::{m.group(1)}", line=line, kind="mod"))
 
     public_symbols = len(_PUB_ITEM_RE.findall(cleaned))
     private_symbols = len(_PRIV_ITEM_RE.findall(cleaned))

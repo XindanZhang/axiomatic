@@ -200,6 +200,34 @@ class TestExtractorsAndGit(unittest.TestCase):
             self.assertTrue(res.summary.git_available)
             self.assertEqual(res.modules["page"].commits, 1)
 
+    def test_rust_mod_tree_and_cfg_test_ignored_in_prod_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text('[package]\nname = "clean-rs"\n', encoding="utf-8")
+            (root / "src" / "lib.rs").write_text(
+                "pub mod child;\npub struct RootErr;\n", encoding="utf-8"
+            )
+            (root / "src" / "other.rs").write_text("pub struct Helper;\n", encoding="utf-8")
+            (root / "src" / "tests.rs").write_text("use crate::child;\n", encoding="utf-8")
+            (root / "src" / "child.rs").write_text(
+                "use crate::RootErr;\n"
+                "pub fn work() -> Result<(), RootErr> { Ok(()) }\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    use crate::other::Helper;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Default production scan: 0 cycles (`pub mod child;` is tree declaration),
+            # `tests.rs` excluded, and `#[cfg(test)]` `use crate::other::Helper` stripped!
+            res = run_full_scan(root, level="file", use_git=False, with_deslop="off")
+            self.assertEqual(res.summary.matrix_classification, "DECOUPLED")
+            self.assertEqual(res.summary.scc_count, 0)
+            self.assertNotIn("tests", res.ordered_modules)
+            edge_pairs = {(e.source, e.target) for e in res.edges}
+            self.assertEqual(edge_pairs, {("child", "lib")})
+
     def test_git_hidden_temporal_coupling_with_zero_static_imports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
