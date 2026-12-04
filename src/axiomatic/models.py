@@ -23,17 +23,6 @@ def tree_distance(mod_a: str, mod_b: str) -> int:
 
 
 @dataclass(frozen=True)
-class ModuleGitStats:
-    """Git commit activity stats for a single module."""
-
-    commits: int = 0
-    churn_lines: int = 0
-    authors: int = 0
-    bus_factor_risk: bool = False
-    volatility: float = 0.0
-
-
-@dataclass(frozen=True)
 class CodeSmell:
     """A localized structural or Connascence signal inside a source file."""
 
@@ -106,7 +95,7 @@ class DependencyEdge:
 
 @dataclass(frozen=True)
 class ModuleMetrics:
-    """5-Axis quantitative metrics for a single module (DP)."""
+    """4-Axis quantitative structural metrics for a single module (DP)."""
 
     module_id: str
     files: Tuple[str, ...]
@@ -126,20 +115,15 @@ class ModuleMetrics:
     abstractness: float  # A = abstract / (abstract + concrete) in [0, 1]
     main_seq_distance: float  # D = |A + I - 1| in [0, 1]
     zone: str  # 'balanced' | 'zone-of-pain' | 'zone-of-uselessness'
-    # Axis 4: Ousterhout / Parnas Depth & Information Hiding
+    # Axis 4: Parnas / Ousterhout Depth, Connascence & Structural Pain
     public_symbols: int
     private_symbols: int
     exposure_ratio: float  # public / (public + private)
     depth_score: float  # Higher = deeper abstraction, lower = shallow/pass-through
     cyclomatic_complexity: int
+    max_function_complexity: int
     smell_count: int
-    # Axis 5: Tornhill / Khononov Behavioral Volatility
-    commits: int  # Git commit touches in analysis window
-    churn_lines: int  # Added + deleted lines in window
-    authors: int  # Distinct contributors
-    bus_factor_risk: bool  # High volatility + single primary author (>80%)
-    volatility: float  # Normalized [0, 1] change frequency
-    pain_score: float  # Composite refactoring priority: Complexity * Volatility * Coupling
+    pain_score: float  # Structural refactoring priority: Complexity * Blast Radius * Cycle Amplification
 
 
 @dataclass(frozen=True)
@@ -151,34 +135,7 @@ class CoupledBlock:
     internal_edges: int
     upper_triangle_edges: Tuple[DependencyEdge, ...]
     total_loc: int
-    avg_volatility: float
     severity: str  # 'critical' | 'high' | 'medium'
-
-
-@dataclass(frozen=True)
-class TemporalCoupling:
-    """Two modules that co-change frequently in Git history (Tornhill temporal coupling)."""
-
-    module_a: str
-    module_b: str
-    co_changes: int
-    commits_a: int
-    commits_b: int
-    confidence: float  # co_changes / min(commits_a, commits_b)
-    jaccard: float  # co_changes / (commits_a + commits_b - co_changes)
-    has_static_edge: bool  # False => HIDDEN temporal coupling (invisible to static linters!)
-    distance: int
-    sample_commits: Tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class GitAnalysis:
-    """Aggregated Git behavioral history output."""
-
-    available: bool
-    commits_analyzed: int
-    module_stats: Dict[str, ModuleGitStats]
-    temporal_couplings: Tuple[TemporalCoupling, ...]
 
 
 @dataclass(frozen=True)
@@ -221,7 +178,7 @@ class RefactoringAction:
 
     priority: int
     id: str  # Stable ID for allowlisting & tracking
-    axis: str  # 'axiomatic-dsm' | 'martin-sdp' | 'module-depth' | 'git-hotspot' | 'temporal-coupling' | 'connascence' | 'deslop'
+    axis: str  # 'axiomatic-dsm' | 'martin-sdp' | 'module-depth' | 'structural-hotspot' | 'connascence' | 'deslop'
     severity: str  # 'critical' | 'high' | 'medium' | 'low'
     title: str
     targets: Tuple[str, ...]
@@ -245,7 +202,7 @@ class ExternalFinding:
 
 @dataclass(frozen=True)
 class DsmSummary:
-    """Global architectural health metrics across all 5 axes."""
+    """Global deterministic architectural health metrics across all 4 structural axes."""
 
     total_files: int
     total_modules: int
@@ -267,14 +224,10 @@ class DsmSummary:
     avg_main_seq_distance: float
     zone_of_pain_count: int
     zone_of_uselessness_count: int
-    # Axis 4: Ousterhout / Parnas / Connascence
+    # Axis 4: Parnas / Ousterhout / Connascence / Structural Hotspots
     shallow_modules: int
     god_modules: int
     smell_count: int
-    # Axis 5: Tornhill / Khononov
-    git_available: bool
-    git_commits_analyzed: int
-    hidden_temporal_couplings: int
     hotspot_count: int
     # Overall
     health_score: float  # 0..100 composite score
@@ -283,7 +236,7 @@ class DsmSummary:
 
 @dataclass(frozen=True)
 class ScanResult:
-    """Complete deterministic 5-Axis codebase scan report."""
+    """Complete deterministic 4-Axis static codebase scan report."""
 
     repo_root: str
     timestamp: str
@@ -294,7 +247,6 @@ class ScanResult:
     modules: Dict[str, ModuleMetrics]
     edges: Tuple[DependencyEdge, ...]
     coupled_blocks: Tuple[CoupledBlock, ...]
-    temporal_couplings: Tuple[TemporalCoupling, ...]
     smells: Tuple[CodeSmell, ...]
     what_if_cuts: Tuple[WhatIfCut, ...]
     actions: Tuple[RefactoringAction, ...]

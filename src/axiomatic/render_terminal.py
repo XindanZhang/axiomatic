@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import List, Set, Tuple
+from typing import List, Set
 
 from axiomatic.allowlist import ScanDiff
 from axiomatic.models import AxiomaticVerdict, MatrixAnalysis, ScanResult
@@ -52,7 +52,6 @@ def render_dsm_ascii(
     if not mods:
         return [f"{c.dim}(no modules discovered){c.reset}"]
 
-    # If too wide, show all cycle modules + top pain/fan-in modules up to max_modules
     if len(mods) > max_modules:
         priority_set: Set[str] = set()
         for cb in result.coupled_blocks:
@@ -72,21 +71,13 @@ def render_dsm_ascii(
         kept_indices = list(range(len(mods)))
         note = ""
 
-    # Hidden temporal coupling pairs
-    hidden_pairs: Set[Tuple[str, str]] = {
-        (min(tc.module_a, tc.module_b), max(tc.module_a, tc.module_b))
-        for tc in result.temporal_couplings
-        if not tc.has_static_edge
-    }
-
     lines: List[str] = []
     lines.append(
         f"{c.bold}DSM Matrix (DP x DP — rows depend on columns){c.reset}{c.dim}{note}{c.reset}"
     )
     lines.append(
         f"  Legend: {c.dim}■{c.reset} diagonal   {c.cyan}●{c.reset} lower-tri (ok)   "
-        f"{c.bright_red}▲{c.reset} upper-tri (pirate-ship feedback!)   "
-        f"{c.magenta}◆{c.reset} hidden git co-change"
+        f"{c.bright_red}▲{c.reset} upper-tri (pirate-ship feedback!)"
     )
 
     k = len(kept_indices)
@@ -99,7 +90,6 @@ def render_dsm_ascii(
         short_name = m_r if len(m_r) <= label_w else "..." + m_r[-(label_w - 3) :]
         cells: List[str] = []
         for col_pos, orig_c in enumerate(kept_indices):
-            m_c = mods[orig_c]
             w = result.matrix[orig_r][orig_c]
             if orig_r == orig_c:
                 cells.append(f"{c.dim} ■{c.reset}")
@@ -108,8 +98,6 @@ def render_dsm_ascii(
                     cells.append(f"{c.bold}{c.bright_red} ▲{c.reset}")
                 else:
                     cells.append(f"{c.cyan} ●{c.reset}")
-            elif (min(m_r, m_c), max(m_r, m_c)) in hidden_pairs:
-                cells.append(f"{c.magenta} ◆{c.reset}")
             else:
                 cells.append(f"{c.dim} ·{c.reset}")
         scc_tag = f"{c.bright_red}*{c.reset}" if result.modules[m_r].scc_id is not None else " "
@@ -171,9 +159,9 @@ def _render_hotspots_and_playbook(result: ScanResult, c: _Palette, max_actions: 
     out: List[str] = []
     top_mods = sorted(result.modules.values(), key=lambda m: -m.pain_score)[:8]
     if top_mods:
-        out.append(f"{c.bold}Top Modules by Khononov-Tornhill Pain Score{c.reset}")
+        out.append(f"{c.bold}Top Modules by Structural Pain Score (Complexity x Blast Radius){c.reset}")
         out.append(
-            f"  {c.dim}{'Module':<28} {'Pain':>6} {'Role':<10} {'Ca/Ce':>7} {'Blast':>5} {'I':>5} {'CC':>5} {'Commits':>7} {'LOC':>6}{c.reset}"
+            f"  {c.dim}{'Module':<28} {'Pain':>6} {'Role':<10} {'Ca/Ce':>7} {'Blast':>5} {'I':>5} {'CC':>5} {'Depth':>6} {'LOC':>6}{c.reset}"
         )
         for mm in top_mods:
             name = mm.module_id if len(mm.module_id) <= 28 else "..." + mm.module_id[-25:]
@@ -181,7 +169,7 @@ def _render_hotspots_and_playbook(result: ScanResult, c: _Palette, max_actions: 
             out.append(
                 f"  {name:<28} {p_col}{mm.pain_score:6.1f}{c.reset} {mm.role:<10} "
                 f"{mm.fan_in:>3}/{mm.fan_out:<3} {mm.transitive_dependents:>5} {mm.instability:5.2f} "
-                f"{mm.cyclomatic_complexity:>5} {mm.commits:>7} {mm.loc:>6}"
+                f"{mm.cyclomatic_complexity:>5} {mm.depth_score:6.1f} {mm.loc:>6}"
             )
         out.append("")
 
@@ -209,7 +197,7 @@ def render_scan_terminal(
     show_matrix: bool = True,
     max_actions: int = 12,
 ) -> str:
-    """Format a complete 5-Axis architectural scan for terminal display."""
+    """Format a complete 4-Axis deterministic architectural scan for terminal display."""
     c = _Palette(color)
     s = result.summary
     out: List[str] = []
@@ -217,7 +205,7 @@ def render_scan_terminal(
     grade_color = c.green if s.health_score >= 85 else (c.yellow if s.health_score >= 65 else c.bright_red)
     out.append(f"{c.bold}═══════════════════════════════════════════════════════════════════════{c.reset}")
     out.append(
-        f"{c.bold} AXIOMATIC 5-AXIS ARCHITECTURE AUDIT{c.reset}  "
+        f"{c.bold} AXIOMATIC 4-AXIS ARCHITECTURE AUDIT{c.reset}  "
         f"{grade_color}{c.bold}[ {s.grade} · {s.health_score:.1f}/100 ]{c.reset}  "
         f"{_class_badge(s.matrix_classification, c)}"
     )
@@ -229,8 +217,8 @@ def render_scan_terminal(
     )
     out.append("")
 
-    # 5-Axis Scorecard
-    out.append(f"{c.bold}5-Axis Scorecard{c.reset}")
+    # 4-Axis Scorecard
+    out.append(f"{c.bold}4-Axis Scorecard{c.reset}")
     a1_col = c.green if s.upper_triangle_edges == 0 else c.bright_red
     out.append(
         f"  1. {c.bold}MIT Axiom 1 (DSM):{c.reset}       "
@@ -250,24 +238,12 @@ def render_scan_terminal(
         f"Avg dist D={s.avg_main_seq_distance:.2f} · "
         f"Zone-of-Pain: {s.zone_of_pain_count} · Useless: {s.zone_of_uselessness_count}"
     )
-    dep_col = c.green if (s.shallow_modules + s.god_modules) == 0 else c.yellow
+    dep_col = c.green if (s.shallow_modules + s.god_modules + s.hotspot_count) == 0 else c.yellow
     out.append(
         f"  4. {c.bold}Parnas / Ousterhout:{c.reset}     "
-        f"{dep_col}{s.shallow_modules} shallow · {s.god_modules} god module(s){c.reset} · "
+        f"{dep_col}{s.shallow_modules} shallow · {s.god_modules} god · {s.hotspot_count} hotspot(s){c.reset} · "
         f"{s.smell_count} Connascence smell(s)"
     )
-    if s.git_available:
-        t_col = c.green if s.hidden_temporal_couplings == 0 else c.magenta
-        out.append(
-            f"  5. {c.bold}Tornhill / Khononov Git:{c.reset} "
-            f"{s.git_commits_analyzed} commits · "
-            f"{t_col}{s.hidden_temporal_couplings} hidden temporal coupling(s){c.reset} · "
-            f"{s.hotspot_count} high-pain hotspot(s)"
-        )
-    else:
-        out.append(
-            f"  5. {c.bold}Tornhill / Khononov Git:{c.reset} {c.dim}no git history available (structural pain fallback active){c.reset}"
-        )
     if result.external_findings:
         out.append(
             f"  +  {c.bold}deslop-please bridge:{c.reset}    {c.yellow}{len(result.external_findings)} micro-structure finding(s) merged{c.reset}"
@@ -376,7 +352,6 @@ def render_diff_terminal(diff: ScanDiff, color: bool = True) -> str:
         f"  Upper-Tri Feedback:    {diff.upper_edges_before} -> {diff.upper_edges_after}  [{diff.upper_edges_after - diff.upper_edges_before:+d}]",
         f"  Coupled SCCs:          {diff.sccs_before} -> {diff.sccs_after}  [{diff.sccs_after - diff.sccs_before:+d}]",
         f"  Martin SDP Violations: {diff.sdp_before} -> {diff.sdp_after}  [{diff.sdp_after - diff.sdp_before:+d}]",
-        f"  Hidden Git Co-Change:  {diff.hidden_temporal_before} -> {diff.hidden_temporal_after}  [{diff.hidden_temporal_after - diff.hidden_temporal_before:+d}]",
         f"  Shallow Modules:       {diff.shallow_before} -> {diff.shallow_after}  [{diff.shallow_after - diff.shallow_before:+d}]",
     ]
     if diff.resolved_actions:

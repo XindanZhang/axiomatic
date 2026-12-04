@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from axiomatic.extractors.common import (
     IGNORED_DIRS,
@@ -292,22 +292,25 @@ def extract_rust_file(
     )
 
 
-def load_rust_crates(repo_root: Path) -> Dict[str, str]:
+def load_rust_crates(repo_root: Path, manifests: Optional[Sequence[Path]] = None) -> Dict[str, str]:
     """Map Rust crate name (normalized with _) -> relative src/ directory prefix, pruning IGNORED_DIRS."""
     crates: Dict[str, str] = {}
     pkg_hdr_re = re.compile(r"""(?m)^\s*\[package\]\s*$""")
     next_sec_re = re.compile(r"""(?m)^\s*\[""")
     name_re = re.compile(r"""(?m)^\s*name\s*=\s*"([^"]+)"\s*$""")
 
-    manifests: List[Path] = []
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("."))
-        if "Cargo.toml" in filenames:
-            manifests.append(Path(dirpath) / "Cargo.toml")
+    if manifests is None:
+        found_manifests: List[Path] = []
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("."))
+            if "Cargo.toml" in filenames:
+                found_manifests.append(Path(dirpath) / "Cargo.toml")
+    else:
+        found_manifests = list(manifests)
 
     # Sort shallowest manifests first so root/workspace crates can never be overwritten by nested copies
-    manifests.sort(key=lambda p: (len(p.relative_to(repo_root).parts), p.as_posix()))
-    for cargo in manifests:
+    found_manifests.sort(key=lambda p: (len(p.relative_to(repo_root).parts), p.as_posix()))
+    for cargo in found_manifests:
         try:
             text = cargo.read_text(encoding="utf-8", errors="ignore")
         except OSError:

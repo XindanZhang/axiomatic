@@ -93,7 +93,7 @@ class TestFrDpMath(unittest.TestCase):
             root = Path(tmp)
             (root / "auth.py").write_text("import billing\ndef check(): return billing.tier()\n", encoding="utf-8")
             (root / "billing.py").write_text("import auth\ndef tier(): return auth.check()\n", encoding="utf-8")
-            scan = run_full_scan(root, level="file", use_git=False, with_deslop="off")
+            scan = run_full_scan(root, level="file", with_deslop="off", use_cache=False)
 
             # Optimistic LLM claims diagonal FR x DP!
             spec = FrDpMatrixSpec(
@@ -117,7 +117,7 @@ class TestFrDpMath(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "god.py").write_text("def auth(): pass\ndef bill(): pass\n", encoding="utf-8")
-            scan = run_full_scan(root, level="file", use_git=False, with_deslop="off")
+            scan = run_full_scan(root, level="file", with_deslop="off", use_cache=False)
             spec = FrDpMatrixSpec(
                 project="shared-god",
                 frs=(FrItem("FR1", "Auth"), FrItem("FR2", "Bill")),

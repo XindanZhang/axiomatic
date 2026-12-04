@@ -7,14 +7,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from axiomatic.dsm import (
     DsmEvaluation,
     compute_lower_triangular_ordering,
-    compute_visibility_matrix,
+    compute_propagation_cost_fast,
 )
 from axiomatic.models import (
     CodeSmell,
     DependencyEdge,
     ExternalFinding,
     RefactoringAction,
-    TemporalCoupling,
     WhatIfCut,
     ZeroCyclePlan,
 )
@@ -44,26 +43,45 @@ def _suggest_cut_pattern(edge: DependencyEdge, eval_res: DsmEvaluation) -> str:
     )
 
 
-def _rank_cuts_for_graph(
-    all_mods: Sequence[str],
-    edges: Sequence[DependencyEdge],
-    eval_res: DsmEvaluation,
-    *,
-    max_sims: int = 35,
-) -> List[WhatIfCut]:
-    order, sccs, _ = compute_lower_triangular_ordering(all_mods, edges)
-    if not sccs:
-        return []
-    idx = {m: i for i, m in enumerate(order)}
-    mod_to_scc = {m: cid for cid, comp in enumerate(sccs) for m in comp}
-    _, _, base_pc = compute_visibility_matrix(order, edges)
-    base_sccs = len(sccs)
-    base_cyc_mods = sum(len(s) for s in sccs)
-    base_upper = sum(1 for e in edges if idx[e.source] < idx[e.target])
+def _local_scc_impact(
+    comp_mods: Sequence[str],
+    comp_edges: Sequence[DependencyEdge],
+    cut_edge: DependencyEdge,
+) -> Tuple[int, int, int]:
+    """Compute (new_sccs_count, new_cyclic_mods, new_upper_edges) strictly inside one SCC subgraph."""
+    reduced = [e for e in comp_edges if not (e.source == cut_edge.source and e.target == cut_edge.target)]
+    sub_order, sub_sccs, _ = compute_lower_triangular_ordering(comp_mods, reduced)
+    sub_idx = {m: i for i, m in enumerate(sub_order)}
+    new_upper = sum(1 for e in reduced if sub_idx[e.source] < sub_idx[e.target])
+    new_cyc_mods = sum(len(s) for s in sub_sccs)
+    return len(sub_sccs), new_cyc_mods, new_upper
 
-    cycle_edges = [
-        e for e in edges if (mod_to_scc.get(e.source) is not None and mod_to_scc.get(e.source) == mod_to_scc.get(e.target))
-    ]
+
+def simulate_what_if_cuts(
+    eval_res: DsmEvaluation,
+    max_candidates: int = 8,
+) -> Tuple[WhatIfCut, ...]:
+    """Simulate breaking cycle edges using local SCC decomposition + fast bitmask Propagation Cost."""
+    if not eval_res.coupled_blocks:
+        return ()
+
+    all_mods = eval_res.ordered_modules
+    all_edges = eval_res.edges
+    idx = {m: i for i, m in enumerate(all_mods)}
+    base_pc = eval_res.summary.propagation_cost
+    base_sccs = eval_res.summary.scc_count
+    base_cyc_mods = eval_res.summary.modules_in_cycles
+    base_upper = eval_res.summary.upper_triangle_edges
+
+    mod_to_cb = {m: cb for cb in eval_res.coupled_blocks for m in cb.modules}
+    edges_by_scc: Dict[int, List[DependencyEdge]] = {cb.scc_id: [] for cb in eval_res.coupled_blocks}
+    cycle_edges: List[DependencyEdge] = []
+    for e in all_edges:
+        cb_s = mod_to_cb.get(e.source)
+        if cb_s is not None and cb_s == mod_to_cb.get(e.target):
+            edges_by_scc[cb_s.scc_id].append(e)
+            cycle_edges.append(e)
+
     candidates = sorted(
         cycle_edges,
         key=lambda e: (
@@ -73,16 +91,18 @@ def _rank_cuts_for_graph(
             e.source,
             e.target,
         ),
-    )[:max_sims]
+    )[:35]
 
     cuts: List[WhatIfCut] = []
     for cand in candidates:
-        reduced = [e for e in edges if not (e.source == cand.source and e.target == cand.target)]
-        new_order, new_sccs, _ = compute_lower_triangular_ordering(all_mods, reduced)
-        new_idx = {m: i for i, m in enumerate(new_order)}
-        new_upper = sum(1 for e in reduced if new_idx[e.source] < new_idx[e.target])
-        new_cyc_mods = sum(len(s) for s in new_sccs)
-        _, _, new_pc = compute_visibility_matrix(new_order, reduced)
+        cb = mod_to_cb[cand.source]
+        comp_edges = edges_by_scc[cb.scc_id]
+        old_local_upper = sum(1 for e in comp_edges if idx[e.source] < idx[e.target])
+        sub_scc_cnt, sub_cyc_mods, sub_upper = _local_scc_impact(cb.modules, comp_edges, cand)
+
+        reduced_global = [e for e in all_edges if not (e.source == cand.source and e.target == cand.target)]
+        new_pc = compute_propagation_cost_fast(all_mods, reduced_global)
+
         cuts.append(
             WhatIfCut(
                 edge_source=cand.source,
@@ -93,11 +113,11 @@ def _rank_cuts_for_graph(
                 propagation_cost_after=new_pc,
                 propagation_cost_delta=round(base_pc - new_pc, 4),
                 modules_in_cycles_before=base_cyc_mods,
-                modules_in_cycles_after=new_cyc_mods,
+                modules_in_cycles_after=base_cyc_mods - len(cb.modules) + sub_cyc_mods,
                 sccs_before=base_sccs,
-                sccs_after=len(new_sccs),
+                sccs_after=base_sccs - 1 + sub_scc_cnt,
                 upper_edges_before=base_upper,
-                upper_edges_after=new_upper,
+                upper_edges_after=base_upper - old_local_upper + sub_upper,
                 suggested_pattern=_suggest_cut_pattern(cand, eval_res),
             )
         )
@@ -113,58 +133,134 @@ def _rank_cuts_for_graph(
             c.edge_target,
         )
     )
-    return cuts
+    return tuple(cuts[:max_candidates])
 
 
-def simulate_what_if_cuts(
+def _solve_single_scc_cuts(
+    comp_mods: Sequence[str],
+    comp_edges: Sequence[DependencyEdge],
     eval_res: DsmEvaluation,
-    max_candidates: int = 8,
-) -> Tuple[WhatIfCut, ...]:
-    """Simulate breaking cycle edges (upper-triangle and internal bridges) and rank by gain."""
-    if not eval_res.coupled_blocks:
-        return ()
-    return tuple(_rank_cuts_for_graph(eval_res.ordered_modules, eval_res.edges, eval_res)[:max_candidates])
+) -> List[Tuple[int, DependencyEdge]]:
+    """Greedily find minimal feedback edges inside one isolated SCC; returns (freed_mods, edge) list."""
+    cur_edges = list(comp_edges)
+    chosen: List[Tuple[int, DependencyEdge]] = []
+    for _ in range(32):
+        sub_order, sub_sccs, _ = compute_lower_triangular_ordering(comp_mods, cur_edges)
+        if not sub_sccs:
+            break
+        sub_idx = {m: i for i, m in enumerate(sub_order)}
+        mod_to_sub = {m: cid for cid, s in enumerate(sub_sccs) for m in s}
+        cur_cyc = sum(len(s) for s in sub_sccs)
+        cur_upper = sum(1 for e in cur_edges if sub_idx[e.source] < sub_idx[e.target])
+
+        active = [
+            e
+            for e in cur_edges
+            if mod_to_sub.get(e.source) is not None and mod_to_sub.get(e.source) == mod_to_sub.get(e.target)
+        ]
+        cands = sorted(
+            active,
+            key=lambda e: (
+                0 if sub_idx[e.source] < sub_idx[e.target] else 1,
+                e.weight,
+                -eval_res.modules[e.source].pain_score,
+                e.source,
+                e.target,
+            ),
+        )[:25]
+
+        best_edge: Optional[DependencyEdge] = None
+        best_key: Optional[Tuple[int, int, int, int, str, str]] = None
+        for cand in cands:
+            _, new_cyc, new_upper = _local_scc_impact(comp_mods, cur_edges, cand)
+            freed = cur_cyc - new_cyc
+            key = (-freed, -(cur_upper - new_upper), cand.weight, -int(eval_res.modules[cand.source].pain_score * 10), cand.source, cand.target)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_edge = cand
+        if best_edge is None:
+            break
+        _, next_cyc, _ = _local_scc_impact(comp_mods, cur_edges, best_edge)
+        chosen.append((cur_cyc - next_cyc, best_edge))
+        cur_edges = [e for e in cur_edges if not (e.source == best_edge.source and e.target == best_edge.target)]
+    return chosen
 
 
 def compute_zero_cycle_plan(
     eval_res: DsmEvaluation,
-    max_steps: int = 12,
+    max_steps: int = 32,
 ) -> Optional[ZeroCyclePlan]:
-    """Greedily compute a sequential minimal cut set driving SCCs to 0 (strict lower-triangular DAG)."""
+    """Decompose each SCC independently, then replay cuts globally for exact Propagation Cost trajectory."""
     if not eval_res.coupled_blocks:
         return None
 
-    all_mods = list(eval_res.ordered_modules)
+    mod_to_cb = {m: cb for cb in eval_res.coupled_blocks for m in cb.modules}
+    edges_by_scc: Dict[int, List[DependencyEdge]] = {cb.scc_id: [] for cb in eval_res.coupled_blocks}
+    for e in eval_res.edges:
+        cb_s = mod_to_cb.get(e.source)
+        if cb_s is not None and cb_s == mod_to_cb.get(e.target):
+            edges_by_scc[cb_s.scc_id].append(e)
+
+    per_scc_sequences: List[Tuple[int, List[Tuple[int, DependencyEdge]]]] = []
+    for cb in eval_res.coupled_blocks:
+        seq = _solve_single_scc_cuts(cb.modules, edges_by_scc[cb.scc_id], eval_res)
+        if seq:
+            per_scc_sequences.append((len(cb.modules), seq))
+
+    # Order SCC sequences from largest cyclic block to smallest so highest-leverage cuts come first
+    per_scc_sequences.sort(key=lambda item: (-item[0], item[1][0][1].weight, item[1][0][1].source))
+    ordered_cuts: List[DependencyEdge] = [
+        edge for _, seq in per_scc_sequences for _, edge in seq
+    ][:max_steps]
+
+    all_mods = eval_res.ordered_modules
     cur_edges = list(eval_res.edges)
+    cur_pc = eval_res.summary.propagation_cost
+    cur_sccs = eval_res.summary.scc_count
+    cur_cyc = eval_res.summary.modules_in_cycles
+    cur_upper = eval_res.summary.upper_triangle_edges
     steps: List[WhatIfCut] = []
 
-    init_cyc = eval_res.summary.modules_in_cycles
-    init_sccs = eval_res.summary.scc_count
-    init_pc = eval_res.summary.propagation_cost
-    final_cyc, final_sccs, final_pc = init_cyc, init_sccs, init_pc
+    for cut_edge in ordered_cuts:
+        cur_edges = [e for e in cur_edges if not (e.source == cut_edge.source and e.target == cut_edge.target)]
+        new_order, new_sccs_list, _ = compute_lower_triangular_ordering(all_mods, cur_edges)
+        new_idx = {m: i for i, m in enumerate(new_order)}
+        new_upper = sum(1 for e in cur_edges if new_idx[e.source] < new_idx[e.target])
+        new_cyc = sum(len(s) for s in new_sccs_list)
+        new_sccs = len(new_sccs_list)
+        new_pc = compute_propagation_cost_fast(all_mods, cur_edges)
 
-    for _ in range(max_steps):
-        ranked = _rank_cuts_for_graph(all_mods, cur_edges, eval_res, max_sims=25)
-        if not ranked:
-            break
-        best = ranked[0]
-        steps.append(best)
-        cur_edges = [e for e in cur_edges if not (e.source == best.edge_source and e.target == best.edge_target)]
-        final_cyc = best.modules_in_cycles_after
-        final_sccs = best.sccs_after
-        final_pc = best.propagation_cost_after
-        if final_sccs == 0:
+        steps.append(
+            WhatIfCut(
+                edge_source=cut_edge.source,
+                edge_target=cut_edge.target,
+                edge_weight=cut_edge.weight,
+                evidences=cut_edge.evidences[:5],
+                propagation_cost_before=cur_pc,
+                propagation_cost_after=new_pc,
+                propagation_cost_delta=round(cur_pc - new_pc, 4),
+                modules_in_cycles_before=cur_cyc,
+                modules_in_cycles_after=new_cyc,
+                sccs_before=cur_sccs,
+                sccs_after=new_sccs,
+                upper_edges_before=cur_upper,
+                upper_edges_after=new_upper,
+                suggested_pattern=_suggest_cut_pattern(cut_edge, eval_res),
+            )
+        )
+        cur_pc, cur_sccs, cur_cyc, cur_upper = new_pc, new_sccs, new_cyc, new_upper
+        if cur_sccs == 0:
             break
 
     return ZeroCyclePlan(
         steps=tuple(steps),
-        initial_cyclic_modules=init_cyc,
-        final_cyclic_modules=final_cyc,
-        initial_sccs=init_sccs,
-        final_sccs=final_sccs,
-        initial_propagation_cost=init_pc,
-        final_propagation_cost=final_pc,
-        reaches_zero_cycles=(final_sccs == 0),
+        initial_cyclic_modules=eval_res.summary.modules_in_cycles,
+        final_cyclic_modules=cur_cyc,
+        initial_sccs=eval_res.summary.scc_count,
+        final_sccs=cur_sccs,
+        initial_propagation_cost=eval_res.summary.propagation_cost,
+        final_propagation_cost=cur_pc,
+        reaches_zero_cycles=(cur_sccs == 0),
     )
 
 
@@ -182,7 +278,7 @@ def _cycle_actions(eval_res: DsmEvaluation, what_if_cuts: Sequence[WhatIfCut]) -
                 for ue in ordered_ue[:3]
                 for ev in ue.evidences[:2]
             ]
-        impact = 40.0 + len(cb.modules) * 8.0 + cb.avg_volatility * 25.0
+        impact = 45.0 + len(cb.modules) * 8.0
         if sim:
             impact += sim.propagation_cost_delta * 100.0 + (sim.modules_in_cycles_before - sim.modules_in_cycles_after) * 10.0
         how = (
@@ -205,7 +301,7 @@ def _cycle_actions(eval_res: DsmEvaluation, what_if_cuts: Sequence[WhatIfCut]) -
                 why=(
                     f"Violates MIT Axiom 1 (Independence): {len(cb.modules)} modules form SCC #{cb.scc_id + 1} "
                     f"with {len(cb.upper_triangle_edges)} upper-triangle feedback edge(s) preventing lower-triangularization "
-                    f"(total {cb.total_loc} LOC, avg git volatility {cb.avg_volatility:.0%})."
+                    f"(total {cb.total_loc} LOC)."
                 ),
                 how=how,
                 evidence=tuple(ev_lines),
@@ -238,33 +334,7 @@ def _sdp_actions(eval_res: DsmEvaluation) -> List[RefactoringAction]:
                     f"and have `{e.target}` implement/inject it so the arrow points toward stability."
                 ),
                 evidence=tuple(f"{ev.source_file}:{ev.line} -> {ev.target_file} (`{ev.raw_import}`)" for ev in e.evidences[:3]),
-                impact_score=round(22.0 + sm.fan_in * 3.0 + dm.volatility * 20.0, 1),
-            )
-        )
-    return actions
-
-
-def _temporal_actions(temporal_couplings: Sequence[TemporalCoupling]) -> List[RefactoringAction]:
-    actions: List[RefactoringAction] = []
-    for tc in [t for t in temporal_couplings if not t.has_static_edge][:6]:
-        actions.append(
-            RefactoringAction(
-                priority=0,
-                id=f"temporal-hidden:{tc.module_a}::{tc.module_b}",
-                axis="temporal-coupling",
-                severity="high" if tc.confidence >= 0.70 and tc.co_changes >= 5 else "medium",
-                title=f"Untangle hidden temporal coupling: `{tc.module_a}` & `{tc.module_b}` co-change {tc.confidence:.0%} ({tc.co_changes}x) with NO static import",
-                targets=(tc.module_a, tc.module_b),
-                why=(
-                    f"Tornhill/Khononov hidden coupling across tree distance {tc.distance}: static analyzers see 0 edges, "
-                    f"yet Git history proves changing one forces changing the other (Jaccard={tc.jaccard:.2f}) — typically copy-pasted logic, implicit protocol, or shared schema."
-                ),
-                how=(
-                    "Inspect shared commits below. Either extract the shared design secret / schema contract into one authoritative DP (Design Rule), "
-                    "or co-locate them if they always evolve for the same FR (Common Closure Principle)."
-                ),
-                evidence=tc.sample_commits,
-                impact_score=round(25.0 + tc.confidence * tc.co_changes * 2.5 + tc.distance * 3.0, 1),
+                impact_score=round(24.0 + sm.fan_in * 3.0 + sm.transitive_dependents * 0.5, 1),
             )
         )
     return actions
@@ -274,27 +344,21 @@ def _hotspot_actions(eval_res: DsmEvaluation) -> List[RefactoringAction]:
     actions: List[RefactoringAction] = []
     for mm in sorted(eval_res.modules.values(), key=lambda x: -x.pain_score)[:6]:
         is_god = mm.loc >= 1200 or (mm.cyclomatic_complexity >= 150 and (mm.fan_in + mm.fan_out) >= 6)
-        is_hot = (eval_res.summary.git_available and mm.commits >= 3 and mm.pain_score >= 12.0) or (
-            not eval_res.summary.git_available and mm.pain_score >= 14.0
-        )
+        is_hot = mm.pain_score >= 14.0 and (mm.cyclomatic_complexity >= 80 or mm.loc >= 500 or mm.scc_id is not None)
         if not (is_god or is_hot):
             continue
         reasons = [f"pain={mm.pain_score:.1f}", f"CC={mm.cyclomatic_complexity}", f"{mm.loc} LOC"]
-        if eval_res.summary.git_available:
-            reasons.append(f"{mm.commits} commits (volatility={mm.volatility:.0%})")
-        if mm.bus_factor_risk:
-            reasons.append("bus-factor=1 risk")
         if mm.transitive_dependents > 0:
             reasons.append(f"blast-radius={mm.transitive_dependents} modules")
         actions.append(
             RefactoringAction(
                 priority=0,
                 id=f"hotspot:{mm.module_id}",
-                axis="git-hotspot",
+                axis="structural-hotspot",
                 severity="high" if mm.pain_score >= 18.0 or is_god else "medium",
-                title=f"Refactor high-pain {'God module' if is_god else 'hotspot'} `{mm.module_id}` ({', '.join(reasons[:3])})",
+                title=f"Split high-pain {'God module' if is_god else 'structural hotspot'} `{mm.module_id}` ({', '.join(reasons[:3])})",
                 targets=(mm.module_id,),
-                why=f"Top evolutionary pain point ({', '.join(reasons)}). Per Tornhill/Khononov, refactoring complex high-volatility code yields the highest ROI.",
+                why=f"High structural complexity and blast radius ({', '.join(reasons)}) amplify cascading change cost.",
                 how=(
                     f"Audit which distinct Functional Requirements (FRs) live inside `{mm.module_id}`. "
                     f"Separate pure domain logic (Functional Core) from I/O/state (Imperative Shell) and split unrelated FRs into independent lower-triangular DPs."
@@ -334,10 +398,10 @@ def _depth_and_pain_zone_actions(eval_res: DsmEvaluation) -> List[RefactoringAct
                     severity="medium",
                     title=f"Ease Zone-of-Pain module `{mm.module_id}` (Ca={mm.fan_in}, I={mm.instability:.2f}, A={mm.abstractness:.2f}, D={mm.main_seq_distance:.2f})",
                     targets=(mm.module_id,),
-                    why=f"Rigid concrete foundation: {mm.fan_in} modules depend directly on concrete internals of `{mm.module_id}` with minimal abstraction (Main Sequence Distance D={mm.main_seq_distance:.2f}).",
-                    how=f"If `{mm.module_id}` is volatile, introduce explicit abstract contracts (Protocol/Interface/Trait) or stable DTOs to shield dependents from implementation churn.",
+                    why=f"Complex concrete foundation (CC={mm.cyclomatic_complexity}): {mm.fan_in} modules depend directly on concrete internals of `{mm.module_id}` with minimal abstraction (D={mm.main_seq_distance:.2f}).",
+                    how=f"Introduce explicit abstract contracts (Protocol/Interface/Trait) or narrow DTOs in `{mm.module_id}` so dependents do not couple to complex concrete internals.",
                     evidence=mm.files[:4],
-                    impact_score=round(14.0 + mm.fan_in * 1.8 + mm.volatility * 15.0, 1),
+                    impact_score=round(14.0 + mm.fan_in * 1.8, 1),
                 )
             )
     return actions
@@ -392,16 +456,14 @@ def _smell_and_external_actions(
 
 def build_optimization_playbook(
     eval_res: DsmEvaluation,
-    temporal_couplings: Sequence[TemporalCoupling],
     smells: Sequence[CodeSmell],
     what_if_cuts: Sequence[WhatIfCut],
     external_findings: Sequence[ExternalFinding] = (),
 ) -> Tuple[RefactoringAction, ...]:
-    """Synthesize all 5 axes into a prioritized, concrete, first-principles refactoring playbook."""
+    """Synthesize all 4 structural axes into a prioritized, deterministic refactoring playbook."""
     raw_actions: List[RefactoringAction] = []
     raw_actions.extend(_cycle_actions(eval_res, what_if_cuts))
     raw_actions.extend(_sdp_actions(eval_res))
-    raw_actions.extend(_temporal_actions(temporal_couplings))
     raw_actions.extend(_hotspot_actions(eval_res))
     raw_actions.extend(_depth_and_pain_zone_actions(eval_res))
     raw_actions.extend(_smell_and_external_actions(smells, external_findings))

@@ -1,4 +1,4 @@
-"""High-level orchestration pipeline combining all 5 axes cleanly."""
+"""High-level orchestration pipeline combining all 4 structural axes deterministically."""
 
 from __future__ import annotations
 
@@ -10,9 +10,12 @@ from axiomatic.allowlist import filter_actions_with_allowlist, load_allowlist
 from axiomatic.deslop_bridge import run_deslop_bridge
 from axiomatic.dsm import evaluate_dsm
 from axiomatic.extractors import scan_repository
-from axiomatic.git_history import analyze_git_history
-from axiomatic.models import CodeSmell, ExternalFinding, GitAnalysis, ScanResult
-from axiomatic.optimizer import build_optimization_playbook, compute_zero_cycle_plan, simulate_what_if_cuts
+from axiomatic.models import CodeSmell, ExternalFinding, ScanResult
+from axiomatic.optimizer import (
+    build_optimization_playbook,
+    compute_zero_cycle_plan,
+    simulate_what_if_cuts,
+)
 
 
 def run_full_scan(
@@ -22,14 +25,11 @@ def run_full_scan(
     languages: Optional[Sequence[str]] = None,
     include_tests: bool = False,
     exclude_patterns: Sequence[str] = (),
-    use_git: bool = True,
-    max_commits: int = 500,
-    since_days: Optional[int] = None,
     with_deslop: str = "auto",  # 'auto' | 'on' | 'off'
     allowlist_path: Optional[Path] = None,
     use_cache: bool = True,
 ) -> ScanResult:
-    """Execute the complete deterministic 5-Axis architectural scan."""
+    """Execute the complete deterministic 4-Axis static architectural scan."""
     root = repo_root.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Repository path does not exist or is not a directory: {root}")
@@ -42,25 +42,10 @@ def run_full_scan(
         use_cache=use_cache,
     )
 
-    file_to_module = {sf.rel_path: sf.module_id for sf in source_files}
-    static_pairs = {(e.source, e.target) for e in raw_edges}
-
-    if use_git and source_files:
-        git_analysis = analyze_git_history(
-            root,
-            file_to_module=file_to_module,
-            static_edge_pairs=static_pairs,
-            max_commits=max_commits,
-            since_days=since_days,
-        )
-    else:
-        git_analysis = GitAnalysis(False, 0, {}, ())
-
     eval_res = evaluate_dsm(
         source_files=source_files,
         raw_edges=raw_edges,
         granularity=granularity,
-        git_analysis=git_analysis,
     )
 
     all_smells: List[CodeSmell] = []
@@ -80,7 +65,6 @@ def run_full_scan(
     zero_cycle_plan = compute_zero_cycle_plan(eval_res)
     actions = build_optimization_playbook(
         eval_res=eval_res,
-        temporal_couplings=git_analysis.temporal_couplings,
         smells=all_smells,
         what_if_cuts=what_if_cuts,
         external_findings=ext_findings,
@@ -103,7 +87,6 @@ def run_full_scan(
         modules=eval_res.modules,
         edges=eval_res.edges,
         coupled_blocks=eval_res.coupled_blocks,
-        temporal_couplings=git_analysis.temporal_couplings,
         smells=tuple(all_smells),
         what_if_cuts=what_if_cuts,
         actions=actions,

@@ -90,8 +90,6 @@ class ScanDiff:
     sccs_after: int
     sdp_before: int
     sdp_after: int
-    hidden_temporal_before: int
-    hidden_temporal_after: int
     shallow_before: int
     shallow_after: int
     resolved_actions: Tuple[str, ...]
@@ -141,8 +139,6 @@ def compute_scan_diff(before_json: Dict[str, Any], after_json: Dict[str, Any]) -
         sccs_after=int(sa["scc_count"]),
         sdp_before=int(sb["sdp_violations"]),
         sdp_after=int(sa["sdp_violations"]),
-        hidden_temporal_before=int(sb["hidden_temporal_couplings"]),
-        hidden_temporal_after=int(sa["hidden_temporal_couplings"]),
         shallow_before=int(sb["shallow_modules"]),
         shallow_after=int(sa["shallow_modules"]),
         resolved_actions=resolved,

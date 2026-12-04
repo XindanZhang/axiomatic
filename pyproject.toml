@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "axiomatic-code"
 version = "0.1.0"
-description = "5-Axis Codebase Architecture Optimizer: MIT Axiomatic Design (FRxDP), DSM Lower-Triangularization, Propagation Cost, Martin SDP, Module Depth, and Git Behavioral Hotspots."
+description = "Deterministic 4-Axis Codebase Architecture Optimizer: MIT Axiomatic Design (FRxDP), DSM Lower-Triangularization, Propagation Cost, Martin SDP, and Parnas/Ousterhout Module Depth."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"

@@ -7,7 +7,7 @@ import os
 import posixpath
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from axiomatic.extractors.common import (
     IGNORED_DIRS,
@@ -210,26 +210,65 @@ def _strip_jsonc_comments(raw: str) -> str:
     return _JSONC_TOKEN_RE.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", raw)
 
 
-def load_tsconfig_aliases(repo_root: Path) -> Tuple[Optional[str], Dict[str, List[str]]]:
-    """Read compilerOptions.baseUrl and paths from tsconfig.json / jsconfig.json."""
-    for name in ("tsconfig.json", "jsconfig.json"):
-        cfg_path = repo_root / name
-        if not cfg_path.is_file():
-            continue
-        try:
-            raw = _strip_jsonc_comments(cfg_path.read_text(encoding="utf-8", errors="ignore"))
-            # Remove trailing commas common in JSONC tsconfig files
-            raw = re.sub(r",\s*([}\]])", r"\1", raw)
-            data = json.loads(raw)
-            opts = data.get("compilerOptions", {})
-            base_url = opts.get("baseUrl")
-            paths = opts.get("paths", {})
-            if isinstance(paths, dict):
-                return base_url, {k: v for k, v in paths.items() if isinstance(v, list)}
-            return base_url, {}
-        except (OSError, ValueError):
-            continue
-    return None, {}
+def _parse_single_tsconfig(cfg_path: Path, depth: int = 0) -> Tuple[Optional[str], Dict[str, List[str]]]:
+    """Read compilerOptions.baseUrl and paths from a tsconfig/jsconfig file (following 1-2 extends hops)."""
+    if not cfg_path.is_file() or depth > 2:
+        return None, {}
+    try:
+        raw = _strip_jsonc_comments(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+        raw = re.sub(r",\s*([}\]])", r"\1", raw)
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None, {}
+    if not isinstance(data, dict):
+        return None, {}
+
+    parent_base: Optional[str] = None
+    parent_paths: Dict[str, List[str]] = {}
+    ext = data.get("extends")
+    if isinstance(ext, str) and ext.startswith("."):
+        ext_cand = (cfg_path.parent / ext).resolve()
+        if not ext_cand.suffix:
+            ext_cand = ext_cand.with_suffix(".json")
+        parent_base, parent_paths = _parse_single_tsconfig(ext_cand, depth + 1)
+
+    opts = data.get("compilerOptions", {})
+    if not isinstance(opts, dict):
+        return parent_base, parent_paths
+    base_url = opts.get("baseUrl") if isinstance(opts.get("baseUrl"), str) else parent_base
+    raw_paths = opts.get("paths")
+    merged_paths = dict(parent_paths)
+    if isinstance(raw_paths, dict):
+        for k, v in raw_paths.items():
+            if isinstance(v, list):
+                merged_paths[k] = [str(x) for x in v]
+    return base_url, merged_paths
+
+
+def load_tsconfig_configs(
+    repo_root: Path,
+    manifests: Optional[Sequence[Path]] = None,
+) -> Dict[str, Tuple[Optional[str], Dict[str, List[str]]]]:
+    """Load all tsconfig.json / jsconfig.json files in repo_root keyed by relative directory."""
+    if manifests is None:
+        found: List[Path] = []
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("."))
+            for nm in ("tsconfig.json", "jsconfig.json"):
+                if nm in filenames:
+                    found.append(Path(dirpath) / nm)
+    else:
+        found = list(manifests)
+
+    # Prefer tsconfig.json over jsconfig.json in the same directory
+    found.sort(key=lambda p: (p.name != "tsconfig.json", p.as_posix()))
+    configs: Dict[str, Tuple[Optional[str], Dict[str, List[str]]]] = {}
+    for cfg_path in found:
+        rel_dir = cfg_path.parent.relative_to(repo_root).as_posix()
+        key = "" if rel_dir == "." else rel_dir
+        if key not in configs:
+            configs[key] = _parse_single_tsconfig(cfg_path)
+    return configs
 
 
 def _try_resolve_candidate(base: str, all_files_set: Set[str]) -> Optional[str]:
@@ -285,17 +324,23 @@ def _extract_pkg_entry(pkg_data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def load_js_workspace_packages(repo_root: Path) -> Dict[str, Tuple[str, Optional[str]]]:
+def load_js_workspace_packages(
+    repo_root: Path,
+    manifests: Optional[Sequence[Path]] = None,
+) -> Dict[str, Tuple[str, Optional[str]]]:
     """Discover TS/JS monorepo workspace packages: package_name -> (pkg_rel_dir, entry_rel_path)."""
     packages: Dict[str, Tuple[str, Optional[str]]] = {}
-    manifests: List[Path] = []
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("."))
-        if "package.json" in filenames:
-            manifests.append(Path(dirpath) / "package.json")
+    if manifests is None:
+        found_manifests: List[Path] = []
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("."))
+            if "package.json" in filenames:
+                found_manifests.append(Path(dirpath) / "package.json")
+    else:
+        found_manifests = list(manifests)
 
-    manifests.sort(key=lambda p: (len(p.relative_to(repo_root).parts), p.as_posix()))
-    for pkg_json in manifests:
+    found_manifests.sort(key=lambda p: (len(p.relative_to(repo_root).parts), p.as_posix()))
+    for pkg_json in found_manifests:
         rel_dir = pkg_json.parent.relative_to(repo_root).as_posix()
         if rel_dir == ".":
             rel_dir = ""
@@ -354,20 +399,62 @@ def _resolve_workspace_package(
     return None
 
 
+def _ancestor_dirs(rel_path: str) -> List[str]:
+    """Return ancestor POSIX directories from deepest parent down to '' (repo root)."""
+    cur = posixpath.dirname(rel_path)
+    out: List[str] = []
+    while cur and cur != ".":
+        out.append(cur)
+        nxt = posixpath.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    out.append("")
+    return out
+
+
+def _match_tsconfig_in_dir(
+    target: str,
+    cfg_dir: str,
+    base_url: Optional[str],
+    aliases: Dict[str, List[str]],
+    all_files_set: Set[str],
+) -> Optional[str]:
+    anchor = posixpath.join(cfg_dir, base_url) if (cfg_dir and base_url) else (cfg_dir or base_url or "")
+    for pattern, replacements in aliases.items():
+        if pattern.endswith("/*"):
+            prefix = pattern[:-1]
+            if target.startswith(prefix):
+                rest = target[len(prefix) :]
+                for rep in replacements:
+                    rep_prefix = rep[:-1] if rep.endswith("/*") else rep
+                    hit = _try_resolve_candidate(posixpath.join(anchor, rep_prefix + rest), all_files_set)
+                    if hit:
+                        return hit
+        elif target == pattern:
+            for rep in replacements:
+                hit = _try_resolve_candidate(posixpath.join(anchor, rep), all_files_set)
+                if hit:
+                    return hit
+    if base_url is not None:
+        hit = _try_resolve_candidate(posixpath.join(anchor, target), all_files_set)
+        if hit:
+            return hit
+    return None
+
+
 def resolve_ts_js_import(
     source_rel: str,
     raw_imp: RawImport,
     all_files_set: Set[str],
     *,
-    base_url: Optional[str] = None,
-    path_aliases: Optional[Dict[str, List[str]]] = None,
+    tsconfig_configs: Optional[Dict[str, Tuple[Optional[str], Dict[str, List[str]]]]] = None,
     workspace_packages: Optional[Dict[str, Tuple[str, Optional[str]]]] = None,
 ) -> List[str]:
-    """Resolve relative, tsconfig alias, monorepo workspace, or baseUrl TS/JS imports."""
+    """Resolve relative, nearest-tsconfig alias, monorepo workspace, or `@/` TS/JS imports."""
     target = raw_imp.raw_target
     if not target:
         return []
-    aliases = path_aliases or {}
 
     # 1. Relative import
     if target.startswith("."):
@@ -376,24 +463,16 @@ def resolve_ts_js_import(
         hit = _try_resolve_candidate(joined, all_files_set)
         return [hit] if hit and hit != source_rel else []
 
-    # 2. tsconfig path aliases (e.g. "@/*": ["src/*"])
-    for pattern, replacements in aliases.items():
-        if pattern.endswith("/*"):
-            prefix = pattern[:-1]
-            if target.startswith(prefix):
-                rest = target[len(prefix) :]
-                for rep in replacements:
-                    rep_prefix = rep[:-1] if rep.endswith("/*") else rep
-                    cand_base = posixpath.join(base_url or "", rep_prefix + rest)
-                    hit = _try_resolve_candidate(cand_base, all_files_set)
-                    if hit and hit != source_rel:
-                        return [hit]
-        elif target == pattern:
-            for rep in replacements:
-                cand_base = posixpath.join(base_url or "", rep)
-                hit = _try_resolve_candidate(cand_base, all_files_set)
-                if hit and hit != source_rel:
-                    return [hit]
+    # 2. Nearest-ancestor tsconfig.json / jsconfig.json path aliases & baseUrl
+    ancestors = _ancestor_dirs(source_rel)
+    if tsconfig_configs:
+        for anc in ancestors:
+            cfg = tsconfig_configs.get(anc)
+            if cfg is None:
+                continue
+            hit = _match_tsconfig_in_dir(target, anc, cfg[0], cfg[1], all_files_set)
+            if hit and hit != source_rel:
+                return [hit]
 
     # 3. Monorepo workspace packages (pnpm / yarn / npm workspaces)
     if workspace_packages:
@@ -401,16 +480,13 @@ def resolve_ts_js_import(
         if hit and hit != source_rel:
             return [hit]
 
-    # 4. Common implicit alias `@/` -> `src/`
+    # 4. Implicit `@/` convention (package-local `src/` or package root first, then repo `src/`)
     if target.startswith("@/"):
-        hit = _try_resolve_candidate("src/" + target[2:], all_files_set)
-        if hit and hit != source_rel:
-            return [hit]
-
-    # 5. baseUrl resolution
-    if base_url:
-        hit = _try_resolve_candidate(posixpath.join(base_url, target), all_files_set)
-        if hit and hit != source_rel:
-            return [hit]
+        sub = target[2:]
+        for anc in ancestors:
+            for cand in (posixpath.join(anc, "src", sub), posixpath.join(anc, sub)):
+                hit = _try_resolve_candidate(cand, all_files_set)
+                if hit and hit != source_rel:
+                    return [hit]
 
     return []

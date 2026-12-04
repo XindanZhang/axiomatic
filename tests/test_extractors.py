@@ -1,10 +1,9 @@
-"""Tests for multi-language extractors (Python, TS, Go, Rust, Java) and real Git behavioral mining."""
+"""Tests for multi-language static extractors, workspace/tsconfig resolvers, and incremental cache."""
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +13,7 @@ from axiomatic.extractors.common import strip_c_style_comments, strip_hash_comme
 from axiomatic.pipeline import run_full_scan
 
 
-class TestExtractorsAndGit(unittest.TestCase):
+class TestExtractors(unittest.TestCase):
     def test_typescript_with_tsconfig_alias_and_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -33,7 +32,7 @@ class TestExtractorsAndGit(unittest.TestCase):
                 "export function greet(u: User) { return u.id; }\n",
                 encoding="utf-8",
             )
-            _, sfs, edges = scan_repository(root, level="file")
+            _, sfs, edges = scan_repository(root, level="file", use_cache=False)
             self.assertEqual(len(sfs), 2)
             self.assertEqual(len(edges), 1)
             self.assertEqual((edges[0].source, edges[0].target), ("service", "types"))
@@ -53,7 +52,7 @@ class TestExtractorsAndGit(unittest.TestCase):
                 "use super::a::start;\npub fn helper() { start(); }\n",
                 encoding="utf-8",
             )
-            res = run_full_scan(root, level="file", use_git=False, with_deslop="off")
+            res = run_full_scan(root, level="file", with_deslop="off", use_cache=False)
             self.assertEqual(res.summary.matrix_classification, "COUPLED")
             self.assertEqual(res.summary.scc_count, 1)
             self.assertEqual(set(res.coupled_blocks[0].modules), {"a", "b"})
@@ -71,7 +70,7 @@ class TestExtractorsAndGit(unittest.TestCase):
                 'package app\nimport (\n\t"fmt"\n\t"example.com/myproj/store"\n)\nfunc Run(r store.Repo) { fmt.Println(r) }\n',
                 encoding="utf-8",
             )
-            res = run_full_scan(root, level="dir", use_git=False, with_deslop="off")
+            res = run_full_scan(root, level="dir", with_deslop="off", use_cache=False)
             self.assertEqual(res.summary.matrix_classification, "DECOUPLED")
             self.assertEqual(len(res.edges), 1)
             self.assertEqual((res.edges[0].source, res.edges[0].target), ("app", "store"))
@@ -91,18 +90,16 @@ class TestExtractorsAndGit(unittest.TestCase):
                 "    return inner(x) if x else b.helper()\n",
                 encoding="utf-8",
             )
-            _, sfs, edges = scan_repository(root, level="file")
+            _, sfs, edges = scan_repository(root, level="file", use_cache=False)
             edge_pairs = {(e.source, e.target) for e in edges}
             self.assertIn(("a", "b"), edge_pairs)
             a_sf = next(f for f in sfs if f.rel_path.endswith("a.py"))
-            # Non-overlapping: outer has 1 `IfExp`, inner has 1 `IfExp` -> total_cc = 1 + 2 = 3 (not double-counted!)
             self.assertEqual(a_sf.cyclomatic_complexity, 3)
             self.assertEqual(a_sf.max_function_complexity, 2)
 
-    def test_tsconfig_schema_url_and_rust_nested_use_and_git_braces(self) -> None:
+    def test_tsconfig_schema_url_and_rust_nested_use(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1. tsconfig with https:// URL must NOT corrupt JSONC stripping
             (root / "tsconfig.json").write_text(
                 '{\n  // comment\n  "$schema": "https://json.schemastore.org/tsconfig",\n'
                 '  "compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}\n}\n',
@@ -115,12 +112,11 @@ class TestExtractorsAndGit(unittest.TestCase):
                 "export function f(cb: (v: number) => void, a: number, b: number, c: number, d: number, e: number) { return X; }\n",
                 encoding="utf-8",
             )
-            _, sfs, edges = scan_repository(root, level="file", languages=["ts"])
+            _, sfs, edges = scan_repository(root, level="file", languages=["ts"], use_cache=False)
             self.assertEqual(len(edges), 1)
             y_sf = next(f for f in sfs if f.rel_path.endswith("y.ts"))
             self.assertEqual(y_sf.max_param_count, 6)
 
-            # 2. Rust nested brace + trailing sibling `use crate::{foo::{bar}, qux};`
             rs_root = Path(tmp) / "rsproj"
             (rs_root / "src" / "foo").mkdir(parents=True)
             (rs_root / "Cargo.toml").write_text('[package]\nname = "rsproj"\n\n[[bin]]\nname = "wrong"\n', encoding="utf-8")
@@ -129,14 +125,13 @@ class TestExtractorsAndGit(unittest.TestCase):
             (rs_root / "src" / "foo" / "bar.rs").write_text("pub fn b() {}\n", encoding="utf-8")
             (rs_root / "src" / "qux.rs").write_text("pub fn q() {}\n", encoding="utf-8")
             (rs_root / "src" / "entry.rs").write_text("use crate::{foo::{bar}, qux};\n", encoding="utf-8")
-            _, _, rs_edges = scan_repository(rs_root, level="file", languages=["rust"])
+            _, _, rs_edges = scan_repository(rs_root, level="file", languages=["rust"], use_cache=False)
             rs_pairs = {(e.source, e.target) for e in rs_edges}
             self.assertIn(("entry", "foo/bar"), rs_pairs)
             self.assertIn(("entry", "qux"), rs_pairs)
 
-    def test_neon_edge_cases_rust_lifetimes_target_dir_ts_semicolon_free_and_git_braces(self) -> None:
+    def test_rust_lifetimes_target_dir_and_ts_semicolon_free(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            # 1. Rust lifetimes `'static` + `target/package` Cargo.toml must NOT break extraction or crate mapping
             rs_root = Path(tmp) / "rs_life"
             (rs_root / "src").mkdir(parents=True)
             (rs_root / "target" / "package" / "my-app-0.1.0").mkdir(parents=True)
@@ -153,14 +148,13 @@ class TestExtractorsAndGit(unittest.TestCase):
                 "pub fn real() { hi(); }\n",
                 encoding="utf-8",
             )
-            _, rs_sfs, rs_edges = scan_repository(rs_root, level="file", languages=["rust"])
+            _, rs_sfs, rs_edges = scan_repository(rs_root, level="file", languages=["rust"], use_cache=False)
             rs_pairs = {(e.source, e.target) for e in rs_edges}
             self.assertIn(("a", "b"), rs_pairs)
             a_sf = next(f for f in rs_sfs if f.rel_path.endswith("a.rs"))
             self.assertEqual(a_sf.public_symbols, 2)
             self.assertFalse(any("ghost" in i.raw_target for i in a_sf.imports))
 
-            # 2. Semicolon-free TS/JS `export` must NOT swallow next `import` or template string
             ts_root = Path(tmp) / "ts_semi"
             ts_root.mkdir()
             (ts_root / "user.ts").write_text("export interface User { id: string }\n", encoding="utf-8")
@@ -175,32 +169,12 @@ class TestExtractorsAndGit(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            _, ts_sfs, _ = scan_repository(ts_root, level="file", languages=["ts"])
+            _, ts_sfs, _ = scan_repository(ts_root, level="file", languages=["ts"], use_cache=False)
             app_sf = next(f for f in ts_sfs if f.rel_path == "app.ts")
             imp_map = {i.raw_target: i for i in app_sf.imports}
             self.assertEqual(set(imp_map.keys()), {"./user", "./util"})
             self.assertEqual((imp_map["./user"].line, imp_map["./user"].kind), (2, "type_import"))
             self.assertEqual((imp_map["./util"].line, imp_map["./util"].is_wildcard), (4, True))
-
-            # 3. Git `-z` rename with literal braces `app/{old}/page.ts` -> `app/{new}/page.ts`
-            git_root = Path(tmp) / "git_brace"
-            (git_root / "app" / "{old}").mkdir(parents=True)
-
-            def git(*args: str) -> None:
-                subprocess.run(["git", "-C", str(git_root), *args], check=True, capture_output=True)
-
-            git("init")
-            git("config", "user.email", "dev@example.com")
-            git("config", "user.name", "Dev")
-            (git_root / "app" / "{old}" / "page.ts").write_text("export const x = 1;\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-m", "init brace route")
-            (git_root / "app" / "{new}").mkdir(parents=True)
-            git("mv", "app/{old}/page.ts", "app/{new}/page.ts")
-            git("commit", "-m", "rename brace route")
-            res = run_full_scan(git_root, level="file", use_git=True, with_deslop="off")
-            self.assertTrue(res.summary.git_available)
-            self.assertEqual(res.modules["page"].commits, 1)
 
     def test_rust_mod_tree_and_cfg_test_ignored_in_prod_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -221,43 +195,12 @@ class TestExtractorsAndGit(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            # Default production scan: 0 cycles (`pub mod child;` is tree declaration),
-            # `tests.rs` excluded, and `#[cfg(test)]` `use crate::other::Helper` stripped!
-            res = run_full_scan(root, level="file", use_git=False, with_deslop="off")
+            res = run_full_scan(root, level="file", with_deslop="off", use_cache=False)
             self.assertEqual(res.summary.matrix_classification, "DECOUPLED")
             self.assertEqual(res.summary.scc_count, 0)
             self.assertNotIn("tests", res.ordered_modules)
             edge_pairs = {(e.source, e.target) for e in res.edges}
             self.assertEqual(edge_pairs, {("child", "lib")})
-
-    def test_git_hidden_temporal_coupling_with_zero_static_imports(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-
-            def git(*args: str) -> None:
-                subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
-
-            git("init")
-            git("config", "user.email", "dev@example.com")
-            git("config", "user.name", "Dev")
-
-            # Two modules with ZERO static imports between them, co-changed 4 times!
-            for i in range(4):
-                (root / "schema.py").write_text(f"VERSION = {i}\ndef validate(x): return x == {i}\n", encoding="utf-8")
-                (root / "serializer.py").write_text(f"FMT = {i}\ndef encode(x): return str(x) + '{i}'\n", encoding="utf-8")
-                (root / "independent.py").write_text("def noop(): return 0\n", encoding="utf-8")
-                git("add", ".")
-                git("commit", "-m", f"sync schema and serializer v{i}")
-
-            res = run_full_scan(root, level="file", use_git=True, with_deslop="off")
-            self.assertTrue(res.summary.git_available)
-            self.assertEqual(res.summary.total_edges, 0)
-            self.assertEqual(res.summary.hidden_temporal_couplings, 1)
-            tc = res.temporal_couplings[0]
-            self.assertFalse(tc.has_static_edge)
-            self.assertEqual({tc.module_a, tc.module_b}, {"schema", "serializer"})
-            self.assertEqual(tc.co_changes, 4)
-            self.assertAlmostEqual(tc.confidence, 1.0)
 
     def test_c_regex_comment_stripping_rust_raw_strings_and_hash_triples(self) -> None:
         rust_src = (
@@ -287,13 +230,18 @@ class TestExtractorsAndGit(unittest.TestCase):
         self.assertNotIn("full line comment", h_stripped)
         self.assertEqual(h_stripped.count("\n"), hash_src.count("\n"))
 
-    def test_ts_js_monorepo_workspace_package_resolution(self) -> None:
+    def test_ts_js_monorepo_workspace_and_nested_tsconfig_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "package.json").write_text(
-                '{"name": "mono", "private": true, "workspaces": ["packages/*"]}\n',
+                '{"name": "mono", "private": true, "workspaces": ["packages/*", "apps/*"]}\n',
                 encoding="utf-8",
             )
+            (root / "tsconfig.base.json").write_text(
+                '{"compilerOptions": {"strict": true}}\n',
+                encoding="utf-8",
+            )
+            # 1. Shared workspace package `@demo/core`
             (root / "packages" / "core" / "src").mkdir(parents=True)
             (root / "packages" / "core" / "package.json").write_text(
                 '{"name": "@demo/core", "exports": {".": {"import": "./dist/index.js"}}}\n',
@@ -305,14 +253,22 @@ class TestExtractorsAndGit(unittest.TestCase):
             (root / "packages" / "core" / "src" / "utils.ts").write_text(
                 "export function fmt(x: number) { return String(x); }\n", encoding="utf-8"
             )
-            (root / "packages" / "app" / "src").mkdir(parents=True)
-            (root / "packages" / "app" / "package.json").write_text(
-                '{"name": "@demo/app"}\n', encoding="utf-8"
+
+            # 2. Sub-app `apps/web` with its OWN nested `tsconfig.json` mapping `@/*` -> `./*`
+            (root / "apps" / "web" / "lib").mkdir(parents=True)
+            (root / "apps" / "web" / "app").mkdir(parents=True)
+            (root / "apps" / "web" / "tsconfig.json").write_text(
+                '{"extends": "../../tsconfig.base.json", "compilerOptions": {"paths": {"@/*": ["./*"]}}}\n',
+                encoding="utf-8",
             )
-            (root / "packages" / "app" / "src" / "main.ts").write_text(
+            (root / "apps" / "web" / "lib" / "cn.ts").write_text(
+                "export function cn(a: string) { return a; }\n", encoding="utf-8"
+            )
+            (root / "apps" / "web" / "app" / "page.tsx").write_text(
                 'import { CORE_ID } from "@demo/core";\n'
                 'import { fmt } from "@demo/core/utils";\n'
-                "export const out = fmt(CORE_ID);\n",
+                'import { cn } from "@/lib/cn";\n'
+                "export const view = cn(fmt(CORE_ID));\n",
                 encoding="utf-8",
             )
 
@@ -321,8 +277,9 @@ class TestExtractorsAndGit(unittest.TestCase):
             self.assertEqual(
                 pairs,
                 {
-                    ("app/src/main", "core/src"): 1,
-                    ("app/src/main", "core/src/utils"): 1,
+                    ("apps/web/app/page", "packages/core/src"): 1,
+                    ("apps/web/app/page", "packages/core/src/utils"): 1,
+                    ("apps/web/app/page", "apps/web/lib/cn"): 1,
                 },
             )
 
@@ -337,12 +294,10 @@ class TestExtractorsAndGit(unittest.TestCase):
             prev_env = os.environ.get("AXIOMATIC_CACHE_DIR")
             os.environ["AXIOMATIC_CACHE_DIR"] = str(cache_dir)
             try:
-                # 1. Bypass cache writes nothing
                 _, _, e0 = scan_repository(root, level="file", use_cache=False)
                 self.assertEqual(e0, [])
                 self.assertFalse(cache_dir.exists())
 
-                # 2. Cached scan writes cache file and serves hit on 2nd scan
                 _, _, e1 = scan_repository(root, level="file", use_cache=True)
                 self.assertEqual(e1, [])
                 cache_files = list(cache_dir.glob("extract-v*.json"))
@@ -350,7 +305,6 @@ class TestExtractorsAndGit(unittest.TestCase):
                 _, _, e2 = scan_repository(root, level="file", use_cache=True)
                 self.assertEqual(e2, [])
 
-                # 3. Editing a.py invalidates its cache entry immediately
                 (root / "a.py").write_text("import b\ndef fa(): return b.fb() + 10\n", encoding="utf-8")
                 _, _, e3 = scan_repository(root, level="file", use_cache=True)
                 self.assertEqual({(e.source, e.target) for e in e3}, {("a", "b")})

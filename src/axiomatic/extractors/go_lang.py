@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Sequence
 
 from axiomatic.extractors.common import (
     IGNORED_DIRS,
@@ -158,17 +158,20 @@ def extract_go_file(rel_path: str, text: str, module_id: str) -> SourceFile:
     )
 
 
-def load_go_modules(repo_root: Path) -> Dict[str, str]:
+def load_go_modules(repo_root: Path, manifests: Optional[Sequence[Path]] = None) -> Dict[str, str]:
     """Map go.mod module path -> relative directory prefix inside repo_root, pruning IGNORED_DIRS."""
     mods: Dict[str, str] = {}
-    manifests: List[Path] = []
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("."))
-        if "go.mod" in filenames:
-            manifests.append(Path(dirpath) / "go.mod")
+    if manifests is None:
+        found_manifests: List[Path] = []
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("."))
+            if "go.mod" in filenames:
+                found_manifests.append(Path(dirpath) / "go.mod")
+    else:
+        found_manifests = list(manifests)
 
-    manifests.sort(key=lambda p: (len(p.relative_to(repo_root).parts), p.as_posix()))
-    for gomod in manifests:
+    found_manifests.sort(key=lambda p: (len(p.relative_to(repo_root).parts), p.as_posix()))
+    for gomod in found_manifests:
         rel_dir = gomod.parent.relative_to(repo_root).as_posix()
         if rel_dir == ".":
             rel_dir = ""

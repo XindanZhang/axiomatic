@@ -196,3 +196,59 @@ def topological_scc_condensation(
                 ready.append(consumer)
                 ready.sort(key=lambda cid: (comp_layer[cid], -len(comp_rdeps[cid]), all_sccs[cid][0]))
     return ordered_cids, comp_layer
+
+
+def compute_scc_reachability_bitmasks(
+    nodes: Sequence[str],
+    adj: Dict[str, Set[str]],
+) -> Tuple[List[List[str]], List[int], Dict[int, int], List[int], List[int], float]:
+    """Compute SCC condensation + exact transitive reachability bitmasks in O((V+E) * V/64) C-int ops.
+
+    Returns (all_sccs, ordered_cids, comp_layer, dep_masks_by_cid, rdep_masks_by_cid, propagation_cost).
+    """
+    node_list = list(nodes)
+    n = len(node_list)
+    if n == 0:
+        return [], [], {}, [], [], 0.0
+
+    node_idx = {u: i for i, u in enumerate(node_list)}
+    all_sccs = tarjan_scc(node_list, adj)
+    ordered_cids, comp_layer = topological_scc_condensation(all_sccs, adj)
+
+    num_c = len(all_sccs)
+    node_to_comp = {u: cid for cid, comp in enumerate(all_sccs) for u in comp}
+    comp_deps: List[Set[int]] = [set() for _ in range(num_c)]
+    comp_rdeps: List[Set[int]] = [set() for _ in range(num_c)]
+    for u, targets in adj.items():
+        cu = node_to_comp[u]
+        for v in targets:
+            if v in node_to_comp:
+                cv = node_to_comp[v]
+                if cu != cv:
+                    comp_deps[cu].add(cv)
+                    comp_rdeps[cv].add(cu)
+
+    own_masks = [0] * num_c
+    for cid, comp in enumerate(all_sccs):
+        m = 0
+        for u in comp:
+            m |= 1 << node_idx[u]
+        own_masks[cid] = m
+
+    dep_masks = list(own_masks)
+    for cid in ordered_cids:
+        dm = dep_masks[cid]
+        for dep_cid in comp_deps[cid]:
+            dm |= dep_masks[dep_cid]
+        dep_masks[cid] = dm
+
+    rdep_masks = list(own_masks)
+    for cid in reversed(ordered_cids):
+        rm = rdep_masks[cid]
+        for rdep_cid in comp_rdeps[cid]:
+            rm |= rdep_masks[rdep_cid]
+        rdep_masks[cid] = rm
+
+    total_ones = sum(len(all_sccs[cid]) * bin(dep_masks[cid]).count("1") for cid in range(num_c))
+    pc = round(total_ones / (n * n), 4)
+    return all_sccs, ordered_cids, comp_layer, dep_masks, rdep_masks, pc

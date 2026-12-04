@@ -1,21 +1,20 @@
 ---
 name: axiomatic-architect
 description: >-
-  Run a comprehensive 5-Axis Codebase Architecture Audit and First-Principles Optimization loop
+  Run a deterministic 4-Axis Codebase Architecture Audit and First-Principles Optimization loop
   combining MIT Axiomatic Design (exact FRxDP lower-triangularization + code penetration
-  A_eff = bool(A * (I+D)*)), Harvard/MIT DSM & Propagation Cost, What-If Cycle Cut Simulation,
-  Robert C. Martin SDP/Main Sequence, Parnas/Ousterhout Module Depth & Connascence, and
-  Tornhill/Khononov Git Behavioral Hotspots & Hidden Temporal Coupling. Use when asked to audit,
-  decouple, untangle, optimize, or perform MIT Axiomatic Design analysis on any codebase.
+  A_eff = bool(A * (I+D)*)), Harvard/MIT DSM & Propagation Cost, Zero-Cycle Minimal Cut Roadmap,
+  Robert C. Martin SDP/Main Sequence, and Parnas/Ousterhout Module Depth & Connascence. Use when
+  asked to audit, decouple, untangle, optimize, or perform MIT Axiomatic Design analysis on any codebase.
 ---
 
-# Axiomatic Architect — 5-Axis Codebase Optimization Protocol
+# Axiomatic Architect — 4-Axis Deterministic Codebase Optimization Protocol
 
 Never guess software coupling by reading only a README or filenames, and never refactor blindly without verifying measurable architectural gain. Follow this deterministic 4-phase loop.
 
 ---
 
-## Phase 1 — Deterministic 5-Axis Ground-Truth Scan (Zero Hallucination)
+## Phase 1 — Deterministic 4-Axis Ground-Truth Scan (Zero Hallucination)
 
 Run `axiomatic` (or fallback `python3 <skill_dir>/scripts/run_axiomatic.py`) on the target repository:
 
@@ -24,18 +23,17 @@ axiomatic scan <REPO_PATH> --json-out /tmp/axiomatic_before.json
 ```
 
 If the repository is large (>40 files), also inspect specific subsystems with `--level depth:2` or `--level file --exclude ...`.
-Optionally generate the interactive visual report so the user can inspect the DSM heatmap:
+Optionally generate the standalone interactive visual report so the user can inspect the DSM heatmap:
 
 ```bash
 axiomatic report <REPO_PATH> -o axiomatic-report.html
 ```
 
-Inspect **all 5 axes** from the scan output:
-1. **Axis 1 (MIT Axiom 1 — DSM)**: Are there `▲` upper-triangle feedback edges or coupled SCCs ("pirate-ship zones")? Note the **What-If Highest-Leverage Cycle Cuts**.
+Inspect **all 4 structural axes** from the scan output:
+1. **Axis 1 (MIT Axiom 1 — DSM)**: Are there `▲` upper-triangle feedback edges or coupled SCCs ("pirate-ship zones")? Note the **Zero-Cycle Minimal Cut Roadmap** and **What-If Highest-Leverage Cycle Cuts**.
 2. **Axis 2 (Harvard/MIT Economy)**: What is **Propagation Cost (%)** and **Core Ratio (%)**?
-3. **Axis 3 (Robert C. Martin SDP & Main Sequence)**: Are stable widely-used modules (`low I`) inverted to depend on volatile unstable modules (`high I`)? Any volatile Zone-of-Pain modules?
-4. **Axis 4 (Parnas / Ousterhout / Connascence)**: Any shallow modules, God modules, mutable globals, cross-module private/wildcard imports, or `>=6` positional parameter functions (CoP)? If `deslop-please` findings are bridged, include its `field-leak` / `time-in-test` items.
-5. **Axis 5 (Tornhill / Khononov Git Behavior)**: Which modules top the **Pain Score** (Complexity × Volatility × Blast Radius)? Are there **Hidden Temporal Couplings (`◆`)** — pairs that co-change frequently in Git with **0 static imports**?
+3. **Axis 3 (Robert C. Martin SDP & Main Sequence)**: Are stable widely-used modules (`low I`) inverted to depend on unstable modules (`high I`)? Any complex concrete Zone-of-Pain foundations?
+4. **Axis 4 (Parnas / Ousterhout / Connascence & Structural Pain)**: Which modules top the **Structural Pain Score** (Complexity × Blast Radius)? Any shallow modules, God modules, mutable globals, cross-module private/wildcard imports, or `>=6` positional parameter functions (CoP)? If `deslop-please` findings are bridged, include its `field-leak` / `time-in-test` items.
 
 ---
 
@@ -66,18 +64,16 @@ Check BOTH matrices:
 
 ## Phase 3 — First-Principles Optimization Plan (No Mechanical Cheating!)
 
-Consult [references/design-laws.md](references/design-laws.md) and prioritize fixes by **Khononov Pain × What-If Impact**:
+Consult [references/design-laws.md](references/design-laws.md) and prioritize fixes by **Zero-Cycle Roadmap & Structural Pain**:
 
-1. **Break Pirate-Ship Cycles (Axis 1 & 2)** — Start with the #1 **What-If Cut** that drops SCCs and Propagation Cost most:
+1. **Break Pirate-Ship Cycles (Axis 1 & 2)** — Follow the **Zero-Cycle Minimal Cut Roadmap** (or top **What-If Cut**):
    - *Dependency Inversion (DIP / Ports & Adapters)*: Own a tiny Protocol/Interface/Trait in the lower/stable layer; inject the concrete implementation from above.
    - *Extract Leaf Design Rule (Baldwin & Clark)*: Pull shared data contracts/DTOs/types into a zero-dependency L0 leaf module.
    - *Lift Orchestration (Coordinator)*: Instead of sibling modules calling each other, introduce a thin higher-layer orchestrator that calls both in sequence.
-   - *Merge False Split*: If two modules actually guard the **same** Parnas Design Secret and always change together, merge them into one deeper module.
+   - *Merge False Split*: If two modules actually guard the **same** Parnas Design Secret, merge them into one deeper module.
 2. **Fix Martin SDP Stability Inversions (Axis 3)**:
-   - Never let a stable foundation (`low I`, high `Ca`) import an unstable volatile leaf (`high I`). Invert the dependency with a contract owned by the stable module.
-3. **Eliminate Hidden Temporal Coupling (Axis 5)**:
-   - Inspect the co-changing commits. Consolidate duplicated rules/schemas into one authoritative DP (Common Closure / Single Source of Truth) or co-locate tightly co-evolving code.
-4. **Split High-Pain God Modules & Deepen Shallow Modules (Axis 4 & 5)**:
+   - Never let a stable foundation (`low I`, high `Ca`) import an unstable leaf (`high I`). Invert the dependency with a contract owned by the stable module.
+3. **Split High-Pain God Modules & Deepen Shallow Modules (Axis 4)**:
    - Separate **Functional Core** (pure deterministic logic) from **Imperative Shell** (I/O, DB, HTTP, clocks — Rich Hickey / Bernhardt).
    - Partition by **Design Secrets & FRs** (Parnas), never by chronological step order (Temporal Decomposition).
    - Hide noisy internal helpers behind 2–5 deep facade operations (Ousterhout, `<= 7` public surface).
@@ -98,4 +94,4 @@ axiomatic diff /tmp/axiomatic_before.json /tmp/axiomatic_after.json --fail-on-re
 
 If an `FR × DP` matrix was created, re-run `axiomatic verify /tmp/fr_dp.json --repo <REPO_PATH>` (updating `code_modules` if modules were split/extracted) and confirm `[A_eff]` moved toward lower-triangular / diagonal!
 
-Report exact before → after deltas (Health Score, Classification, Propagation Cost %, Upper-Triangle Edges, SCCs, SDP Inversions, Hidden Temporal Couplings, and `[A_eff]` status).
+Report exact before → after deltas (Health Score, Classification, Propagation Cost %, Upper-Triangle Edges, SCCs, SDP Inversions, and `[A_eff]` status).

@@ -21,12 +21,11 @@ from axiomatic.render_terminal import (
 
 AGENTS_MD_SNIPPET = """## Architecture Quality Gate (`axiomatic`)
 
-- Run `axiomatic scan .` to check 5-axis architectural health (MIT Axiomatic Design DSM lower-triangularity, Propagation Cost, Robert Martin SDP, Ousterhout Module Depth, and Tornhill/Khononov Git Hotspots & Hidden Temporal Coupling).
+- Run `axiomatic scan .` to check deterministic 4-axis architectural health (MIT Axiomatic Design DSM lower-triangularity, Harvard Propagation Cost, Robert Martin SDP, and Parnas/Ousterhout Module Depth & Connascence).
 - Every architectural issue MUST be fixed from **first principles** — never silence warnings with mechanical wrappers or cosmetic file moves:
   - **Upper-triangle feedback / SCC (`axiomatic-dsm`)**: Determine the intended dependency direction (lower-triangular DAG). Break cycles via Dependency Inversion (Protocol/Interface/Port), extract a shared leaf Design Rule, or lift orchestration into a higher Coordinator.
   - **Stability Inversion (`martin-sdp`)**: Stable widely-depended modules (`low I`) must never depend on volatile unstable modules (`high I`). Invert the arrow using an abstraction owned by the stable module.
-  - **Hidden Temporal Coupling (`temporal-coupling`)**: Modules that co-change in Git with zero static imports share a hidden Design Secret (copy-paste, implicit protocol, shared schema). Consolidate that secret behind one authoritative module.
-  - **God / Shallow Modules & Connascence (`module-depth`, `git-hotspot`, `connascence`)**: Split unrelated FRs into independent DPs, separate pure domain logic (Functional Core) from I/O (Imperative Shell), hide private helpers behind 2-5 deep facade operations, and downgrade strong Connascence (globals, >=6 positional params, wildcard imports).
+  - **God / Shallow Modules & Connascence (`module-depth`, `structural-hotspot`, `connascence`)**: Split unrelated FRs into independent DPs, separate pure domain logic (Functional Core) from I/O (Imperative Shell), hide private helpers behind 2-5 deep facade operations, and downgrade strong Connascence (globals, >=6 positional params, wildcard imports).
 - Before refactoring, capture a baseline (`axiomatic scan . --json-out before.json`); after refactoring, prove objective improvement with `axiomatic scan . --json-out after.json && axiomatic diff before.json after.json`.
 - For major features or architecture reviews, map Functional Requirements (FRs) to real code modules (DPs) and verify ground-truth decoupling with `axiomatic verify fr_dp.json --repo .`.
 """
@@ -52,10 +51,7 @@ def _add_scan_args(p: argparse.ArgumentParser) -> None:
         default=[],
         help="Additional glob pattern(s) to exclude (repeatable)",
     )
-    p.add_argument("--no-git", action="store_true", help="Skip Git history hotspot/temporal mining")
     p.add_argument("--no-cache", action="store_true", help="Bypass incremental file extraction cache")
-    p.add_argument("--max-commits", type=int, default=500, help="Max Git commits to analyze (default: 500)")
-    p.add_argument("--since-days", type=int, default=None, help="Restrict Git mining to last N days")
     p.add_argument(
         "--with-deslop",
         choices=("auto", "on", "off"),
@@ -70,13 +66,13 @@ def _add_scan_args(p: argparse.ArgumentParser) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="axiomatic",
-        description="5-Axis Codebase Architecture Analyzer & MIT Axiomatic Design Optimizer",
+        description="Deterministic 4-Axis Codebase Architecture Analyzer & MIT Axiomatic Design Optimizer",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # 1. scan
-    p_scan = sub.add_parser("scan", help="Run 5-Axis deterministic codebase scan (DSM + Git + Playbook)")
+    p_scan = sub.add_parser("scan", help="Run 4-Axis deterministic static codebase scan (DSM + SDP + Playbook)")
     _add_scan_args(p_scan)
     p_scan.add_argument("--no-matrix", action="store_true", help="Hide ASCII DSM matrix")
     p_scan.add_argument("--json-out", type=Path, default=None, help="Write full scan JSON to path")
@@ -94,7 +90,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # 2. report
-    p_rep = sub.add_parser("report", help="Generate standalone interactive HTML 5-Axis Dashboard")
+    p_rep = sub.add_parser("report", help="Generate standalone interactive HTML 4-Axis Dashboard")
     _add_scan_args(p_rep)
     p_rep.add_argument("-o", "--output", type=Path, default=Path("axiomatic-report.html"), help="HTML output path")
     p_rep.add_argument("--matrix", type=Path, default=None, help="Optional FR x DP JSON to embed in dashboard")
@@ -185,7 +181,6 @@ def _cmd_verify(args: argparse.Namespace, use_color: bool) -> int:
                 languages=args.languages,
                 include_tests=args.include_tests,
                 exclude_patterns=args.exclude,
-                use_git=False,
                 with_deslop="off",
                 use_cache=not args.no_cache,
             )
@@ -214,9 +209,6 @@ def _cmd_scan_family(args: argparse.Namespace, use_color: bool) -> int:
             languages=args.languages,
             include_tests=args.include_tests,
             exclude_patterns=args.exclude,
-            use_git=not args.no_git,
-            max_commits=args.max_commits,
-            since_days=args.since_days,
             with_deslop=args.with_deslop,
             allowlist_path=args.allow,
             use_cache=not args.no_cache,
@@ -256,7 +248,7 @@ def _cmd_scan_family(args: argparse.Namespace, use_color: bool) -> int:
         html_doc = render_html_dashboard(result, verdict=verdict)
         _write_text_safe(args.output, html_doc)
         print(
-            f"Generated 5-Axis Axiomatic HTML dashboard -> {args.output.resolve()} "
+            f"Generated 4-Axis Axiomatic HTML dashboard -> {args.output.resolve()} "
             f"[{result.summary.grade} · {result.summary.health_score}/100 · {result.summary.matrix_classification}]"
         )
         return 0

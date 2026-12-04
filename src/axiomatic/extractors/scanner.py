@@ -43,7 +43,7 @@ from axiomatic.extractors.rust_lang import (
 from axiomatic.extractors.ts_js_lang import (
     extract_ts_js_file,
     load_js_workspace_packages,
-    load_tsconfig_aliases,
+    load_tsconfig_configs,
     resolve_ts_js_import,
 )
 from axiomatic.models import DependencyEdge, DependencyEvidence, SourceFile, tree_distance
@@ -51,13 +51,22 @@ from axiomatic.models import DependencyEdge, DependencyEvidence, SourceFile, tre
 _PARALLEL_THRESHOLD = 150
 
 
-def discover_source_files(
+@dataclass(frozen=True)
+class _RepoWalkResult:
+    source_files: List[Tuple[str, str]]
+    tsconfig_paths: List[Path]
+    package_json_paths: List[Path]
+    cargo_toml_paths: List[Path]
+    go_mod_paths: List[Path]
+
+
+def _walk_repository(
     repo_root: Path,
     languages: Optional[Sequence[str]] = None,
     include_tests: bool = False,
     exclude_patterns: Sequence[str] = (),
-) -> List[Tuple[str, str]]:
-    """Walk repo_root and return sorted [(rel_posix_path, language), ...]."""
+) -> _RepoWalkResult:
+    """Single-pass directory walk collecting both source files and workspace manifests."""
     allowed_langs: Optional[Set[str]] = None
     if languages:
         allowed_langs = set()
@@ -68,9 +77,14 @@ def discover_source_files(
     gi_patterns = load_gitignore_patterns(repo_root)
     all_excludes = list(gi_patterns) + list(exclude_patterns)
     found: List[Tuple[str, str]] = []
+    tsconfigs: List[Path] = []
+    pkg_jsons: List[Path] = []
+    cargos: List[Path] = []
+    gomods: List[Path] = []
 
     for dirpath, dirnames, filenames in os.walk(repo_root):
-        rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
+        dpath = Path(dirpath)
+        rel_dir = dpath.relative_to(repo_root).as_posix()
         kept_dirs: List[str] = []
         for d in sorted(dirnames):
             if d in IGNORED_DIRS or d.startswith("."):
@@ -82,6 +96,15 @@ def discover_source_files(
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
+            if fname in ("tsconfig.json", "jsconfig.json"):
+                tsconfigs.append(dpath / fname)
+            elif fname == "package.json":
+                pkg_jsons.append(dpath / fname)
+            elif fname == "Cargo.toml":
+                cargos.append(dpath / fname)
+            elif fname == "go.mod":
+                gomods.append(dpath / fname)
+
             ext = Path(fname).suffix.lower()
             lang = EXTENSION_LANGUAGE.get(ext)
             if not lang or (allowed_langs is not None and lang not in allowed_langs):
@@ -93,7 +116,13 @@ def discover_source_files(
                 continue
             found.append((rel, lang))
 
-    return found
+    return _RepoWalkResult(
+        source_files=found,
+        tsconfig_paths=tsconfigs,
+        package_json_paths=pkg_jsons,
+        cargo_toml_paths=cargos,
+        go_mod_paths=gomods,
+    )
 
 
 def _strip_common_root(rel_path: str, common_prefix: List[str]) -> List[str]:
@@ -271,8 +300,7 @@ def _extract_source_files(
 class _ResolutionIndexes:
     all_files_set: Set[str]
     py_index: Dict[str, str]
-    ts_base_url: Optional[str]
-    ts_aliases: Dict[str, List[str]]
+    ts_configs: Dict[str, Tuple[Optional[str], Dict[str, List[str]]]]
     js_workspaces: Dict[str, Tuple[str, Optional[str]]]
     go_modules: Dict[str, str]
     go_dir_index: Dict[str, str]
@@ -284,6 +312,7 @@ class _ResolutionIndexes:
 def _build_resolution_indexes(
     repo_root: Path,
     source_files: Sequence[SourceFile],
+    walk: _RepoWalkResult,
 ) -> _ResolutionIndexes:
     all_files_set = {sf.rel_path for sf in source_files}
     py_files = [sf.rel_path for sf in source_files if sf.language == "python"]
@@ -296,18 +325,17 @@ def _build_resolution_indexes(
         if sf.language not in ("python", "typescript", "javascript", "go", "rust")
     ]
 
-    ts_base_url, ts_aliases = load_tsconfig_aliases(repo_root) if has_ts_js else (None, {})
-    js_workspaces = load_js_workspace_packages(repo_root) if has_ts_js else {}
-    rs_crates = load_rust_crates(repo_root) if rs_files else {}
+    ts_configs = load_tsconfig_configs(repo_root, walk.tsconfig_paths) if has_ts_js else {}
+    js_workspaces = load_js_workspace_packages(repo_root, walk.package_json_paths) if has_ts_js else {}
+    rs_crates = load_rust_crates(repo_root, walk.cargo_toml_paths) if rs_files else {}
     rs_mod_index, rs_file_to_crate = build_rust_index(rs_files, rs_crates) if rs_files else ({}, {})
 
     return _ResolutionIndexes(
         all_files_set=all_files_set,
         py_index=build_python_index(py_files) if py_files else {},
-        ts_base_url=ts_base_url,
-        ts_aliases=ts_aliases,
+        ts_configs=ts_configs,
         js_workspaces=js_workspaces,
-        go_modules=load_go_modules(repo_root) if go_files else {},
+        go_modules=load_go_modules(repo_root, walk.go_mod_paths) if go_files else {},
         go_dir_index=build_go_dir_index(go_files) if go_files else {},
         rs_mod_index=rs_mod_index,
         rs_file_to_crate=rs_file_to_crate,
@@ -324,8 +352,7 @@ def _resolve_file_import(sf: SourceFile, imp_idx: int, idx: _ResolutionIndexes) 
             sf.rel_path,
             imp,
             idx.all_files_set,
-            base_url=idx.ts_base_url,
-            path_aliases=idx.ts_aliases,
+            tsconfig_configs=idx.ts_configs,
             workspace_packages=idx.js_workspaces,
         )
     if sf.language == "go":
@@ -401,17 +428,18 @@ def scan_repository(
     use_cache: bool = True,
 ) -> Tuple[str, List[SourceFile], List[DependencyEdge]]:
     """Scan all supported files in repo_root and return (granularity, source_files, module_edges)."""
-    discovered = discover_source_files(
+    walk = _walk_repository(
         repo_root,
         languages=languages,
         include_tests=include_tests,
         exclude_patterns=exclude_patterns,
     )
+    discovered = walk.source_files
     if not discovered:
         return level, [], []
 
     granularity, file_to_module = resolve_granularity([p for p, _ in discovered], level)
     source_files = _extract_source_files(repo_root, discovered, file_to_module, include_tests, use_cache)
-    idx = _build_resolution_indexes(repo_root, source_files)
+    idx = _build_resolution_indexes(repo_root, source_files, walk)
     edges = _resolve_module_edges(source_files, file_to_module, idx)
     return granularity, source_files, edges

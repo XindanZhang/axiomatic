@@ -1,4 +1,4 @@
-"""Self-contained, zero-CDN interactive HTML 5-Axis Axiomatic Dashboard renderer."""
+"""Self-contained, zero-CDN interactive HTML 4-Axis Axiomatic Dashboard renderer."""
 
 from __future__ import annotations
 
@@ -13,19 +13,24 @@ def render_html_dashboard(
     result: ScanResult,
     verdict: Optional[AxiomaticVerdict] = None,
 ) -> str:
-    """Generate a single-file interactive HTML dashboard with DSM heatmap, Pain Quadrant, Martin Main Sequence, and FRxDP."""
+    """Generate a single-file interactive HTML dashboard with sparse DSM heatmap, Structural Pain Quadrant, Martin Main Sequence, and FRxDP."""
+    scan_dict = result.to_dict()
+    # Strip dense O(N^2) matrices from HTML payload (DSM renders directly from sparse `edges` -> 10-20x smaller HTML!)
+    scan_dict.pop("matrix", None)
+    scan_dict.pop("visibility_matrix", None)
+
     payload = {
-        "scan": result.to_dict(),
+        "scan": scan_dict,
         "verdict": verdict.to_dict() if verdict is not None else None,
     }
     # Escape `<` and JS line separators so inline JSON is immune to HTML5 script-state XSS
     json_blob = (
-        json.dumps(payload, ensure_ascii=False)
+        json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         .replace("<", "\\u003c")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
-    title = html.escape(f"Axiomatic 5-Axis Audit — {result.repo_root}")
+    title = html.escape(f"Axiomatic 4-Axis Audit — {result.repo_root}")
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -46,7 +51,6 @@ def render_html_dashboard(
     --yellow: #fbbf24;
     --red: #f87171;
     --crimson: #ef4444;
-    --purple: #c084fc;
   }}
   * {{ box-sizing: border-box; }}
   body {{
@@ -83,7 +87,7 @@ def render_html_dashboard(
   main {{ max-width: 1440px; margin: 0 auto; padding: 20px 28px 60px; }}
   .kpi-grid {{
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 14px;
     margin-bottom: 22px;
   }}
@@ -148,7 +152,6 @@ def render_html_dashboard(
   td.cell.lower {{ background: rgba(56,189,248,0.22); color: var(--cyan); }}
   td.cell.upper {{ background: rgba(239,68,68,0.82); color: #fff; box-shadow: 0 0 8px rgba(239,68,68,0.5); }}
   td.cell.sdp {{ outline: 1px dashed var(--yellow); }}
-  td.cell.hidden-temp {{ background: rgba(192,132,252,0.28); color: var(--purple); }}
   td.cell.empty {{ background: rgba(255,255,255,0.025); color: transparent; }}
   .inspector {{
     background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
@@ -183,7 +186,7 @@ def render_html_dashboard(
 <body>
 <header>
   <div class="brand">
-    <h1>Axiomatic · 5-Axis Codebase Architecture X-Ray</h1>
+    <h1>Axiomatic · 4-Axis Deterministic Architecture X-Ray</h1>
     <div class="sub" id="repo-sub"></div>
   </div>
   <div class="badges" id="header-badges"></div>
@@ -193,7 +196,7 @@ def render_html_dashboard(
   <nav class="tabs" id="tabs">
     <button class="tab active" data-tab="dsm">1. DSM Lower-Triangular Matrix</button>
     <button class="tab" data-tab="playbook">2. Optimization Playbook & What-If</button>
-    <button class="tab" data-tab="charts">3. Hotspots & Martin Main Sequence</button>
+    <button class="tab" data-tab="charts">3. Structural Pain & Main Sequence</button>
     <button class="tab" data-tab="modules">4. Module Metrics Explorer</button>
     <button class="tab" data-tab="frdp" id="tab-btn-frdp" style="display:none;">5. MIT FR × DP Penetration</button>
   </nav>
@@ -201,9 +204,8 @@ def render_html_dashboard(
   <section class="view active" id="view-dsm">
     <div class="card">
       <h2>Design Structure Matrix (DP × DP — Rows Depend on Columns)</h2>
-      <p class="hint">Foundation modules sit top-left; orchestrators sit bottom-right. Lower-triangle cyan dots are healthy DAG dependencies; <strong>glowing red upper-triangle triangles are pirate-ship feedback edges</strong> preventing decoupling; purple diamonds mark hidden Git co-changes with zero static import.</p>
+      <p class="hint">Foundation modules sit top-left; orchestrators sit bottom-right. Lower-triangle cyan dots are healthy DAG dependencies; <strong>glowing red upper-triangle triangles are pirate-ship feedback edges</strong> preventing decoupling.</p>
       <div class="controls">
-        <label><input type="checkbox" id="chk-hidden" checked /> Overlay Hidden Git Co-Changes (◆)</label>
         <label><input type="checkbox" id="chk-cycles-only" /> Show Only Coupled / Active Modules</label>
         <input type="search" id="dsm-filter" placeholder="Filter module name..." />
       </div>
@@ -211,7 +213,7 @@ def render_html_dashboard(
         <div class="matrix-wrap" id="dsm-container"></div>
         <aside class="inspector" id="cell-inspector">
           <h3>Cell / Module Inspector</h3>
-          <p class="hint">Click any cell in the DSM matrix to inspect exact <code>file:line</code> import edges, Khononov strength, or hidden Git co-change commits.</p>
+          <p class="hint">Click any cell in the DSM matrix to inspect exact <code>file:line</code> import edges, Khononov static coupling strength, and structural metrics.</p>
         </aside>
       </div>
     </div>
@@ -230,7 +232,7 @@ def render_html_dashboard(
     </div>
     <div class="card">
       <h2>Prioritized First-Principles Refactoring Playbook</h2>
-      <p class="hint">Synthesized from all 5 axes: MIT Axiom 1 (DSM), MacCormack Propagation Cost, Martin SDP, Ousterhout Depth, Connascence, and Tornhill/Khononov Git Volatility.</p>
+      <p class="hint">Synthesized deterministically from all 4 axes: MIT Axiom 1 (DSM), MacCormack Propagation Cost, Martin SDP, and Parnas/Ousterhout Depth & Connascence.</p>
       <div id="playbook-list"></div>
     </div>
   </section>
@@ -238,13 +240,13 @@ def render_html_dashboard(
   <section class="view" id="view-charts">
     <div class="charts-2col">
       <div class="card">
-        <h2>Tornhill / Khononov Hotspot Pain Quadrant</h2>
-        <p class="hint">X = Git Volatility (or Blast Radius fallback), Y = Cyclomatic Complexity, Bubble Size = Blast Radius. Top-right crimson bubbles yield highest refactoring ROI.</p>
+        <h2>Structural Pain Quadrant (Blast Radius × Complexity)</h2>
+        <p class="hint">X = Normalized Blast Radius (Transitive Dependents), Y = Cyclomatic Complexity, Bubble Size = Fan-In + Fan-Out. Top-right crimson bubbles amplify cascading change cost.</p>
         <svg class="plot" id="svg-hotspot" viewBox="0 0 560 340"></svg>
       </div>
       <div class="card">
         <h2>Robert C. Martin Main Sequence (I vs A)</h2>
-        <p class="hint">Diagonal line A + I = 1 is ideal balance. Bottom-left = Zone of Pain (rigid concrete foundation); Top-right = Zone of Uselessness.</p>
+        <p class="hint">Diagonal line A + I = 1 is ideal balance. Bottom-left = Zone of Pain (complex concrete foundation); Top-right = Zone of Uselessness.</p>
         <svg class="plot" id="svg-martin" viewBox="0 0 560 340"></svg>
       </div>
     </div>
@@ -288,8 +290,7 @@ const kpis = [
   {{ axis: 'Axis 1 · MIT Axiom 1', val: `${{summary.upper_triangle_edges}} upper edges`, meta: `${{summary.scc_count}} coupled SCCs · ${{summary.modules_in_cycles}}/${{summary.total_modules}} in cycles`, cls: summary.upper_triangle_edges === 0 ? 'var(--green)' : 'var(--red)' }},
   {{ axis: 'Axis 2 · Propagation Cost', val: `${{(summary.propagation_cost * 100).toFixed(1)}}%`, meta: `Core ratio ${{(summary.core_ratio * 100).toFixed(1)}}% · Direct density ${{(summary.direct_density * 100).toFixed(1)}}%`, cls: summary.propagation_cost < 0.30 ? 'var(--green)' : (summary.propagation_cost < 0.55 ? 'var(--yellow)' : 'var(--red)') }},
   {{ axis: 'Axis 3 · Martin SDP', val: `${{summary.sdp_violations}} inversions`, meta: `Avg D=${{summary.avg_main_seq_distance.toFixed(2)}} · Pain Zone: ${{summary.zone_of_pain_count}}`, cls: summary.sdp_violations === 0 ? 'var(--green)' : 'var(--yellow)' }},
-  {{ axis: 'Axis 4 · Module Depth', val: `${{summary.shallow_modules}} shallow / ${{summary.god_modules}} god`, meta: `${{summary.smell_count}} Connascence smells`, cls: (summary.shallow_modules + summary.god_modules) === 0 ? 'var(--green)' : 'var(--yellow)' }},
-  {{ axis: 'Axis 5 · Git Behavior', val: summary.git_available ? `${{summary.hidden_temporal_couplings}} hidden pairs` : 'No Git', meta: summary.git_available ? `${{summary.git_commits_analyzed}} commits · ${{summary.hotspot_count}} hotspots` : 'Structural pain active', cls: summary.hidden_temporal_couplings === 0 ? 'var(--green)' : 'var(--purple)' }},
+  {{ axis: 'Axis 4 · Depth & Connascence', val: `${{summary.shallow_modules}} shallow / ${{summary.god_modules}} god`, meta: `${{summary.smell_count}} smells · ${{summary.hotspot_count}} structural hotspots`, cls: (summary.shallow_modules + summary.god_modules + summary.hotspot_count) === 0 ? 'var(--green)' : 'var(--yellow)' }},
 ];
 document.getElementById('kpi-grid').innerHTML = kpis.map(k => `
   <div class="kpi">
@@ -309,16 +310,9 @@ document.querySelectorAll('.tab').forEach(btn => {{
   }});
 }});
 
-// Edge & Temporal lookup maps
+// Sparse Edge lookup map
 const edgeMap = new Map();
 for (const e of scan.edges) edgeMap.set(`${{e.source}}||${{e.target}}`, e);
-const hiddenMap = new Map();
-for (const tc of scan.temporal_couplings) {{
-  if (!tc.has_static_edge) {{
-    hiddenMap.set(`${{tc.module_a}}||${{tc.module_b}}`, tc);
-    hiddenMap.set(`${{tc.module_b}}||${{tc.module_a}}`, tc);
-  }}
-}}
 
 function inspectCell(rMod, cMod) {{
   const box = document.getElementById('cell-inspector');
@@ -329,15 +323,13 @@ function inspectCell(rMod, cMod) {{
       <div>Role: <span class="pill ${{esc(m.role)}}">${{esc(m.role)}}</span> · Layer ${{m.layer}} · Zone: <strong>${{esc(m.zone)}}</strong></div>
       <div style="margin-top:8px;font-size:12px;color:var(--muted);">
         LOC: ${{m.loc}} · CC: ${{m.cyclomatic_complexity}} · Ca/Ce: ${{m.fan_in}}/${{m.fan_out}} · Blast: ${{m.transitive_dependents}} modules<br/>
-        I=${{m.instability.toFixed(2)}} · A=${{m.abstractness.toFixed(2)}} · D=${{m.main_seq_distance.toFixed(2)}} · Depth=${{m.depth_score}}<br/>
-        Commits: ${{m.commits}} · Volatility: ${{(m.volatility*100).toFixed(0)}}% · Pain: <strong>${{m.pain_score}}</strong>
+        I=${{m.instability.toFixed(2)}} · A=${{m.abstractness.toFixed(2)}} · D=${{m.main_seq_distance.toFixed(2)}} · Depth=${{m.depth_score}} · Pain: <strong>${{m.pain_score}}</strong>
       </div>
       <ul class="ev-list">${{m.files.slice(0, 12).map(f => `<li>${{esc(f)}}</li>`).join('')}}</ul>
     `;
     return;
   }}
   const edge = edgeMap.get(`${{rMod}}||${{cMod}}`);
-  const hidden = hiddenMap.get(`${{rMod}}||${{cMod}}`);
   let htmlOut = `<h3><code>${{esc(rMod)}}</code> → <code>${{esc(cMod)}}</code></h3>`;
   if (edge) {{
     const flags = [];
@@ -346,18 +338,13 @@ function inspectCell(rMod, cMod) {{
     flags.push(`<span class="pill">${{esc(edge.strength)}}</span>`);
     htmlOut += `<div style="margin-bottom:8px;">${{flags.join(' ')}} · weight=${{edge.weight}} · distance=${{edge.distance}}</div>`;
     htmlOut += `<ul class="ev-list">${{edge.evidences.map(ev => `<li><strong>${{esc(ev.source_file)}}:${{ev.line}}</strong><br/>→ ${{esc(ev.target_file)}} (<code>${{esc(ev.raw_import)}}</code>)</li>`).join('')}}</ul>`;
-  }} else if (hidden) {{
-    htmlOut += `<div style="color:var(--purple);font-weight:600;margin-bottom:8px;">Hidden Git Temporal Coupling (0 static imports!)</div>`;
-    htmlOut += `<div style="font-size:12px;color:var(--muted);">Co-changed <strong>${{hidden.co_changes}}×</strong> · Confidence <strong>${{(hidden.confidence*100).toFixed(0)}}%</strong> · Jaccard ${{hidden.jaccard.toFixed(2)}}</div>`;
-    htmlOut += `<ul class="ev-list">${{hidden.sample_commits.map(s => `<li>${{esc(s)}}</li>`).join('')}}</ul>`;
   }} else {{
-    htmlOut += `<p class="hint">No direct static or hidden temporal coupling between these two modules.</p>`;
+    htmlOut += `<p class="hint">No direct static dependency from <code>${{esc(rMod)}}</code> to <code>${{esc(cMod)}}</code>.</p>`;
   }}
   box.innerHTML = htmlOut;
 }}
 
 function renderDSM() {{
-  const showHidden = document.getElementById('chk-hidden').checked;
   const cyclesOnly = document.getElementById('chk-cycles-only').checked;
   const q = document.getElementById('dsm-filter').value.trim().toLowerCase();
   const mods = scan.ordered_modules;
@@ -380,20 +367,16 @@ function renderDSM() {{
     tbl += `<tr><th>${{rPos + 1}}</th><th style="${{inScc ? 'color:var(--red)' : ''}}">${{esc(rMod)}}</th>`;
     shown.forEach((origC, cPos) => {{
       const cMod = mods[origC];
-      const w = scan.matrix[origR][origC];
       const edge = edgeMap.get(`${{rMod}}||${{cMod}}`);
-      const hidden = showHidden ? hiddenMap.get(`${{rMod}}||${{cMod}}`) : null;
+      const w = edge ? edge.weight : 0;
       let cls = 'empty', sym = '';
       if (origR === origC) {{
         cls = inScc ? 'diag in-scc' : 'diag';
         sym = '■';
       }} else if (w > 0) {{
         cls = rPos < cPos ? 'upper' : 'lower';
-        if (edge && edge.is_sdp_violation) cls += ' sdp';
+        if (edge.is_sdp_violation) cls += ' sdp';
         sym = rPos < cPos ? '▲' : (w > 1 ? String(Math.min(w, 9)) : '●');
-      }} else if (hidden) {{
-        cls = 'hidden-temp';
-        sym = '◆';
       }}
       tbl += `<td class="cell ${{cls}}" data-r="${{esc(rMod)}}" data-c="${{esc(cMod)}}" title="${{esc(rMod)}} -> ${{esc(cMod)}}">${{sym}}</td>`;
     }});
@@ -409,7 +392,6 @@ function renderDSM() {{
     td.addEventListener('click', () => inspectCell(td.dataset.r, td.dataset.c));
   }});
 }}
-document.getElementById('chk-hidden').addEventListener('change', renderDSM);
 document.getElementById('chk-cycles-only').addEventListener('change', renderDSM);
 document.getElementById('dsm-filter').addEventListener('input', renderDSM);
 renderDSM();
@@ -455,33 +437,32 @@ document.getElementById('playbook-list').innerHTML = scan.actions.length
   `).join('')
   : '<p style="color:var(--green);font-weight:600;">Zero high-priority architectural debt items found!</p>';
 
-// SVG Charts: Hotspot Quadrant & Martin Main Sequence
+// SVG Charts: Structural Pain Quadrant & Martin Main Sequence
 function renderCharts() {{
   const mods = Object.values(scan.modules);
-  // 1. Hotspot Quadrant
   const svgH = document.getElementById('svg-hotspot');
   const maxCC = Math.max(10, ...mods.map(m => m.cyclomatic_complexity));
   const maxBlast = Math.max(1, ...mods.map(m => m.transitive_dependents));
+  const maxDegree = Math.max(1, ...mods.map(m => m.fan_in + m.fan_out));
   const pad = 44, W = 560, H = 340;
   let hStr = `
     <rect x="${{W/2}}" y="18" width="${{W/2 - 18}}" height="${{(H-pad-18)/2}}" fill="rgba(239,68,68,0.09)" />
     <line x1="${{pad}}" y1="${{H-pad}}" x2="${{W-18}}" y2="${{H-pad}}" stroke="#334155" />
     <line x1="${{pad}}" y1="18" x2="${{pad}}" y2="${{H-pad}}" stroke="#334155" />
-    <text x="${{W-24}}" y="${{H-12}}" fill="#8b9bb4" font-size="11" text-anchor="end">${{summary.git_available ? 'Git Volatility (0 -> 1)' : 'Normalized Blast Radius'}}</text>
+    <text x="${{W-24}}" y="${{H-12}}" fill="#8b9bb4" font-size="11" text-anchor="end">Normalized Blast Radius (0 -> 1)</text>
     <text x="14" y="28" fill="#8b9bb4" font-size="11">CC</text>
     <text x="${{W-24}}" y="34" fill="#f87171" font-size="11" text-anchor="end">HIGH-PAIN HOTSPOTS</text>
   `;
   for (const m of mods) {{
-    const xVal = summary.git_available ? m.volatility : (m.transitive_dependents / maxBlast);
+    const xVal = m.transitive_dependents / maxBlast;
     const cx = pad + xVal * (W - pad - 28);
     const cy = (H - pad) - (m.cyclomatic_complexity / maxCC) * (H - pad - 28);
-    const r = 5 + (m.transitive_dependents / maxBlast) * 14;
-    const fill = m.scc_id !== null ? 'rgba(239,68,68,0.75)' : (m.pain_score >= 12 ? 'rgba(251,191,36,0.75)' : 'rgba(56,189,248,0.55)');
-    hStr += `<circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="${{r.toFixed(1)}}" fill="${{fill}}" stroke="#fff" stroke-opacity="0.3"><title>${{esc(m.module_id)}} | Pain=${{m.pain_score}} | CC=${{m.cyclomatic_complexity}} | Commits=${{m.commits}} | Blast=${{m.transitive_dependents}}</title></circle>`;
+    const r = 5 + ((m.fan_in + m.fan_out) / maxDegree) * 13;
+    const fill = m.scc_id !== null ? 'rgba(239,68,68,0.75)' : (m.pain_score >= 14 ? 'rgba(251,191,36,0.75)' : 'rgba(56,189,248,0.55)');
+    hStr += `<circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="${{r.toFixed(1)}}" fill="${{fill}}" stroke="#fff" stroke-opacity="0.3"><title>${{esc(m.module_id)}} | Pain=${{m.pain_score}} | CC=${{m.cyclomatic_complexity}} | Blast=${{m.transitive_dependents}} | Ca/Ce=${{m.fan_in}}/${{m.fan_out}}</title></circle>`;
   }}
   svgH.innerHTML = hStr;
 
-  // 2. Martin Main Sequence
   const svgM = document.getElementById('svg-martin');
   let mStr = `
     <polygon points="${{pad}},${{H-pad}} ${{pad}},${{H-pad-110}} ${{pad+170}},${{H-pad}}" fill="rgba(239,68,68,0.12)" />
@@ -511,7 +492,7 @@ function renderModulesTable() {{
     ['module_id', 'Module'], ['role', 'Role'], ['pain_score', 'Pain'], ['loc', 'LOC'],
     ['cyclomatic_complexity', 'CC'], ['fan_in', 'Ca'], ['fan_out', 'Ce'],
     ['transitive_dependents', 'Blast'], ['instability', 'I'], ['abstractness', 'A'],
-    ['main_seq_distance', 'D'], ['depth_score', 'Depth'], ['commits', 'Commits'],
+    ['main_seq_distance', 'D'], ['depth_score', 'Depth'], ['smell_count', 'Smells'],
   ];
   const rows = Object.values(scan.modules).slice().sort((a, b) => {{
     const av = a[sortKey], bv = b[sortKey];
@@ -533,7 +514,7 @@ function renderModulesTable() {{
       <td>${{m.abstractness.toFixed(2)}}</td>
       <td>${{m.main_seq_distance.toFixed(2)}}</td>
       <td>${{m.depth_score}}</td>
-      <td>${{m.commits}}</td>
+      <td>${{m.smell_count}}</td>
     </tr>`).join('')}}</tbody>`;
   tbl.querySelectorAll('th').forEach(th => th.addEventListener('click', () => {{
     if (sortKey === th.dataset.k) sortAsc = !sortAsc;
@@ -579,3 +560,4 @@ if (verdict) {{
 </body>
 </html>
 """
+
