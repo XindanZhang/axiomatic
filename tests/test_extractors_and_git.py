@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from axiomatic.extractors import scan_repository
+from axiomatic.extractors.common import strip_c_style_comments, strip_hash_comments
 from axiomatic.pipeline import run_full_scan
 
 
@@ -256,6 +258,107 @@ class TestExtractorsAndGit(unittest.TestCase):
             self.assertEqual({tc.module_a, tc.module_b}, {"schema", "serializer"})
             self.assertEqual(tc.co_changes, 4)
             self.assertAlmostEqual(tc.confidence, 1.0)
+
+    def test_c_regex_comment_stripping_rust_raw_strings_and_hash_triples(self) -> None:
+        rust_src = (
+            'const A: &str = r#"// keep me "quoted" /* still string */"#;\n'
+            'const B: &[u8] = br##"/* keep # raw */"##; // strip line comment\n'
+            "/* block\ncomment */\n"
+            "pub fn f<'a>(x: &'a str) -> char { '/' }\n"
+        )
+        stripped = strip_c_style_comments(rust_src, rust_lifetimes=True)
+        self.assertIn('// keep me "quoted" /* still string */', stripped)
+        self.assertIn("/* keep # raw */", stripped)
+        self.assertNotIn("strip line comment", stripped)
+        self.assertNotIn("block", stripped)
+        self.assertIn("pub fn f<'a>(x: &'a str) -> char { '/' }", stripped)
+        self.assertEqual(stripped.count("\n"), rust_src.count("\n"))
+
+        hash_src = (
+            'DOC = """\n# keep inside triple double\n"""\n'
+            "S = '''# keep inside triple single''' # strip trailing\n"
+            "# full line comment\n"
+            "x = 1\n"
+        )
+        h_stripped = strip_hash_comments(hash_src)
+        self.assertIn("# keep inside triple double", h_stripped)
+        self.assertIn("# keep inside triple single", h_stripped)
+        self.assertNotIn("strip trailing", h_stripped)
+        self.assertNotIn("full line comment", h_stripped)
+        self.assertEqual(h_stripped.count("\n"), hash_src.count("\n"))
+
+    def test_ts_js_monorepo_workspace_package_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                '{"name": "mono", "private": true, "workspaces": ["packages/*"]}\n',
+                encoding="utf-8",
+            )
+            (root / "packages" / "core" / "src").mkdir(parents=True)
+            (root / "packages" / "core" / "package.json").write_text(
+                '{"name": "@demo/core", "exports": {".": {"import": "./dist/index.js"}}}\n',
+                encoding="utf-8",
+            )
+            (root / "packages" / "core" / "src" / "index.ts").write_text(
+                "export const CORE_ID = 1;\n", encoding="utf-8"
+            )
+            (root / "packages" / "core" / "src" / "utils.ts").write_text(
+                "export function fmt(x: number) { return String(x); }\n", encoding="utf-8"
+            )
+            (root / "packages" / "app" / "src").mkdir(parents=True)
+            (root / "packages" / "app" / "package.json").write_text(
+                '{"name": "@demo/app"}\n', encoding="utf-8"
+            )
+            (root / "packages" / "app" / "src" / "main.ts").write_text(
+                'import { CORE_ID } from "@demo/core";\n'
+                'import { fmt } from "@demo/core/utils";\n'
+                "export const out = fmt(CORE_ID);\n",
+                encoding="utf-8",
+            )
+
+            _, _, edges = scan_repository(root, level="file", languages=["ts"], use_cache=False)
+            pairs = {(e.source, e.target): e.weight for e in edges}
+            self.assertEqual(
+                pairs,
+                {
+                    ("app/src/main", "core/src"): 1,
+                    ("app/src/main", "core/src/utils"): 1,
+                },
+            )
+
+    def test_incremental_extraction_cache_hit_invalidation_and_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            cache_dir = Path(tmp) / "cache"
+            root.mkdir()
+            (root / "a.py").write_text("def fa(): return 1\n", encoding="utf-8")
+            (root / "b.py").write_text("def fb(): return 2\n", encoding="utf-8")
+
+            prev_env = os.environ.get("AXIOMATIC_CACHE_DIR")
+            os.environ["AXIOMATIC_CACHE_DIR"] = str(cache_dir)
+            try:
+                # 1. Bypass cache writes nothing
+                _, _, e0 = scan_repository(root, level="file", use_cache=False)
+                self.assertEqual(e0, [])
+                self.assertFalse(cache_dir.exists())
+
+                # 2. Cached scan writes cache file and serves hit on 2nd scan
+                _, _, e1 = scan_repository(root, level="file", use_cache=True)
+                self.assertEqual(e1, [])
+                cache_files = list(cache_dir.glob("extract-v*.json"))
+                self.assertEqual(len(cache_files), 1)
+                _, _, e2 = scan_repository(root, level="file", use_cache=True)
+                self.assertEqual(e2, [])
+
+                # 3. Editing a.py invalidates its cache entry immediately
+                (root / "a.py").write_text("import b\ndef fa(): return b.fb() + 10\n", encoding="utf-8")
+                _, _, e3 = scan_repository(root, level="file", use_cache=True)
+                self.assertEqual({(e.source, e.target) for e in e3}, {("a", "b")})
+            finally:
+                if prev_env is None:
+                    os.environ.pop("AXIOMATIC_CACHE_DIR", None)
+                else:
+                    os.environ["AXIOMATIC_CACHE_DIR"] = prev_env
 
 
 if __name__ == "__main__":

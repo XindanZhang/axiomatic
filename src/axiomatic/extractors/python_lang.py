@@ -104,18 +104,98 @@ def _is_abstract_class(cls: ast.ClassDef) -> bool:
     return False
 
 
+def _collect_top_level_symbols(
+    tree: ast.Module,
+    rel_path: str,
+    smells: List[CodeSmell],
+) -> Tuple[int, int, int, int]:
+    """Count top-level public/private/abstract/concrete symbols and flag mutable module globals."""
+    pub = priv = abst = conc = 0
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            priv += 1 if stmt.name.startswith("_") else 0
+            pub += 0 if stmt.name.startswith("_") else 1
+            conc += 1
+        elif isinstance(stmt, ast.ClassDef):
+            is_dto = _is_data_contract_class(stmt)
+            if not is_dto:
+                priv += 1 if stmt.name.startswith("_") else 0
+                pub += 0 if stmt.name.startswith("_") else 1
+            if _is_abstract_class(stmt):
+                abst += 1
+            elif not is_dto:
+                conc += 1
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    is_dunder = item.name.startswith("__") and item.name.endswith("__")
+                    if item.name.startswith("_") and not is_dunder:
+                        priv += 1
+                    elif not item.name.startswith("__"):
+                        pub += 1
+        elif isinstance(stmt, ast.Assign) and isinstance(stmt.value, (ast.Dict, ast.List, ast.Set)):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and not target.id.isupper() and target.id != "__all__":
+                    smells.append(
+                        CodeSmell(
+                            kind="mutable-global",
+                            file=rel_path,
+                            line=stmt.lineno,
+                            symbol=target.id,
+                            detail=f"Module-level mutable container `{target.id}` creates hidden Connascence of Value.",
+                            connascence_level="dynamic",
+                        )
+                    )
+    return pub, priv, abst, conc
+
+
+def _collect_import_from(
+    node: ast.ImportFrom,
+    rel_path: str,
+    imports: List[RawImport],
+    smells: List[CodeSmell],
+) -> None:
+    full_target = f"{'.' * node.level}{node.module or ''}"
+    names = tuple(a.name for a in node.names)
+    is_wild = "*" in names
+    imports.append(
+        RawImport(
+            raw_target=full_target,
+            line=node.lineno,
+            kind="from_import",
+            is_wildcard=is_wild,
+            imported_names=names,
+        )
+    )
+    if is_wild:
+        smells.append(
+            CodeSmell(
+                kind="wildcard-import",
+                file=rel_path,
+                line=node.lineno,
+                symbol=full_target or "*",
+                detail=f"Wildcard `from {full_target} import *` destroys interface boundaries (Connascence of Name).",
+                connascence_level="static",
+            )
+        )
+    for nm in names:
+        if nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__")):
+            smells.append(
+                CodeSmell(
+                    kind="private-import",
+                    file=rel_path,
+                    line=node.lineno,
+                    symbol=f"{full_target}.{nm}",
+                    detail=f"Imports private symbol `{nm}` across module boundary (intrusive coupling / secret leak).",
+                    connascence_level="static",
+                )
+            )
+
+
 def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
     """Parse a Python source file using the stdlib AST."""
     loc, blank, comment = count_lines(text, comment_prefix="#")
     imports: List[RawImport] = []
     smells: List[CodeSmell] = []
-    public_symbols = 0
-    private_symbols = 0
-    abstract_symbols = 0
-    concrete_symbols = 0
-    total_cc = 1
-    max_fn_cc = 1
-    max_params = 0
 
     try:
         tree = ast.parse(text, filename=rel_path)
@@ -140,109 +220,24 @@ def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
             is_test=is_test_path(rel_path),
         )
 
-    # Top-level symbols & module-level mutable globals
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if stmt.name.startswith("_"):
-                private_symbols += 1
-            else:
-                public_symbols += 1
-            concrete_symbols += 1
-        elif isinstance(stmt, ast.ClassDef):
-            is_dto = _is_data_contract_class(stmt)
-            if not is_dto:
-                if stmt.name.startswith("_"):
-                    private_symbols += 1
-                else:
-                    public_symbols += 1
-            if _is_abstract_class(stmt):
-                abstract_symbols += 1
-            elif not is_dto:
-                concrete_symbols += 1
-            for item in stmt.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if item.name.startswith("_") and not (
-                        item.name.startswith("__") and item.name.endswith("__")
-                    ):
-                        private_symbols += 1
-                    elif not item.name.startswith("__"):
-                        public_symbols += 1
-        elif isinstance(stmt, ast.Assign):
-            is_mutable_val = isinstance(stmt.value, (ast.Dict, ast.List, ast.Set))
-            if is_mutable_val:
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        name = target.id
-                        # UPPER_CASE constants are conventional; lowercase module-level mutable containers are shared state
-                        if not name.isupper() and name != "__all__":
-                            smells.append(
-                                CodeSmell(
-                                    kind="mutable-global",
-                                    file=rel_path,
-                                    line=stmt.lineno,
-                                    symbol=name,
-                                    detail=f"Module-level mutable container `{name}` creates hidden Connascence of Value.",
-                                    connascence_level="dynamic",
-                                )
-                            )
+    public_symbols, private_symbols, abstract_symbols, concrete_symbols = _collect_top_level_symbols(
+        tree, rel_path, smells
+    )
+    total_cc = 1
+    max_fn_cc = 1
+    max_params = 0
 
-    # Walk entire AST once (non-overlapping total_cc including top-level branches, own-scope max_fn_cc)
     for node in ast.walk(tree):
         total_cc += _branch_increment(node)
         if isinstance(node, ast.Import):
             for alias in node.names:
-                imports.append(
-                    RawImport(
-                        raw_target=alias.name,
-                        line=node.lineno,
-                        kind="import",
-                    )
-                )
+                imports.append(RawImport(raw_target=alias.name, line=node.lineno, kind="import"))
         elif isinstance(node, ast.ImportFrom):
-            prefix = "." * node.level
-            mod = node.module or ""
-            full_target = f"{prefix}{mod}"
-            names = tuple(a.name for a in node.names)
-            is_wild = "*" in names
-            imports.append(
-                RawImport(
-                    raw_target=full_target,
-                    line=node.lineno,
-                    kind="from_import",
-                    is_wildcard=is_wild,
-                    imported_names=names,
-                )
-            )
-            if is_wild:
-                smells.append(
-                    CodeSmell(
-                        kind="wildcard-import",
-                        file=rel_path,
-                        line=node.lineno,
-                        symbol=full_target or "*",
-                        detail=f"Wildcard `from {full_target} import *` destroys interface boundaries (Connascence of Name).",
-                        connascence_level="static",
-                    )
-                )
-            for nm in names:
-                if nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__")):
-                    smells.append(
-                        CodeSmell(
-                            kind="private-import",
-                            file=rel_path,
-                            line=node.lineno,
-                            symbol=f"{full_target}.{nm}",
-                            detail=f"Imports private symbol `{nm}` across module boundary (intrusive coupling / secret leak).",
-                            connascence_level="static",
-                        )
-                    )
+            _collect_import_from(node, rel_path, imports, smells)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            cc = _cyclomatic_own_scope(node)
-            if cc > max_fn_cc:
-                max_fn_cc = cc
+            max_fn_cc = max(max_fn_cc, _cyclomatic_own_scope(node))
             pcount = _positional_param_count(node)
-            if pcount > max_params:
-                max_params = pcount
+            max_params = max(max_params, pcount)
             if pcount >= 6:
                 smells.append(
                     CodeSmell(
@@ -301,6 +296,31 @@ def build_python_index(py_files: List[str]) -> Dict[str, str]:
     return index
 
 
+def _match_prefix_in_index(
+    cand_base: str,
+    imported_names: Tuple[str, ...],
+    py_index: Dict[str, str],
+) -> List[str]:
+    """Match explicit imported submodules and fallback package __init__.py for cand_base."""
+    hits: List[str] = []
+    matched_sub = False
+    for nm in imported_names:
+        if nm == "*":
+            continue
+        sub = f"{cand_base}.{nm}" if cand_base else nm
+        if sub in py_index and py_index[sub] not in hits:
+            hits.append(py_index[sub])
+            matched_sub = True
+    if cand_base in py_index:
+        needs_pkg = not matched_sub or any(
+            nm == "*" or (f"{cand_base}.{nm}" if cand_base else nm) not in py_index
+            for nm in imported_names
+        )
+        if needs_pkg and py_index[cand_base] not in hits:
+            hits.append(py_index[cand_base])
+    return hits
+
+
 def resolve_python_import(
     source_rel: str,
     raw_imp: RawImport,
@@ -308,67 +328,26 @@ def resolve_python_import(
 ) -> List[str]:
     """Resolve a Python RawImport into zero or more target rel_paths inside the repo."""
     target = raw_imp.raw_target
-    resolved: List[str] = []
-
     if target.startswith("."):
-        # Relative import
         dots = len(target) - len(target.lstrip("."))
         remainder = target[dots:]
-        src_parts = list(Path(source_rel).parts)
-        # Drop filename; for __init__.py dots=1 means current package
-        pkg_parts = src_parts[:-1]
+        pkg_parts = list(Path(source_rel).parts)[:-1]
         up = dots - 1
         if up > len(pkg_parts):
             return []
         base_parts = pkg_parts[: len(pkg_parts) - up] if up > 0 else pkg_parts
-        # Strip leading src/ if indexed without it
         prefixes: List[List[str]] = [base_parts]
         if base_parts and base_parts[0] in ("src", "lib", "python"):
             prefixes.append(base_parts[1:])
 
+        rem_parts = [x for x in remainder.split(".") if x]
         for pref in prefixes:
-            rem_parts = [x for x in remainder.split(".") if x]
-            cand_base = ".".join(pref + rem_parts)
-            matched_here = False
-            # Always check explicit submodules (`from . import b` or `from .sub import mod`)
-            # even when `cand_base` itself resolves to `__init__.py`.
-            if raw_imp.imported_names:
-                for nm in raw_imp.imported_names:
-                    if nm == "*":
-                        continue
-                    sub = f"{cand_base}.{nm}" if cand_base else nm
-                    if sub in py_index:
-                        resolved.append(py_index[sub])
-                        matched_here = True
-            if cand_base in py_index:
-                # Only add package __init__.py if no explicit submodule resolved, or some imported name lives in __init__.py
-                if not matched_here or any(
-                    nm == "*" or (f"{cand_base}.{nm}" if cand_base else nm) not in py_index
-                    for nm in raw_imp.imported_names
-                ):
-                    resolved.append(py_index[cand_base])
-                matched_here = True
-            if matched_here:
-                break
-        return _dedupe_except(resolved, source_rel)
+            hits = _match_prefix_in_index(".".join(pref + rem_parts), raw_imp.imported_names, py_index)
+            if hits:
+                return _dedupe_except(hits, source_rel)
+        return []
 
-    # Absolute import: check explicit submodules first, then package __init__.py only when needed,
-    # then progressively shorten prefix.
-    matched_sub = False
-    if raw_imp.imported_names:
-        for nm in raw_imp.imported_names:
-            if nm == "*":
-                continue
-            sub = f"{target}.{nm}"
-            if sub in py_index and py_index[sub] not in resolved:
-                resolved.append(py_index[sub])
-                matched_sub = True
-    if target in py_index:
-        if not matched_sub or any(
-            nm == "*" or f"{target}.{nm}" not in py_index for nm in raw_imp.imported_names
-        ):
-            if py_index[target] not in resolved:
-                resolved.append(py_index[target])
+    resolved = _match_prefix_in_index(target, raw_imp.imported_names, py_index)
     if not resolved:
         parts = target.split(".")
         for end in range(len(parts) - 1, 0, -1):

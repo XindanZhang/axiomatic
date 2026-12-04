@@ -18,20 +18,20 @@ from axiomatic.extractors.common import (
 )
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
-_USE_STMT_RE = re.compile(r"""(?ms)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(?P<tree>[^;]+);""")
+_USE_STMT_RE = re.compile(r"""(?ms)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\s+(?P<tree>[^;]+);""")
 _CFG_TEST_ATTR_RE = re.compile(r"""#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]""")
 _PUB_ITEM_RE = re.compile(
-    r"""(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([a-zA-Z_]\w*)"""
+    r"""(?m)^[ \t]*pub(?:\([^)]*\))?[ \t]+(?:async[ \t]+)?(?:unsafe[ \t]+)?(?:fn|struct|enum|trait|type|const|static)[ \t]+([a-zA-Z_]\w*)"""
 )
 _PRIV_ITEM_RE = re.compile(
-    r"""(?m)^\s*(?!pub\b)(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|type)\s+([a-zA-Z_]\w*)"""
+    r"""(?m)^[ \t]*(?!pub\b)(?:async[ \t]+)?(?:unsafe[ \t]+)?(?:fn|struct|enum|trait|type)[ \t]+([a-zA-Z_]\w*)"""
 )
-_TRAIT_RE = re.compile(r"""(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([a-zA-Z_]\w*)""")
+_TRAIT_RE = re.compile(r"""(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:unsafe[ \t]+)?trait[ \t]+([a-zA-Z_]\w*)""")
 _CONCRETE_RE = re.compile(
-    r"""(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum)\s+([a-zA-Z_]\w*)"""
+    r"""(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?(?:fn|struct|enum)[ \t]+([a-zA-Z_]\w*)"""
 )
 _FN_PARAMS_RE = re.compile(
-    r"""(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([a-zA-Z_]\w*)\s*(?:<[^>]*>)?\s*\(([^)]{0,400})\)"""
+    r"""(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?fn[ \t]+([a-zA-Z_]\w*)[ \t]*(?:<[^>\n]*>)?[ \t]*\(([^)]{0,400})\)"""
 )
 
 
@@ -182,7 +182,7 @@ def _strip_cfg_test_items(cleaned: str) -> str:
 
         for k in range(start, min(end, n)):
             if chars[k] != "\n":
-                chars[k] = " "
+                chars[k] = ""
         pos = max(end, m.end())
     return "".join(chars)
 

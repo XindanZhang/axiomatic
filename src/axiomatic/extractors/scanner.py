@@ -1,12 +1,15 @@
-"""Unified multi-language codebase scanner and DP dependency graph builder."""
+"""Unified multi-language codebase scanner with incremental cache and parallel extraction."""
 
 from __future__ import annotations
 
 import os
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from axiomatic.extractors.cache import ExtractionCache
 from axiomatic.extractors.common import (
     EXTENSION_LANGUAGE,
     IGNORED_DIRS,
@@ -14,7 +17,6 @@ from axiomatic.extractors.common import (
     is_test_path,
     load_gitignore_patterns,
     matches_any_pattern,
-    tree_distance,
 )
 from axiomatic.extractors.go_lang import (
     build_go_dir_index,
@@ -40,12 +42,13 @@ from axiomatic.extractors.rust_lang import (
 )
 from axiomatic.extractors.ts_js_lang import (
     extract_ts_js_file,
+    load_js_workspace_packages,
     load_tsconfig_aliases,
     resolve_ts_js_import,
 )
-from axiomatic.models import DependencyEdge, DependencyEvidence, SourceFile
+from axiomatic.models import DependencyEdge, DependencyEvidence, SourceFile, tree_distance
 
-_SOURCE_ROOT_MARKERS = {"src", "lib", "app", "pkg", "internal", "cmd", "packages", "apps", "services"}
+_PARALLEL_THRESHOLD = 150
 
 
 def discover_source_files(
@@ -68,7 +71,6 @@ def discover_source_files(
 
     for dirpath, dirnames, filenames in os.walk(repo_root):
         rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
-        # Prune ignored directories in-place
         kept_dirs: List[str] = []
         for d in sorted(dirnames):
             if d in IGNORED_DIRS or d.startswith("."):
@@ -82,9 +84,7 @@ def discover_source_files(
         for fname in sorted(filenames):
             ext = Path(fname).suffix.lower()
             lang = EXTENSION_LANGUAGE.get(ext)
-            if not lang:
-                continue
-            if allowed_langs is not None and lang not in allowed_langs:
+            if not lang or (allowed_langs is not None and lang not in allowed_langs):
                 continue
             rel = fname if rel_dir == "." else f"{rel_dir}/{fname}"
             if matches_any_pattern(rel, all_excludes):
@@ -106,7 +106,6 @@ def _strip_common_root(rel_path: str, common_prefix: List[str]) -> List[str]:
 
 
 def _detect_common_source_prefix(paths: List[str]) -> List[str]:
-    """Find a common wrapper prefix like `src/mypkg` when all files share it."""
     if not paths:
         return []
     split_dirs = [p.split("/")[:-1] for p in paths]
@@ -118,7 +117,6 @@ def _detect_common_source_prefix(paths: List[str]) -> List[str]:
             prefix.append(col[0])
         else:
             break
-    # Keep at most 2 wrapper segments (e.g., src/axiomatic) so module names stay clean
     return prefix[:2]
 
 
@@ -138,8 +136,6 @@ def _assign_module_id(
             return "/".join(dirs)
         return "/".join(dirs + [stem]) if dirs else stem
 
-    # Directory / package granularity at given depth:
-    # Keep root files under `(root)` when subdirectories exist so root `utils.py` never collides with `utils/`
     if not dirs:
         if has_subdirs:
             return "(root)"
@@ -156,10 +152,8 @@ def resolve_granularity(paths: List[str], level: str) -> Tuple[str, Dict[str, st
 
     if level == "file":
         return "file", {p: _assign_module_id(p, common_prefix, "file", 99, has_subdirs) for p in paths}
-
     if level == "dir":
         return "dir", {p: _assign_module_id(p, common_prefix, "dir", 99, has_subdirs) for p in paths}
-
     if level.startswith("depth:"):
         try:
             d = max(1, int(level.split(":", 1)[1]))
@@ -167,68 +161,133 @@ def resolve_granularity(paths: List[str], level: str) -> Tuple[str, Dict[str, st
             d = 1
         return f"depth:{d}", {p: _assign_module_id(p, common_prefix, "dir", d, has_subdirs) for p in paths}
 
-    # `auto` granularity: pick the sharpest resolution keeping matrix readable (<= 40 modules)
     if len(paths) <= 35:
-        mapping = {p: _assign_module_id(p, common_prefix, "file", 99, has_subdirs) for p in paths}
-        return "auto:file", mapping
+        return "auto:file", {p: _assign_module_id(p, common_prefix, "file", 99, has_subdirs) for p in paths}
 
     for d in (2, 1):
         mapping = {p: _assign_module_id(p, common_prefix, "dir", d, has_subdirs) for p in paths}
-        unique_mods = set(mapping.values())
-        if 3 <= len(unique_mods) <= 45:
+        if 3 <= len(set(mapping.values())) <= 45:
             return f"auto:depth:{d}", mapping
 
-    # Fallback: depth 1 or file
     mapping = {p: _assign_module_id(p, common_prefix, "dir", 1, has_subdirs) for p in paths}
     if len(set(mapping.values())) <= 1:
-        mapping = {p: _assign_module_id(p, common_prefix, "file", 99, has_subdirs) for p in paths}
-        return "auto:file", mapping
+        return "auto:file", {p: _assign_module_id(p, common_prefix, "file", 99, has_subdirs) for p in paths}
     return "auto:depth:1", mapping
 
 
-def scan_repository(
+def _extract_single_worker(
+    task: Tuple[str, str, str, str, bool],
+) -> Optional[Tuple[str, int, int, SourceFile]]:
+    """Top-level picklable worker for parallel multi-core file extraction."""
+    root_str, rel, lang, mod_id, include_tests = task
+    full_path = Path(root_str) / rel
+    try:
+        st = full_path.stat()
+        text = full_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    if lang == "python":
+        sf = extract_python_file(rel, text, mod_id)
+    elif lang in ("typescript", "javascript"):
+        sf = extract_ts_js_file(rel, text, mod_id, lang)
+    elif lang == "go":
+        sf = extract_go_file(rel, text, mod_id)
+    elif lang == "rust":
+        sf = extract_rust_file(rel, text, mod_id, include_tests=include_tests)
+    else:
+        sf = extract_polyglot_file(rel, text, mod_id, lang)
+    return (rel, st.st_mtime_ns, st.st_size, sf)
+
+
+def _extract_batch_worker(
+    tasks: List[Tuple[str, str, str, str, bool]],
+) -> List[Tuple[str, int, int, SourceFile]]:
+    results: List[Tuple[str, int, int, SourceFile]] = []
+    for t in tasks:
+        item = _extract_single_worker(t)
+        if item is not None:
+            results.append(item)
+    return results
+
+
+def _extract_source_files(
     repo_root: Path,
-    level: str = "auto",
-    languages: Optional[Sequence[str]] = None,
-    include_tests: bool = False,
-    exclude_patterns: Sequence[str] = (),
-) -> Tuple[str, List[SourceFile], List[DependencyEdge]]:
-    """Scan all supported files in repo_root and return (granularity, source_files, module_edges)."""
-    discovered = discover_source_files(
-        repo_root,
-        languages=languages,
-        include_tests=include_tests,
-        exclude_patterns=exclude_patterns,
-    )
-    if not discovered:
-        return level, [], []
+    discovered: Sequence[Tuple[str, str]],
+    file_to_module: Dict[str, str],
+    include_tests: bool,
+    use_cache: bool,
+) -> List[SourceFile]:
+    """Extract SourceFiles using incremental cache and multi-core batching on large repos."""
+    cache = ExtractionCache(repo_root, enabled=use_cache)
+    cached_by_rel: Dict[str, SourceFile] = {}
+    uncached_tasks: List[Tuple[str, str, str, str, bool]] = []
+    root_str = str(repo_root)
 
-    all_paths = [p for p, _ in discovered]
-    granularity, file_to_module = resolve_granularity(all_paths, level)
-
-    source_files: List[SourceFile] = []
     for rel, lang in discovered:
-        full_path = repo_root / rel
-        try:
-            text = full_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
         mod_id = file_to_module[rel]
-        if lang == "python":
-            sf = extract_python_file(rel, text, mod_id)
-        elif lang in ("typescript", "javascript"):
-            sf = extract_ts_js_file(rel, text, mod_id, lang)
-        elif lang == "go":
-            sf = extract_go_file(rel, text, mod_id)
-        elif lang == "rust":
-            sf = extract_rust_file(rel, text, mod_id, include_tests=include_tests)
-        else:
-            sf = extract_polyglot_file(rel, text, mod_id, lang)
-        source_files.append(sf)
+        if use_cache:
+            try:
+                st = (repo_root / rel).stat()
+            except OSError:
+                continue
+            hit = cache.get(rel, st.st_mtime_ns, st.st_size, include_tests, mod_id)
+            if hit is not None:
+                cached_by_rel[rel] = hit
+                continue
+        uncached_tasks.append((root_str, rel, lang, mod_id, include_tests))
 
-    # Build language-specific resolution indexes
+    extracted_items: List[Tuple[str, int, int, SourceFile]] = []
+    if len(uncached_tasks) >= _PARALLEL_THRESHOLD:
+        workers = min(os.cpu_count() or 4, 8)
+        chunk_size = max(16, (len(uncached_tasks) + workers * 2 - 1) // (workers * 2))
+        batches = [
+            uncached_tasks[i : i + chunk_size]
+            for i in range(0, len(uncached_tasks), chunk_size)
+        ]
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for batch_res in pool.map(_extract_batch_worker, batches):
+                    extracted_items.extend(batch_res)
+        except (OSError, PermissionError):
+            for task in uncached_tasks:
+                res = _extract_single_worker(task)
+                if res is not None:
+                    extracted_items.append(res)
+    else:
+        for task in uncached_tasks:
+            res = _extract_single_worker(task)
+            if res is not None:
+                extracted_items.append(res)
+
+    for rel, mtime_ns, size, sf in extracted_items:
+        cached_by_rel[rel] = sf
+        cache.put(rel, mtime_ns, size, include_tests, sf)
+
+    cache.save()
+    return [cached_by_rel[rel] for rel, _ in discovered if rel in cached_by_rel]
+
+
+@dataclass(frozen=True)
+class _ResolutionIndexes:
+    all_files_set: Set[str]
+    py_index: Dict[str, str]
+    ts_base_url: Optional[str]
+    ts_aliases: Dict[str, List[str]]
+    js_workspaces: Dict[str, Tuple[str, Optional[str]]]
+    go_modules: Dict[str, str]
+    go_dir_index: Dict[str, str]
+    rs_mod_index: Dict[str, str]
+    rs_file_to_crate: Dict[str, str]
+    poly_index: Dict[str, str]
+
+
+def _build_resolution_indexes(
+    repo_root: Path,
+    source_files: Sequence[SourceFile],
+) -> _ResolutionIndexes:
     all_files_set = {sf.rel_path for sf in source_files}
     py_files = [sf.rel_path for sf in source_files if sf.language == "python"]
+    has_ts_js = any(sf.language in ("typescript", "javascript") for sf in source_files)
     go_files = [sf.rel_path for sf in source_files if sf.language == "go"]
     rs_files = [sf.rel_path for sf in source_files if sf.language == "rust"]
     poly_files = [
@@ -237,45 +296,61 @@ def scan_repository(
         if sf.language not in ("python", "typescript", "javascript", "go", "rust")
     ]
 
-    py_index = build_python_index(py_files) if py_files else {}
-    ts_base_url, ts_aliases = (
-        load_tsconfig_aliases(repo_root)
-        if any(sf.language in ("typescript", "javascript") for sf in source_files)
-        else (None, {})
-    )
-    go_modules = load_go_modules(repo_root) if go_files else {}
-    go_dir_index = build_go_dir_index(go_files) if go_files else {}
+    ts_base_url, ts_aliases = load_tsconfig_aliases(repo_root) if has_ts_js else (None, {})
+    js_workspaces = load_js_workspace_packages(repo_root) if has_ts_js else {}
     rs_crates = load_rust_crates(repo_root) if rs_files else {}
     rs_mod_index, rs_file_to_crate = build_rust_index(rs_files, rs_crates) if rs_files else ({}, {})
-    poly_index = build_polyglot_index(poly_files) if poly_files else {}
 
-    # Resolve raw imports -> module-to-module dependency edges with exact evidence
+    return _ResolutionIndexes(
+        all_files_set=all_files_set,
+        py_index=build_python_index(py_files) if py_files else {},
+        ts_base_url=ts_base_url,
+        ts_aliases=ts_aliases,
+        js_workspaces=js_workspaces,
+        go_modules=load_go_modules(repo_root) if go_files else {},
+        go_dir_index=build_go_dir_index(go_files) if go_files else {},
+        rs_mod_index=rs_mod_index,
+        rs_file_to_crate=rs_file_to_crate,
+        poly_index=build_polyglot_index(poly_files) if poly_files else {},
+    )
+
+
+def _resolve_file_import(sf: SourceFile, imp_idx: int, idx: _ResolutionIndexes) -> List[str]:
+    imp = sf.imports[imp_idx]
+    if sf.language == "python":
+        return resolve_python_import(sf.rel_path, imp, idx.py_index)
+    if sf.language in ("typescript", "javascript"):
+        return resolve_ts_js_import(
+            sf.rel_path,
+            imp,
+            idx.all_files_set,
+            base_url=idx.ts_base_url,
+            path_aliases=idx.ts_aliases,
+            workspace_packages=idx.js_workspaces,
+        )
+    if sf.language == "go":
+        return resolve_go_import(sf.rel_path, imp, idx.go_modules, idx.go_dir_index)
+    if sf.language == "rust":
+        return resolve_rust_import(sf.rel_path, imp, idx.rs_mod_index, idx.rs_file_to_crate)
+    return resolve_polyglot_import(sf.rel_path, sf.language, imp, idx.all_files_set, idx.poly_index)
+
+
+def _resolve_module_edges(
+    source_files: Sequence[SourceFile],
+    file_to_module: Dict[str, str],
+    idx: _ResolutionIndexes,
+) -> List[DependencyEdge]:
     edge_evidences: Dict[Tuple[str, str], List[DependencyEvidence]] = defaultdict(list)
     edge_intrusive: Dict[Tuple[str, str], bool] = defaultdict(bool)
     edge_type_only: Dict[Tuple[str, str], bool] = {}
 
     for sf in source_files:
-        for imp in sf.imports:
-            if sf.language == "python":
-                targets = resolve_python_import(sf.rel_path, imp, py_index)
-            elif sf.language in ("typescript", "javascript"):
-                targets = resolve_ts_js_import(
-                    sf.rel_path, imp, all_files_set, ts_base_url, ts_aliases
-                )
-            elif sf.language == "go":
-                targets = resolve_go_import(sf.rel_path, imp, go_modules, go_dir_index)
-            elif sf.language == "rust":
-                targets = resolve_rust_import(sf.rel_path, imp, rs_mod_index, rs_file_to_crate)
-            else:
-                targets = resolve_polyglot_import(
-                    sf.rel_path, sf.language, imp, all_files_set, poly_index
-                )
-
+        for i, imp in enumerate(sf.imports):
+            targets = _resolve_file_import(sf, i, idx)
             is_intrusive = imp.is_wildcard or any(
                 nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__"))
                 for nm in imp.imported_names
             )
-
             for tgt_rel in targets:
                 tgt_mod = file_to_module.get(tgt_rel)
                 if not tgt_mod or tgt_mod == sf.module_id:
@@ -292,22 +367,17 @@ def scan_repository(
                 )
                 if is_intrusive:
                     edge_intrusive[pair] = True
-                prev_type = edge_type_only.get(pair, True)
-                edge_type_only[pair] = prev_type and (imp.kind == "type_import")
+                edge_type_only[pair] = edge_type_only.get(pair, True) and (imp.kind == "type_import")
 
     edges: List[DependencyEdge] = []
     for (src, dst), evs in sorted(edge_evidences.items()):
-        # Deduplicate identical evidence lines
         unique_evs = list({(e.source_file, e.target_file, e.line, e.raw_import): e for e in evs}.values())
         unique_evs.sort(key=lambda e: (e.source_file, e.line, e.target_file))
-        if edge_intrusive[(src, dst)]:
-            strength = "intrusive"
-        elif edge_type_only.get((src, dst), False):
-            strength = "contract"
-        elif len(unique_evs) >= 4:
-            strength = "model"
-        else:
-            strength = "contract"
+        strength = (
+            "intrusive"
+            if edge_intrusive[(src, dst)]
+            else ("contract" if edge_type_only.get((src, dst), False) or len(unique_evs) < 4 else "model")
+        )
         edges.append(
             DependencyEdge(
                 source=src,
@@ -318,5 +388,30 @@ def scan_repository(
                 distance=tree_distance(src, dst),
             )
         )
+    return edges
 
+
+def scan_repository(
+    repo_root: Path,
+    *,
+    level: str = "auto",
+    languages: Optional[Sequence[str]] = None,
+    include_tests: bool = False,
+    exclude_patterns: Sequence[str] = (),
+    use_cache: bool = True,
+) -> Tuple[str, List[SourceFile], List[DependencyEdge]]:
+    """Scan all supported files in repo_root and return (granularity, source_files, module_edges)."""
+    discovered = discover_source_files(
+        repo_root,
+        languages=languages,
+        include_tests=include_tests,
+        exclude_patterns=exclude_patterns,
+    )
+    if not discovered:
+        return level, [], []
+
+    granularity, file_to_module = resolve_granularity([p for p, _ in discovered], level)
+    source_files = _extract_source_files(repo_root, discovered, file_to_module, include_tests, use_cache)
+    idx = _build_resolution_indexes(repo_root, source_files)
+    edges = _resolve_module_edges(source_files, file_to_module, idx)
     return granularity, source_files, edges

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from axiomatic.extractors.common import (
+    IGNORED_DIRS,
     check_god_file_smell,
     count_lines,
     estimate_branch_complexity,
@@ -20,40 +22,40 @@ from axiomatic.models import CodeSmell, RawImport, SourceFile
 
 _ES_IMPORT_FROM_RE = re.compile(
     r"""(?mx)
-    ^\s*import\s+
-    (?:(?P<type_kw>type)\s+)?
+    ^[ \t]*import[ \t]+
+    (?:(?P<type_kw>type)[ \t]+)?
     (?:
-        (?P<wild>\*)\s+as\s+[A-Za-z_$][\w$]*
+        (?P<wild>\*)[ \t]+as[ \t]+[A-Za-z_$][\w$]*
         | \{[^;'"=`()]*\}
-        | [A-Za-z_$][\w$]*(?:\s*,\s*(?:(?P<wild2>\*)\s+as\s+[A-Za-z_$][\w$]*|\{[^;'"=`()]*\}))?
+        | [A-Za-z_$][\w$]*(?:[ \t]*,[ \t]*(?:(?P<wild2>\*)[ \t]+as[ \t]+[A-Za-z_$][\w$]*|\{[^;'"=`()]*\}))?
     )
     \s+from\s*['"](?P<path>[^'"]+)['"]
     """
 )
 _ES_EXPORT_FROM_RE = re.compile(
     r"""(?mx)
-    ^\s*export\s+
-    (?:(?P<type_kw>type)\s+)?
+    ^[ \t]*export[ \t]+
+    (?:(?P<type_kw>type)[ \t]+)?
     (?:
-        (?P<wild_reexport>\*)(?:\s+as\s+[A-Za-z_$][\w$]*)?
+        (?P<wild_reexport>\*)(?:[ \t]+as[ \t]+[A-Za-z_$][\w$]*)?
         | \{[^;'"=`()]*\}
     )
     \s+from\s*['"](?P<path>[^'"]+)['"]
     """
 )
-_SIDE_EFFECT_IMPORT_RE = re.compile(r"""(?m)^\s*import\s+['"](?P<path>[^'"]+)['"]""")
+_SIDE_EFFECT_IMPORT_RE = re.compile(r"""(?m)^[ \t]*import[ \t]+['"](?P<path>[^'"]+)['"]""")
 _REQUIRE_RE = re.compile(r"""\brequire\s*\(\s*['"](?P<path>[^'"]+)['"]\s*\)""")
 _DYNAMIC_IMPORT_RE = re.compile(r"""\bimport\s*\(\s*['"](?P<path>[^'"]+)['"]\s*\)""")
 
 _EXPORT_DECL_RE = re.compile(
-    r"""(?m)^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?"""
-    r"""(?:function|class|abstract\s+class|interface|type|enum|const|let|var)\s+(\w+)?"""
+    r"""(?m)^[ \t]*export[ \t]+(?:default[ \t]+)?(?:declare[ \t]+)?(?:async[ \t]+)?"""
+    r"""(?:function|class|abstract[ \t]+class|interface|type|enum|const|let|var)[ \t]+(\w+)?"""
 )
 _INTERNAL_DECL_RE = re.compile(
-    r"""(?m)^(?:\s*)(?!export\b)(?:async\s+)?(?:function|class|abstract\s+class|interface|type|enum)\s+(\w+)"""
+    r"""(?m)^[ \t]*(?!export\b)(?:async[ \t]+)?(?:function|class|abstract[ \t]+class|interface|type|enum)[ \t]+(\w+)"""
 )
-_ABSTRACT_RE = re.compile(r"""(?m)^\s*(?:export\s+)?(?:declare\s+)?(?:interface|type\s+\w+\s*=|abstract\s+class)\b""")
-_CONCRETE_RE = re.compile(r"""(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class)\b""")
+_ABSTRACT_RE = re.compile(r"""(?m)^[ \t]*(?:export[ \t]+)?(?:declare[ \t]+)?(?:interface|type[ \t]+\w+[ \t]*=|abstract[ \t]+class)\b""")
+_CONCRETE_RE = re.compile(r"""(?m)^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:async[ \t]+)?(?:function|class)\b""")
 _FN_OPEN_RE = re.compile(
     r"""(?:function\s+(\w+)|(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?)\s*(?:<[^>]*>)?\s*\("""
 )
@@ -258,17 +260,114 @@ def _try_resolve_candidate(base: str, all_files_set: Set[str]) -> Optional[str]:
     return None
 
 
+def _extract_pkg_entry(pkg_data: Dict[str, Any]) -> Optional[str]:
+    """Extract preferred source entry path from package.json `exports`/`source`/`module`/`main`."""
+    exports = pkg_data.get("exports")
+    if isinstance(exports, str):
+        return exports
+    if isinstance(exports, dict):
+        root_exp = exports.get(".", exports)
+        if isinstance(root_exp, str):
+            return root_exp
+        if isinstance(root_exp, dict):
+            for key in ("types", "import", "default", "require"):
+                val = root_exp.get(key)
+                if isinstance(val, str):
+                    return val
+                if isinstance(val, dict):
+                    for sub_k in ("types", "import", "default", "require"):
+                        if isinstance(val.get(sub_k), str):
+                            return val[sub_k]
+    for field_name in ("source", "module", "main"):
+        val = pkg_data.get(field_name)
+        if isinstance(val, str):
+            return val
+    return None
+
+
+def load_js_workspace_packages(repo_root: Path) -> Dict[str, Tuple[str, Optional[str]]]:
+    """Discover TS/JS monorepo workspace packages: package_name -> (pkg_rel_dir, entry_rel_path)."""
+    packages: Dict[str, Tuple[str, Optional[str]]] = {}
+    manifests: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("."))
+        if "package.json" in filenames:
+            manifests.append(Path(dirpath) / "package.json")
+
+    manifests.sort(key=lambda p: (len(p.relative_to(repo_root).parts), p.as_posix()))
+    for pkg_json in manifests:
+        rel_dir = pkg_json.parent.relative_to(repo_root).as_posix()
+        if rel_dir == ".":
+            rel_dir = ""
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        name = data.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        # Skip root monorepo aggregator package.json that only declares `workspaces`
+        if rel_dir == "" and ("workspaces" in data or data.get("private") is True):
+            continue
+        entry = _extract_pkg_entry(data)
+        packages.setdefault(name.strip(), (rel_dir, entry))
+    return packages
+
+
+def _resolve_workspace_package(
+    target: str,
+    all_files_set: Set[str],
+    workspace_packages: Dict[str, Tuple[str, Optional[str]]],
+) -> Optional[str]:
+    """Resolve `@scope/pkg` or `@scope/pkg/subpath` against discovered workspace packages."""
+    if not workspace_packages:
+        return None
+    # Direct package root match
+    if target in workspace_packages:
+        pkg_dir, entry = workspace_packages[target]
+        cands: List[str] = []
+        if entry:
+            clean_entry = entry[2:] if entry.startswith("./") else entry.lstrip("/")
+            # Map dist/build outputs back to src/ when package.json points to compiled dist/
+            if clean_entry.startswith(("dist/", "build/", "lib/")):
+                rest = clean_entry.split("/", 1)[1]
+                cands.append(posixpath.join(pkg_dir, "src", rest))
+            cands.append(posixpath.join(pkg_dir, clean_entry))
+        cands.extend([posixpath.join(pkg_dir, "src", "index"), posixpath.join(pkg_dir, "src"), pkg_dir])
+        for cand in cands:
+            hit = _try_resolve_candidate(cand, all_files_set)
+            if hit:
+                return hit
+        return None
+
+    # Subpath import `@scope/pkg/foo/bar` or `pkg/foo/bar`
+    for pkg_name, (pkg_dir, _) in workspace_packages.items():
+        if target.startswith(pkg_name + "/"):
+            sub = target[len(pkg_name) + 1 :]
+            for cand in (posixpath.join(pkg_dir, "src", sub), posixpath.join(pkg_dir, sub)):
+                hit = _try_resolve_candidate(cand, all_files_set)
+                if hit:
+                    return hit
+            return None
+    return None
+
+
 def resolve_ts_js_import(
     source_rel: str,
     raw_imp: RawImport,
     all_files_set: Set[str],
-    base_url: Optional[str],
-    path_aliases: Dict[str, List[str]],
+    *,
+    base_url: Optional[str] = None,
+    path_aliases: Optional[Dict[str, List[str]]] = None,
+    workspace_packages: Optional[Dict[str, Tuple[str, Optional[str]]]] = None,
 ) -> List[str]:
-    """Resolve relative, tsconfig alias, or baseUrl TS/JS imports to a repo rel_path."""
+    """Resolve relative, tsconfig alias, monorepo workspace, or baseUrl TS/JS imports."""
     target = raw_imp.raw_target
     if not target:
         return []
+    aliases = path_aliases or {}
 
     # 1. Relative import
     if target.startswith("."):
@@ -278,9 +377,9 @@ def resolve_ts_js_import(
         return [hit] if hit and hit != source_rel else []
 
     # 2. tsconfig path aliases (e.g. "@/*": ["src/*"])
-    for pattern, replacements in path_aliases.items():
+    for pattern, replacements in aliases.items():
         if pattern.endswith("/*"):
-            prefix = pattern[:-1]  # keeps trailing /
+            prefix = pattern[:-1]
             if target.startswith(prefix):
                 rest = target[len(prefix) :]
                 for rep in replacements:
@@ -296,13 +395,19 @@ def resolve_ts_js_import(
                 if hit and hit != source_rel:
                     return [hit]
 
-    # 3. Common implicit alias `@/` -> `src/`
+    # 3. Monorepo workspace packages (pnpm / yarn / npm workspaces)
+    if workspace_packages:
+        hit = _resolve_workspace_package(target, all_files_set, workspace_packages)
+        if hit and hit != source_rel:
+            return [hit]
+
+    # 4. Common implicit alias `@/` -> `src/`
     if target.startswith("@/"):
         hit = _try_resolve_candidate("src/" + target[2:], all_files_set)
         if hit and hit != source_rel:
             return [hit]
 
-    # 4. baseUrl resolution
+    # 5. baseUrl resolution
     if base_url:
         hit = _try_resolve_candidate(posixpath.join(base_url, target), all_files_set)
         if hit and hit != source_rel:

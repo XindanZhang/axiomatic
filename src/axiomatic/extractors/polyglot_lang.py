@@ -18,12 +18,12 @@ from axiomatic.extractors.common import (
 )
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
-_JAVA_IMPORT_RE = re.compile(r"""(?m)^\s*import\s+(?:static\s+)?([A-Za-z0-9_.*]+)\s*;?""")
-_CSHARP_USING_RE = re.compile(r"""(?m)^\s*using\s+(?:static\s+)?([A-Za-z0-9_.]+)\s*;""")
-_C_INCLUDE_CLEAN_RE = re.compile(r"""(?m)^\s*#\s*include\s*"([^"]+)"\s*$""")
-_RUBY_REQ_RE = re.compile(r"""(?m)^\s*(require_relative|require)\s*\(?\s*['"]([^'"]+)['"]""")
-_PHP_USE_RE = re.compile(r"""(?m)^\s*use\s+([A-Za-z0-9_\\]+)\s*(?:as\s+\w+\s*)?;""")
-_SWIFT_IMPORT_RE = re.compile(r"""(?m)^\s*import\s+(?:(?:struct|class|enum|protocol|func|var|let)\s+)?([A-Za-z0-9_.]+)""")
+_JAVA_IMPORT_RE = re.compile(r"""(?m)^[ \t]*import[ \t]+(?:static[ \t]+)?([A-Za-z0-9_.*]+)[ \t]*;?""")
+_CSHARP_USING_RE = re.compile(r"""(?m)^[ \t]*using[ \t]+(?:static[ \t]+)?([A-Za-z0-9_.]+)[ \t]*;""")
+_C_INCLUDE_CLEAN_RE = re.compile(r"""(?m)^[ \t]*#[ \t]*include[ \t]*"([^"]+)"[ \t]*$""")
+_RUBY_REQ_RE = re.compile(r"""(?m)^[ \t]*(require_relative|require)[ \t]*\(?[ \t]*['"]([^'"]+)['"]""")
+_PHP_USE_RE = re.compile(r"""(?m)^[ \t]*use[ \t]+([A-Za-z0-9_\\]+)[ \t]*(?:as[ \t]+\w+[ \t]*)?;""")
+_SWIFT_IMPORT_RE = re.compile(r"""(?m)^[ \t]*import[ \t]+(?:(?:struct|class|enum|protocol|func|var|let)[ \t]+)?([A-Za-z0-9_.]+)""")
 
 _PUBLIC_RE = re.compile(r"""(?m)\b(?:public|export|open)\s+(?:static\s+)?(?:final\s+)?(?:abstract\s+)?(?:class|interface|enum|record|struct|protocol|fun|func|def|function|\w+\s+\w+\s*\()""")
 _PRIVATE_RE = re.compile(r"""(?m)\b(?:private|protected|internal|fileprivate)\s+""")

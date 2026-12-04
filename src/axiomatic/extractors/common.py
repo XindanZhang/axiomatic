@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from axiomatic.models import CodeSmell
+from axiomatic.models import CodeSmell, tree_distance
 
 IGNORED_DIRS: Set[str] = {
     ".git",
@@ -142,107 +142,38 @@ def is_test_path(rel_path: str) -> bool:
     return any(pat.match(name) for pat in _TEST_FILE_PATTERNS)
 
 
-_RUST_CHAR_LIT_RE = re.compile(
-    r"'(?:[^'\\\n]|\\(?:['\"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))'"
+_C_STYLE_TOKEN_RE = re.compile(
+    r"""(?P<str>"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`)|(?P<line>//[^\n]*)|(?P<block>/\*[\s\S]*?\*/)"""
+)
+_RUST_TOKEN_RE = re.compile(
+    r"""(?P<str>\b[bc]?r(#*)"[\s\S]*?"\2|\b[bc]?"(?:\\[\s\S]|[^"\\])*"|\bb?'(?:[^'\\\n]|\\(?:['"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))')|(?P<line>//[^\n]*)|(?P<block>/\*[\s\S]*?\*/)"""
+)
+_HASH_TOKEN_RE = re.compile(
+    r"""(?P<str>\"\"\"(?:\\[\s\S]|[^\\])*?\"\"\"|'''(?:\\[\s\S]|[^\\])*?'''|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*')|(?P<comment>#[^\n]*)"""
 )
 
 
-def strip_c_style_comments(code: str, *, rust_lifetimes: bool = False) -> str:
-    """Strip // and /* */ comments while preserving line breaks and string literals.
+def _keep_newlines(m: re.Match[str]) -> str:
+    if m.group("str") is not None:
+        return m.group(0)
+    txt = m.group(0)
+    nl = txt.count("\n")
+    return "\n" * nl if nl else ""
 
-    When `rust_lifetimes=True`, single quotes only open char literals when matching a valid
-    Rust char literal on the same line, preventing lifetimes like `'static` or `'a` from
-    being misparsed as unclosed strings.
+
+def strip_c_style_comments(code: str, *, rust_lifetimes: bool = False) -> str:
+    """Strip // and /* */ comments via single-pass C-engine regex while preserving line breaks & strings.
+
+    When `rust_lifetimes=True`, natively preserves Rust raw strings (`r#"..."#`), byte strings,
+    and single-line char literals while leaving lifetimes (`'static`, `'a`) untouched.
     """
-    out: List[str] = []
-    i = 0
-    n = len(code)
-    in_str: Optional[str] = None
-    while i < n:
-        ch = code[i]
-        nxt = code[i + 1] if i + 1 < n else ""
-        if in_str is not None:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(nxt)
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-            i += 1
-            continue
-        if rust_lifetimes and ch == "'":
-            cm = _RUST_CHAR_LIT_RE.match(code, i)
-            if cm:
-                out.append(cm.group(0))
-                i = cm.end()
-            else:
-                out.append(ch)
-                i += 1
-            continue
-        if ch in ("'", '"', "`"):
-            in_str = ch
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and nxt == "/":
-            i += 2
-            while i < n and code[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
-            i += 2
-            while i + 1 < n and not (code[i] == "*" and code[i + 1] == "/"):
-                if code[i] == "\n":
-                    out.append("\n")
-                i += 1
-            i = min(n, i + 2)
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    pat = _RUST_TOKEN_RE if rust_lifetimes else _C_STYLE_TOKEN_RE
+    return pat.sub(_keep_newlines, code)
 
 
 def strip_hash_comments(code: str) -> str:
-    """Strip # line comments while preserving newlines, single/double, and triple-quoted strings."""
-    out: List[str] = []
-    i = 0
-    n = len(code)
-    in_str: Optional[str] = None
-    while i < n:
-        ch = code[i]
-        if in_str is not None:
-            if len(in_str) == 3 and code[i : i + 3] == in_str:
-                out.append(in_str)
-                in_str = None
-                i += 3
-                continue
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(code[i + 1])
-                i += 2
-                continue
-            if len(in_str) == 1 and ch == in_str:
-                in_str = None
-            i += 1
-            continue
-        if code[i : i + 3] in ('"""', "'''"):
-            in_str = code[i : i + 3]
-            out.append(in_str)
-            i += 3
-            continue
-        if ch in ("'", '"'):
-            in_str = ch
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "#":
-            while i < n and code[i] != "\n":
-                i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    """Strip # line comments via single-pass C-engine regex while preserving single and triple-quoted strings."""
+    return _HASH_TOKEN_RE.sub(lambda m: m.group(0) if m.group("str") is not None else "", code)
 
 
 def count_lines(raw_text: str, comment_prefix: str = "//") -> Tuple[int, int, int]:
@@ -368,18 +299,3 @@ def check_god_file_smell(
             )
         )
     return smells
-
-
-def tree_distance(mod_a: str, mod_b: str) -> int:
-    """Compute structural hierarchy distance between two module identifiers."""
-    if mod_a == mod_b:
-        return 0
-    parts_a = [p for p in re.split(r"[/::.]+", mod_a) if p]
-    parts_b = [p for p in re.split(r"[/::.]+", mod_b) if p]
-    common = 0
-    for a, b in zip(parts_a, parts_b):
-        if a == b:
-            common += 1
-        else:
-            break
-    return max(1, (len(parts_a) - common) + (len(parts_b) - common))

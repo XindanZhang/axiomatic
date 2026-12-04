@@ -19,18 +19,18 @@ from axiomatic.extractors.common import (
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
 _SINGLE_IMPORT_CLEAN_RE = re.compile(
-    r"""(?m)^\s*import\s+(?:(?P<alias>[._\w]+)\s+)?(?:"(?P<path>[^"]+)"|`(?P<raw_path>[^`]+)`)"""
+    r"""(?m)^[ \t]*import[ \t]+(?:(?P<alias>[._\w]+)[ \t]+)?(?:"(?P<path>[^"]+)"|`(?P<raw_path>[^`]+)`)"""
 )
-_IMPORT_BLOCK_RE = re.compile(r"""(?ms)^\s*import\s*\((?P<body>.*?)\)""")
+_IMPORT_BLOCK_RE = re.compile(r"""(?ms)^[ \t]*import[ \t]*\((?P<body>.*?)\)""")
 _IMPORT_LINE_CLEAN_RE = re.compile(
-    r"""(?m)(?:(?P<alias>[._\w]+)\s+)?(?:"(?P<path>[^"]+)"|`(?P<raw_path>[^`]+)`)"""
+    r"""(?m)(?:(?P<alias>[._\w]+)[ \t]+)?(?:"(?P<path>[^"]+)"|`(?P<raw_path>[^`]+)`)"""
 )
 
-_GO_FUNC_RE = re.compile(r"""(?m)^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\(([^)]{0,400})\)""")
-_GO_TYPE_RE = re.compile(r"""(?m)^\s*type\s+([A-Za-z_]\w*)\s+(interface|struct|func|\w+)""")
-_GO_TYPE_BLOCK_RE = re.compile(r"""(?ms)^\s*type\s*\((?P<body>.*?)\)""")
-_GO_TYPE_ENTRY_RE = re.compile(r"""(?m)^\s*([A-Za-z_]\w*)\s+(interface|struct|func|\w+)""")
-_GOMOD_MODULE_RE = re.compile(r"""^\s*module\s+(?:"([^"]+)"|(\S+))""")
+_GO_FUNC_RE = re.compile(r"""(?m)^[ \t]*func[ \t]+(?:\([^)]*\)[ \t]*)?([A-Za-z_]\w*)[ \t]*(?:\[[^\]\n]*\])?[ \t]*\(([^)]{0,400})\)""")
+_GO_TYPE_RE = re.compile(r"""(?m)^[ \t]*type[ \t]+([A-Za-z_]\w*)[ \t]+(interface|struct|func|\w+)""")
+_GO_TYPE_BLOCK_RE = re.compile(r"""(?ms)^[ \t]*type[ \t]*\((?P<body>.*?)\)""")
+_GO_TYPE_ENTRY_RE = re.compile(r"""(?m)^[ \t]*([A-Za-z_]\w*)[ \t]+(interface|struct|func|\w+)""")
+_GOMOD_MODULE_RE = re.compile(r"""^[ \t]*module[ \t]+(?:"([^"]+)"|(\S+))""")
 
 
 def extract_go_file(rel_path: str, text: str, module_id: str) -> SourceFile:
