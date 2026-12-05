@@ -14,10 +14,8 @@ def render_html_dashboard(
     verdict: Optional[AxiomaticVerdict] = None,
 ) -> str:
     """Generate a single-file interactive HTML dashboard with sparse DSM heatmap, Structural Pain Quadrant, Martin Main Sequence, and FRxDP."""
-    scan_dict = result.to_dict()
-    # Strip dense O(N^2) matrices from HTML payload (DSM renders directly from sparse `edges` -> 10-20x smaller HTML!)
-    scan_dict.pop("matrix", None)
-    scan_dict.pop("visibility_matrix", None)
+    # Dense O(N^2) matrices are never materialized for HTML: the DSM renders directly from sparse `edges`.
+    scan_dict = result.to_dict(include_matrices=False)
 
     payload = {
         "scan": scan_dict,
@@ -401,10 +399,15 @@ if (scan.zero_cycle_plan && scan.zero_cycle_plan.steps && scan.zero_cycle_plan.s
   const plan = scan.zero_cycle_plan;
   document.getElementById('roadmap-card').style.display = 'block';
   document.getElementById('roadmap-summary').innerHTML =
-    `${{plan.reaches_zero_cycles ? '<strong style="color:var(--green)">Reaches 0 cycles (Lower-Triangular DAG)</strong>' : '<strong>Partial reduction</strong>'}} in <strong>${{plan.steps.length}}</strong> sequential cut(s): ` +
-    `SCCs ${{plan.initial_sccs}} → <strong>${{plan.final_sccs}}</strong> · ` +
-    `Cyclic Modules ${{plan.initial_cyclic_modules}} → <strong>${{plan.final_cyclic_modules}}</strong> · ` +
-    `Propagation Cost ${{(plan.initial_propagation_cost*100).toFixed(1)}}% → <strong style="color:var(--green)">${{(plan.final_propagation_cost*100).toFixed(1)}}%</strong>`;
+    `<strong style="color:var(--green)">${{plan.cuts.length}} cut(s) reach 0 cycles</strong> ` +
+    `(weight ${{plan.total_cut_weight}} site(s), ` +
+    (plan.proven_optimal ? '<strong style="color:var(--green)">proven optimal</strong>' : `optimum ≥ ${{plan.cut_weight_lower_bound}}, gap ≤ ${{plan.total_cut_weight - plan.cut_weight_lower_bound}}`) + `): ` +
+    `SCCs ${{plan.initial_sccs}} → <strong>0</strong> · ` +
+    `Cyclic Modules ${{plan.initial_cyclic_modules}} → <strong>0</strong> · ` +
+    `Propagation Cost ${{(plan.initial_propagation_cost*100).toFixed(1)}}% → <strong style="color:var(--green)">${{(plan.final_propagation_cost*100).toFixed(1)}}%</strong>` +
+    (plan.cuts.length > plan.steps.length
+      ? `<br>Remaining cuts after step ${{plan.steps.length}}: ` + plan.cuts.slice(plan.steps.length).map(c => `<code>${{esc(c.source)}} → ${{esc(c.target)}}</code>`).join(', ')
+      : '');
   document.getElementById('roadmap-list').innerHTML = plan.steps.map((c, i) => `
     <div class="action-card critical">
       <h3>Step ${{i+1}}: Break <code>${{esc(c.edge_source)}} → ${{esc(c.edge_target)}}</code> (${{c.edge_weight}} site(s))</h3>

@@ -2,9 +2,129 @@
 
 from __future__ import annotations
 
+import json
 import re
-from dataclasses import asdict, dataclass
-from typing import Any, Dict, Optional, Tuple
+from dataclasses import asdict, dataclass, fields
+from typing import (
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    overload,
+)
+
+_BIT_TO_INT = bytes.maketrans(b"01", b"\x00\x01")
+
+
+class _LazyRows(Sequence[Tuple[int, ...]]):
+    """Read-only N x N int matrix that behaves like a tuple of row tuples but stores O(N + E) data.
+
+    Rows are materialized on access (the last one is cached for row-major scans), so whole-matrix
+    memory is never allocated unless a caller explicitly iterates every row.
+    """
+
+    __slots__ = ("_n", "_last")
+
+    def __init__(self, n: int) -> None:
+        self._n = n
+        self._last: Tuple[int, Tuple[int, ...]] = (-1, ())
+
+    def _build_row(self, r: int) -> Tuple[int, ...]:
+        raise NotImplementedError
+
+    def row_csv(self, r: int) -> str:
+        """Comma-joined row (JSON array body) without materializing an int tuple."""
+        return ",".join(map(str, self[r]))
+
+    def __len__(self) -> int:
+        return self._n
+
+    @overload
+    def __getitem__(self, r: int) -> Tuple[int, ...]: ...
+
+    @overload
+    def __getitem__(self, r: slice) -> Tuple[Tuple[int, ...], ...]: ...
+
+    def __getitem__(self, r: Union[int, slice]) -> Any:
+        if isinstance(r, slice):
+            return tuple(self[i] for i in range(*r.indices(self._n)))
+        if r < 0:
+            r += self._n
+        if not 0 <= r < self._n:
+            raise IndexError("matrix row index out of range")
+        if self._last[0] == r:
+            return self._last[1]
+        row = self._build_row(r)
+        self._last = (r, row)
+        return row
+
+    def __iter__(self) -> Iterator[Tuple[int, ...]]:
+        for r in range(self._n):
+            yield self[r]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Sequence) or len(other) != self._n:
+            return NotImplemented if not isinstance(other, Sequence) else False
+        return all(tuple(a) == tuple(b) for a, b in zip(self, other))
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self._n}x{self._n})"
+
+    def to_lists(self) -> List[List[int]]:
+        return [list(row) for row in self]
+
+
+class SparseWeightMatrix(_LazyRows):
+    """Direct DSM: row r holds {column: summed edge weight}; all other cells are 0."""
+
+    __slots__ = ("_rows",)
+
+    def __init__(self, n: int, rows: Sequence[Mapping[int, int]]) -> None:
+        super().__init__(n)
+        self._rows = rows
+
+    def _build_row(self, r: int) -> Tuple[int, ...]:
+        row = [0] * self._n
+        for c, w in self._rows[r].items():
+            row[c] = w
+        return tuple(row)
+
+    def row_csv(self, r: int) -> str:
+        cells = ["0"] * self._n
+        for c, w in self._rows[r].items():
+            cells[c] = str(w)
+        return ",".join(cells)
+
+
+class BitRowMatrix(_LazyRows):
+    """0/1 matrix whose row r is the bitmask `masks[r]` (bit c <-> column c); masks may be shared."""
+
+    __slots__ = ("_masks", "_fmt")
+
+    def __init__(self, n: int, masks: Sequence[int]) -> None:
+        super().__init__(n)
+        self._masks = masks
+        self._fmt = f"0{n}b"
+
+    def _bits(self, r: int) -> str:
+        return format(self._masks[r], self._fmt)[::-1] if self._n else ""
+
+    def _build_row(self, r: int) -> Tuple[int, ...]:
+        return tuple(self._bits(r).encode("ascii").translate(_BIT_TO_INT))
+
+    def row_csv(self, r: int) -> str:
+        return ",".join(self._bits(r))
+
+
+# Dense-looking matrix: plain tuple-of-tuples or a lazy row-materializing matrix.
+MatrixRows = Sequence[Tuple[int, ...]]
 
 
 def tree_distance(mod_a: str, mod_b: str) -> int:
@@ -159,17 +279,33 @@ class WhatIfCut:
 
 
 @dataclass(frozen=True)
+class CutEdge:
+    """One dependency edge `source -> target` to remove (weight = import sites)."""
+
+    source: str
+    target: str
+    weight: int
+
+
+@dataclass(frozen=True)
 class ZeroCyclePlan:
-    """Greedy sequential minimal cut set that drives SCCs down to 0 (strict lower-triangular DAG)."""
+    """Complete feedback-arc cut set that makes the module graph acyclic (strictly lower-triangular).
+
+    Removing every edge in `cuts` leaves zero cycles, and the set is irredundant (restoring any single cut
+    recreates a cycle); SCCs small enough are solved to proven optimality. `cuts` is ordered to free
+    modules from cycles as early as possible, and `steps` replays the first cuts with exact metrics.
+    `cut_weight_lower_bound` is a certified bound from cycle packing: no cut set can weigh less.
+    """
 
     steps: Tuple[WhatIfCut, ...]
+    cuts: Tuple[CutEdge, ...]
+    total_cut_weight: int
+    cut_weight_lower_bound: int
+    proven_optimal: bool
     initial_cyclic_modules: int
-    final_cyclic_modules: int
     initial_sccs: int
-    final_sccs: int
     initial_propagation_cost: float
-    final_propagation_cost: float
-    reaches_zero_cycles: bool
+    final_propagation_cost: float  # after all cuts (zero cycles by construction)
 
 
 @dataclass(frozen=True)
@@ -242,8 +378,8 @@ class ScanResult:
     timestamp: str
     summary: DsmSummary
     ordered_modules: Tuple[str, ...]  # Optimal lower-triangular ordering of DPs
-    matrix: Tuple[Tuple[int, ...], ...]  # NxN direct DSM aligned to ordered_modules (row depends on col)
-    visibility_matrix: Tuple[Tuple[int, ...], ...]  # NxN transitive reachability (I + D)*
+    matrix: MatrixRows  # NxN direct DSM aligned to ordered_modules (row depends on col)
+    visibility_matrix: MatrixRows  # NxN transitive reachability (I + D)*
     modules: Dict[str, ModuleMetrics]
     edges: Tuple[DependencyEdge, ...]
     coupled_blocks: Tuple[CoupledBlock, ...]
@@ -254,8 +390,64 @@ class ScanResult:
     external_findings: Tuple[ExternalFinding, ...] = ()
     suppressed_action_ids: Tuple[str, ...] = ()
 
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+    _MATRIX_FIELDS = ("matrix", "visibility_matrix")
+
+    def to_dict(self, include_matrices: bool = True) -> Dict[str, Any]:
+        """Plain-JSON dict; dense NxN matrices are expanded only when `include_matrices` is True."""
+        out: Dict[str, Any] = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if f.name in self._MATRIX_FIELDS:
+                if include_matrices:
+                    out[f.name] = [list(row) for row in val]
+                continue
+            out[f.name] = asdict(val) if hasattr(val, "__dataclass_fields__") else _plain(val)
+        return out
+
+    def iter_json(self, indent: int = 2) -> Iterator[str]:
+        """Stream JSON text chunks (same JSON value as to_dict()); matrix rows are emitted one line each,
+        so even multi-hundred-MB matrices are never held in memory as a single string."""
+        data = self.to_dict(include_matrices=False)
+        holders = {name: f"\u0000axiomatic:{name}\u0000" for name in self._MATRIX_FIELDS}
+        ordered = {f.name: holders.get(f.name, data.get(f.name)) for f in fields(self)}
+        text = json.dumps(ordered, indent=indent, ensure_ascii=False)
+        pad = " " * indent
+        for name, token in holders.items():
+            head, sep, text = text.partition(json.dumps(token))
+            yield head
+            if sep:
+                yield from _matrix_json_chunks(getattr(self, name), pad)
+        yield text
+
+    def to_json(self, indent: int = 2) -> str:
+        return "".join(self.iter_json(indent))
+
+
+def _plain(val: Any) -> Any:
+    """asdict()-equivalent conversion for non-dataclass containers (tuples/lists/dicts of dataclasses)."""
+    if hasattr(val, "__dataclass_fields__"):
+        return asdict(val)
+    if isinstance(val, (list, tuple)):
+        return type(val)(_plain(v) for v in val)
+    if isinstance(val, dict):
+        return {k: _plain(v) for k, v in val.items()}
+    return val
+
+
+def _matrix_json_chunks(matrix: MatrixRows, pad: str) -> Iterator[str]:
+    n = len(matrix)
+    if n == 0:
+        yield "[]"
+        return
+    if isinstance(matrix, _LazyRows):
+        rows: Iterator[str] = (matrix.row_csv(r) for r in range(n))
+    else:
+        rows = (",".join(map(str, row)) for row in matrix)
+    inner = pad + pad
+    yield "[\n"
+    for r, row in enumerate(rows):
+        yield f"{inner}[{row}]" + (",\n" if r < n - 1 else "\n")
+    yield f"{pad}]"
 
 
 # --- MIT Axiomatic Design (FR x DP) Models ---

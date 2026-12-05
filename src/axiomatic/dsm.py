@@ -7,18 +7,16 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from axiomatic.graph_math import (
-    compute_scc_reachability_bitmasks,
-    order_scc_min_feedback,
-    tarjan_scc,
-    topological_scc_condensation,
-)
+from axiomatic.graph_math import IndexedDigraph, compute_scc_reachability_bitmasks
 from axiomatic.models import (
+    BitRowMatrix,
     CoupledBlock,
     DependencyEdge,
     DsmSummary,
+    MatrixRows,
     ModuleMetrics,
     SourceFile,
+    SparseWeightMatrix,
 )
 
 # Miller's Magical Number 7 +/- 2 (also used in Ousterhout & deslop-please)
@@ -27,7 +25,9 @@ COGNITIVE_INTERFACE_LIMIT = 7
 __all__ = [
     "COGNITIVE_INTERFACE_LIMIT",
     "DsmEvaluation",
+    "ModuleGraph",
     "aggregate_edges",
+    "build_module_graph",
     "compute_lower_triangular_ordering",
     "compute_propagation_cost_fast",
     "compute_visibility_matrix",
@@ -66,6 +66,15 @@ def aggregate_edges(raw_edges: Sequence[DependencyEdge]) -> List[DependencyEdge]
     return merged
 
 
+# Int-indexed module dependency graph supporting repeated what-if queries under edge-removal sets.
+ModuleGraph = IndexedDigraph
+
+
+def build_module_graph(nodes: Sequence[str], edges: Sequence[DependencyEdge]) -> ModuleGraph:
+    """Build the weighted module graph once (parallel edges summed, self-loops dropped)."""
+    return IndexedDigraph(nodes, ((e.source, e.target, e.weight) for e in edges))
+
+
 def compute_lower_triangular_ordering(
     nodes: Sequence[str],
     edges: Sequence[DependencyEdge],
@@ -74,31 +83,14 @@ def compute_lower_triangular_ordering(
 
     Ordering guarantees every DAG edge `src -> dst` has index(src) > index(dst) (below diagonal).
     """
-    node_list = sorted(set(nodes))
-    adj: Dict[str, Set[str]] = {n: set() for n in node_list}
-    edge_weights: Dict[Tuple[str, str], int] = {}
-    for e in edges:
-        if e.source in adj and e.target in adj and e.source != e.target:
-            adj[e.source].add(e.target)
-            edge_weights[(e.source, e.target)] = edge_weights.get((e.source, e.target), 0) + e.weight
-
-    all_sccs = tarjan_scc(node_list, adj)
-    ordered_cids, comp_layer = topological_scc_condensation(all_sccs, adj)
-
-    ordered_modules: List[str] = []
-    module_to_layer: Dict[str, int] = {}
-    cycle_sccs: List[List[str]] = []
-
-    for cid in ordered_cids:
-        comp = all_sccs[cid]
-        ordered_comp = order_scc_min_feedback(comp, edge_weights) if len(comp) >= 2 else comp
-        if len(comp) >= 2:
-            cycle_sccs.append(ordered_comp)
-        for u in ordered_comp:
-            ordered_modules.append(u)
-            module_to_layer[u] = comp_layer[cid]
-
-    return ordered_modules, cycle_sccs, module_to_layer
+    graph = build_module_graph(nodes, edges)
+    order, cycles, layer = graph.lower_triangular_order()
+    names = graph.names
+    return (
+        [names[u] for u in order],
+        [[names[u] for u in comp] for comp in cycles],
+        {names[u]: layer[u] for u in order},
+    )
 
 
 def compute_propagation_cost_fast(
@@ -109,54 +101,59 @@ def compute_propagation_cost_fast(
     node_list = list(nodes)
     if not node_list:
         return 0.0
-    adj: Dict[str, Set[str]] = {u: set() for u in node_list}
+    _, _, _, _, _, pc = compute_scc_reachability_bitmasks(node_list, _module_adjacency(node_list, edges))
+    return pc
+
+
+def _module_adjacency(node_list: Sequence[str], edges: Sequence[DependencyEdge]) -> Dict[str, Set[str]]:
+    adj: Dict[str, Set[str]] = {m: set() for m in node_list}
     for e in edges:
         if e.source in adj and e.target in adj and e.source != e.target:
             adj[e.source].add(e.target)
-    _, _, _, _, _, pc = compute_scc_reachability_bitmasks(node_list, adj)
-    return pc
+    return adj
+
+
+def _lazy_matrices(
+    node_list: Sequence[str],
+    edges: Sequence[DependencyEdge],
+    all_sccs: Sequence[List[str]],
+    dep_masks: Sequence[int],
+) -> Tuple[SparseWeightMatrix, BitRowMatrix]:
+    """Direct-weight and transitive-visibility matrices in O(N + E) memory (rows materialize on access)."""
+    n = len(node_list)
+    idx = {m: i for i, m in enumerate(node_list)}
+    direct: List[Dict[int, int]] = [{} for _ in range(n)]
+    for e in edges:
+        si = idx.get(e.source)
+        ti = idx.get(e.target)
+        if si is not None and ti is not None and si != ti:
+            row = direct[si]
+            row[ti] = row.get(ti, 0) + e.weight
+    node_to_cid = {u: cid for cid, comp in enumerate(all_sccs) for u in comp}
+    # Every member of one SCC shares the same reachability mask (bit j <-> node_list[j]).
+    vis_masks = [dep_masks[node_to_cid[u]] for u in node_list]
+    return SparseWeightMatrix(n, direct), BitRowMatrix(n, vis_masks)
 
 
 def compute_visibility_matrix(
     ordered_modules: Sequence[str],
     edges: Sequence[DependencyEdge],
-) -> Tuple[Tuple[Tuple[int, ...], ...], Tuple[Tuple[int, ...], ...], float]:
+) -> Tuple[MatrixRows, MatrixRows, float]:
     """Compute direct DSM, transitive visibility matrix V = (I + D)*, and MacCormack Propagation Cost."""
     node_list = list(ordered_modules)
-    n = len(node_list)
-    if n == 0:
+    if not node_list:
         return (), (), 0.0
-
-    idx = {m: i for i, m in enumerate(node_list)}
-    direct = [[0] * n for _ in range(n)]
-    adj: Dict[str, Set[str]] = {m: set() for m in node_list}
-
-    for e in edges:
-        if e.source in idx and e.target in idx and e.source != e.target:
-            si, ti = idx[e.source], idx[e.target]
-            direct[si][ti] += e.weight
-            adj[e.source].add(e.target)
-
+    adj = _module_adjacency(node_list, edges)
     all_sccs, _, _, dep_masks, _, pc = compute_scc_reachability_bitmasks(node_list, adj)
-    node_to_cid = {u: cid for cid, comp in enumerate(all_sccs) for u in comp}
-
-    vis_rows: List[Tuple[int, ...]] = []
-    for u in node_list:
-        mask = dep_masks[node_to_cid[u]]
-        vis_rows.append(tuple(1 if (mask >> j) & 1 else 0 for j in range(n)))
-
-    return (
-        tuple(tuple(row) for row in direct),
-        tuple(vis_rows),
-        pc,
-    )
+    direct, vis = _lazy_matrices(node_list, edges, all_sccs, dep_masks)
+    return direct, vis, pc
 
 
 @dataclass(frozen=True)
 class DsmEvaluation:
     ordered_modules: Tuple[str, ...]
-    matrix: Tuple[Tuple[int, ...], ...]
-    visibility_matrix: Tuple[Tuple[int, ...], ...]
+    matrix: MatrixRows
+    visibility_matrix: MatrixRows
     modules: Dict[str, ModuleMetrics]
     edges: Tuple[DependencyEdge, ...]
     coupled_blocks: Tuple[CoupledBlock, ...]
@@ -452,13 +449,10 @@ def evaluate_dsm(
     order_idx = {m: i for i, m in enumerate(ordered_modules)}
     mod_to_scc = {m: cid for cid, comp in enumerate(cycle_sccs) for m in comp}
 
-    adj: Dict[str, Set[str]] = {m: set() for m in ordered_modules}
-    for e in dedup_edges:
-        if e.source in order_idx and e.target in order_idx and e.source != e.target:
-            adj[e.source].add(e.target)
-    all_sccs, _, _, dep_masks, rdep_masks, _ = compute_scc_reachability_bitmasks(ordered_modules, adj)
+    adj = _module_adjacency(ordered_modules, dedup_edges)
+    all_sccs, _, _, dep_masks, rdep_masks, propagation_cost = compute_scc_reachability_bitmasks(ordered_modules, adj)
     node_to_cid = {u: cid for cid, comp in enumerate(all_sccs) for u in comp}
-    direct_mat, vis_mat, propagation_cost = compute_visibility_matrix(ordered_modules, dedup_edges)
+    direct_mat, vis_mat = _lazy_matrices(ordered_modules, dedup_edges, all_sccs, dep_masks)
 
     fan_in, fan_out, instability_map = _compute_fan_metrics(ordered_modules, dedup_edges, order_idx)
     annotated_edges, upper_by_scc, internal_by_scc, sdp_count, upper_count = _annotate_edges(

@@ -43,7 +43,8 @@ class TestCliAndDogfood(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertTrue(before_json.is_file())
             before_data = json.loads(before_json.read_text(encoding="utf-8"))
-            self.assertTrue(before_data["zero_cycle_plan"]["reaches_zero_cycles"])
+            self.assertTrue(before_data["zero_cycle_plan"]["proven_optimal"])
+            self.assertEqual(len(before_data["zero_cycle_plan"]["cuts"]), 1)
             self.assertEqual(len(before_data["zero_cycle_plan"]["steps"]), 1)
 
             # 2. Generate skeleton & verify against repo (exposes hidden coupling!)
