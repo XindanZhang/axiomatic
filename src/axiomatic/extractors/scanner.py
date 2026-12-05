@@ -5,18 +5,19 @@ from __future__ import annotations
 import os
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from axiomatic.extractors.cache import ExtractionCache
 from axiomatic.extractors.common import (
     EXTENSION_LANGUAGE,
     IGNORED_DIRS,
     LANGUAGE_ALIASES,
+    compile_path_matcher,
     is_test_path,
     load_gitignore_patterns,
-    matches_any_pattern,
 )
 from axiomatic.extractors.go_lang import (
     build_go_dir_index,
@@ -35,6 +36,7 @@ from axiomatic.extractors.python_lang import (
     resolve_python_import,
 )
 from axiomatic.extractors.rust_lang import (
+    build_rust_file_mod_keys,
     build_rust_index,
     extract_rust_file,
     load_rust_crates,
@@ -44,11 +46,18 @@ from axiomatic.extractors.ts_js_lang import (
     extract_ts_js_file,
     load_js_workspace_packages,
     load_tsconfig_configs,
+    make_candidate_resolver,
     resolve_ts_js_import,
 )
-from axiomatic.models import DependencyEdge, DependencyEvidence, SourceFile, tree_distance
+from axiomatic.models import DependencyEdge, DependencyEvidence, RawImport, SourceFile, tree_distance
 
-_PARALLEL_THRESHOLD = 150
+_MANIFEST_NAMES: Dict[str, str] = {
+    "tsconfig.json": "tsconfig",
+    "jsconfig.json": "tsconfig",
+    "package.json": "package",
+    "Cargo.toml": "cargo",
+    "go.mod": "gomod",
+}
 
 
 @dataclass(frozen=True)
@@ -58,6 +67,18 @@ class _RepoWalkResult:
     package_json_paths: List[Path]
     cargo_toml_paths: List[Path]
     go_mod_paths: List[Path]
+
+
+def _suffix(name: str) -> str:
+    """`PurePath(name).suffix` for a bare file name, without constructing a Path."""
+    i = name.rfind(".")
+    return name[i:] if 0 < i < len(name) - 1 else ""
+
+
+def _stem(name: str) -> str:
+    """`PurePath(name).stem` for a bare file name, without constructing a Path."""
+    i = name.rfind(".")
+    return name[:i] if 0 < i < len(name) - 1 else name
 
 
 def _walk_repository(
@@ -70,47 +91,35 @@ def _walk_repository(
     allowed_langs: Optional[Set[str]] = None
     if languages:
         allowed_langs = set()
-        for lang in languages:
-            key = lang.lower().strip()
+        for requested in languages:
+            key = requested.lower().strip()
             allowed_langs.update(LANGUAGE_ALIASES.get(key, {key}))
 
-    gi_patterns = load_gitignore_patterns(repo_root)
-    all_excludes = list(gi_patterns) + list(exclude_patterns)
+    is_excluded = compile_path_matcher(list(load_gitignore_patterns(repo_root)) + list(exclude_patterns))
     found: List[Tuple[str, str]] = []
-    tsconfigs: List[Path] = []
-    pkg_jsons: List[Path] = []
-    cargos: List[Path] = []
-    gomods: List[Path] = []
+    manifests: Dict[str, List[Path]] = {name: [] for name in _MANIFEST_NAMES.values()}
+    root_str = str(repo_root)
+    root_prefix_len = len(os.path.join(root_str, ""))
 
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        dpath = Path(dirpath)
-        rel_dir = dpath.relative_to(repo_root).as_posix()
-        kept_dirs: List[str] = []
-        for d in sorted(dirnames):
-            if d in IGNORED_DIRS or d.startswith("."):
-                continue
-            cand_rel = d if rel_dir == "." else f"{rel_dir}/{d}"
-            if matches_any_pattern(cand_rel, all_excludes):
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        rel_dir = "." if dirpath == root_str else dirpath[root_prefix_len:].replace(os.sep, "/")
+        rel_prefix = "" if rel_dir == "." else rel_dir + "/"
+        dirnames[:] = [
+            d
+            for d in sorted(dirnames)
+            if d not in IGNORED_DIRS and not d.startswith(".") and not is_excluded(rel_prefix + d, True)
+        ]
 
         for fname in sorted(filenames):
-            if fname in ("tsconfig.json", "jsconfig.json"):
-                tsconfigs.append(dpath / fname)
-            elif fname == "package.json":
-                pkg_jsons.append(dpath / fname)
-            elif fname == "Cargo.toml":
-                cargos.append(dpath / fname)
-            elif fname == "go.mod":
-                gomods.append(dpath / fname)
+            manifest_kind = _MANIFEST_NAMES.get(fname)
+            if manifest_kind is not None:
+                manifests[manifest_kind].append(Path(dirpath, fname))
 
-            ext = Path(fname).suffix.lower()
-            lang = EXTENSION_LANGUAGE.get(ext)
+            lang = EXTENSION_LANGUAGE.get(_suffix(fname).lower())
             if not lang or (allowed_langs is not None and lang not in allowed_langs):
                 continue
-            rel = fname if rel_dir == "." else f"{rel_dir}/{fname}"
-            if matches_any_pattern(rel, all_excludes):
+            rel = rel_prefix + fname
+            if is_excluded(rel, True):  # parent dirs were tested before the walk descended
                 continue
             if not include_tests and is_test_path(rel):
                 continue
@@ -118,10 +127,10 @@ def _walk_repository(
 
     return _RepoWalkResult(
         source_files=found,
-        tsconfig_paths=tsconfigs,
-        package_json_paths=pkg_jsons,
-        cargo_toml_paths=cargos,
-        go_mod_paths=gomods,
+        tsconfig_paths=manifests["tsconfig"],
+        package_json_paths=manifests["package"],
+        cargo_toml_paths=manifests["cargo"],
+        go_mod_paths=manifests["gomod"],
     )
 
 
@@ -157,7 +166,7 @@ def _assign_module_id(
     has_subdirs: bool = True,
 ) -> str:
     parts = _strip_common_root(rel_path, common_prefix)
-    stem = Path(parts[-1]).stem
+    stem = _stem(parts[-1])
     dirs = parts[:-1]
 
     if mode == "file":
@@ -204,17 +213,36 @@ def resolve_granularity(paths: List[str], level: str) -> Tuple[str, Dict[str, st
     return "auto:depth:1", mapping
 
 
-def _extract_single_worker(
-    task: Tuple[str, str, str, str, bool],
-) -> Optional[Tuple[str, int, int, SourceFile]]:
-    """Top-level picklable worker for parallel multi-core file extraction."""
-    root_str, rel, lang, mod_id, include_tests = task
-    full_path = Path(root_str) / rel
+# A task is (rel_path, language, module_id); a batch shares (root_str, include_tests).
+_Task = Tuple[str, str, str]
+_Batch = Tuple[str, bool, List[_Task]]
+_Extracted = Tuple[str, int, int, SourceFile]
+
+
+def _read_source(full_path: str) -> Optional[Tuple[str, int, int]]:
+    """Return (text, mtime_ns, size) with one open + fstat + bulk read.
+
+    Byte-for-byte equal to `Path.stat()` + `Path.read_text(encoding="utf-8", errors="ignore")`:
+    UTF-8 decoding with dropped invalid bytes, then universal-newline translation.
+    """
     try:
-        st = full_path.stat()
-        text = full_path.read_text(encoding="utf-8", errors="ignore")
+        with open(full_path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            raw = fh.read()
     except OSError:
         return None
+    text = raw.decode("utf-8", "ignore")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text, st.st_mtime_ns, st.st_size
+
+
+def _extract_one(root_str: str, include_tests: bool, task: _Task) -> Optional[_Extracted]:
+    rel, lang, mod_id = task
+    read = _read_source(os.path.join(root_str, rel))
+    if read is None:
+        return None
+    text, mtime_ns, size = read
     if lang == "python":
         sf = extract_python_file(rel, text, mod_id)
     elif lang in ("typescript", "javascript"):
@@ -225,18 +253,98 @@ def _extract_single_worker(
         sf = extract_rust_file(rel, text, mod_id, include_tests=include_tests)
     else:
         sf = extract_polyglot_file(rel, text, mod_id, lang)
-    return (rel, st.st_mtime_ns, st.st_size, sf)
+    return (rel, mtime_ns, size, sf)
 
 
-def _extract_batch_worker(
-    tasks: List[Tuple[str, str, str, str, bool]],
-) -> List[Tuple[str, int, int, SourceFile]]:
-    results: List[Tuple[str, int, int, SourceFile]] = []
-    for t in tasks:
-        item = _extract_single_worker(t)
+def _extract_batch_worker(batch: _Batch) -> List[_Extracted]:
+    """Top-level picklable worker: extract one batch of files inside a pool process."""
+    root_str, include_tests, tasks = batch
+    results: List[_Extracted] = []
+    for task in tasks:
+        item = _extract_one(root_str, include_tests, task)
         if item is not None:
             results.append(item)
     return results
+
+
+# Spawning the pool costs ~0.13 s (interpreter start + importing axiomatic in every worker), so it
+# only pays off past ~0.2 s of serial work. Measured serial cost per KiB: Python (C-level `ast`)
+# ~0.03 ms; regex-based TS/JS/Go/Rust/polyglot extractors ~0.2 ms, hence the 4x weight.
+_PARALLEL_MIN_WORK = 2 * 1024 * 1024
+_NON_PYTHON_WORK_WEIGHT = 4
+# At or above this many files the pool is always worth it; skip stat()-ing every file for sizes.
+_PARALLEL_ALWAYS_FILES = 2000
+_MAX_WORKERS = 16  # bounds per-worker RSS; >8 workers measured no faster on a 10-core machine
+_BATCHES_PER_WORKER = 4
+
+
+def _plan_batches(tasks: List[_Task], sizes: Optional[List[int]], workers: int) -> List[List[_Task]]:
+    """Split tasks into ~workers*_BATCHES_PER_WORKER batches for dynamic load balancing.
+
+    With known sizes, files are dealt largest-first into byte-balanced batches so one huge file
+    gets its own batch instead of serialising its neighbours behind it.
+    """
+    target = workers * _BATCHES_PER_WORKER
+    if sizes is None:
+        step = max(8, -(-len(tasks) // target))
+        return [tasks[i : i + step] for i in range(0, len(tasks), step)]
+    budget = max(1, sum(sizes) // target)
+    batches: List[List[_Task]] = []
+    cur: List[_Task] = []
+    cur_bytes = 0
+    for size, task in sorted(zip(sizes, tasks), key=lambda st: -st[0]):
+        cur.append(task)
+        cur_bytes += size
+        if cur_bytes >= budget:
+            batches.append(cur)
+            cur, cur_bytes = [], 0
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _file_sizes(root_str: str, tasks: List[_Task]) -> List[int]:
+    sizes: List[int] = []
+    for rel, _, _ in tasks:
+        try:
+            sizes.append(os.stat(os.path.join(root_str, rel)).st_size)
+        except OSError:
+            sizes.append(0)
+    return sizes
+
+
+def _available_cpus() -> int:
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if sched_getaffinity is not None:
+        return len(sched_getaffinity(0))  # honours container / taskset CPU limits on Linux
+    return os.cpu_count() or 1
+
+
+def _run_extraction(
+    root_str: str,
+    include_tests: bool,
+    tasks: List[_Task],
+    sizes: Optional[List[int]],
+) -> List[_Extracted]:
+    """Extract tasks serially or on a process pool, depending on the estimated amount of work."""
+    workers = min(_available_cpus(), _MAX_WORKERS)
+    go_parallel = workers > 1 and len(tasks) >= _PARALLEL_ALWAYS_FILES
+    if workers > 1 and 1 < len(tasks) < _PARALLEL_ALWAYS_FILES:
+        if sizes is None:
+            sizes = _file_sizes(root_str, tasks)
+        work = sum(sz if task[1] == "python" else sz * _NON_PYTHON_WORK_WEIGHT for sz, task in zip(sizes, tasks))
+        go_parallel = work >= _PARALLEL_MIN_WORK
+    if go_parallel:
+        batches = _plan_batches(tasks, sizes, workers)
+        try:
+            with ProcessPoolExecutor(max_workers=min(workers, len(batches))) as pool:
+                out: List[_Extracted] = []
+                for batch_res in pool.map(_extract_batch_worker, [(root_str, include_tests, b) for b in batches]):
+                    out.extend(batch_res)
+                return out
+        except (OSError, NotImplementedError, BrokenProcessPool):
+            pass  # no usable multiprocessing here (sandbox, no sem_open, killed worker): run serially
+    return _extract_batch_worker((root_str, include_tests, tasks))
 
 
 def _extract_source_files(
@@ -249,46 +357,25 @@ def _extract_source_files(
     """Extract SourceFiles using incremental cache and multi-core batching on large repos."""
     cache = ExtractionCache(repo_root, enabled=use_cache)
     cached_by_rel: Dict[str, SourceFile] = {}
-    uncached_tasks: List[Tuple[str, str, str, str, bool]] = []
+    uncached_tasks: List[_Task] = []
+    uncached_sizes: Optional[List[int]] = [] if use_cache else None
     root_str = str(repo_root)
 
     for rel, lang in discovered:
         mod_id = file_to_module[rel]
-        if use_cache:
+        if uncached_sizes is not None:
             try:
-                st = (repo_root / rel).stat()
+                st = os.stat(os.path.join(root_str, rel))
             except OSError:
                 continue
             hit = cache.get(rel, st.st_mtime_ns, st.st_size, include_tests, mod_id)
             if hit is not None:
                 cached_by_rel[rel] = hit
                 continue
-        uncached_tasks.append((root_str, rel, lang, mod_id, include_tests))
+            uncached_sizes.append(st.st_size)
+        uncached_tasks.append((rel, lang, mod_id))
 
-    extracted_items: List[Tuple[str, int, int, SourceFile]] = []
-    if len(uncached_tasks) >= _PARALLEL_THRESHOLD:
-        workers = min(os.cpu_count() or 4, 8)
-        chunk_size = max(16, (len(uncached_tasks) + workers * 2 - 1) // (workers * 2))
-        batches = [
-            uncached_tasks[i : i + chunk_size]
-            for i in range(0, len(uncached_tasks), chunk_size)
-        ]
-        try:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                for batch_res in pool.map(_extract_batch_worker, batches):
-                    extracted_items.extend(batch_res)
-        except (OSError, PermissionError):
-            for task in uncached_tasks:
-                res = _extract_single_worker(task)
-                if res is not None:
-                    extracted_items.append(res)
-    else:
-        for task in uncached_tasks:
-            res = _extract_single_worker(task)
-            if res is not None:
-                extracted_items.append(res)
-
-    for rel, mtime_ns, size, sf in extracted_items:
+    for rel, mtime_ns, size, sf in _run_extraction(root_str, include_tests, uncached_tasks, uncached_sizes):
         cached_by_rel[rel] = sf
         cache.put(rel, mtime_ns, size, include_tests, sf)
 
@@ -302,10 +389,12 @@ class _ResolutionIndexes:
     py_index: Dict[str, str]
     ts_configs: Dict[str, Tuple[Optional[str], Dict[str, List[str]]]]
     js_workspaces: Dict[str, Tuple[str, Optional[str]]]
+    ts_candidate_resolver: Callable[[str], Optional[str]]
     go_modules: Dict[str, str]
     go_dir_index: Dict[str, str]
     rs_mod_index: Dict[str, str]
     rs_file_to_crate: Dict[str, str]
+    rs_file_mod_keys: Dict[str, str]
     poly_index: Dict[str, str]
 
 
@@ -335,10 +424,12 @@ def _build_resolution_indexes(
         py_index=build_python_index(py_files) if py_files else {},
         ts_configs=ts_configs,
         js_workspaces=js_workspaces,
+        ts_candidate_resolver=make_candidate_resolver(all_files_set),
         go_modules=load_go_modules(repo_root, walk.go_mod_paths) if go_files else {},
         go_dir_index=build_go_dir_index(go_files) if go_files else {},
         rs_mod_index=rs_mod_index,
         rs_file_to_crate=rs_file_to_crate,
+        rs_file_mod_keys=build_rust_file_mod_keys(rs_mod_index),
         poly_index=build_polyglot_index(poly_files) if poly_files else {},
     )
 
@@ -351,15 +442,21 @@ def _resolve_file_import(sf: SourceFile, imp_idx: int, idx: _ResolutionIndexes) 
         return resolve_ts_js_import(
             sf.rel_path,
             imp,
-            idx.all_files_set,
+            idx.ts_candidate_resolver,
             tsconfig_configs=idx.ts_configs,
             workspace_packages=idx.js_workspaces,
         )
     if sf.language == "go":
         return resolve_go_import(sf.rel_path, imp, idx.go_modules, idx.go_dir_index)
     if sf.language == "rust":
-        return resolve_rust_import(sf.rel_path, imp, idx.rs_mod_index, idx.rs_file_to_crate)
+        return resolve_rust_import(sf.rel_path, imp, idx.rs_mod_index, idx.rs_file_to_crate, idx.rs_file_mod_keys)
     return resolve_polyglot_import(sf.rel_path, sf.language, imp, idx.all_files_set, idx.poly_index)
+
+
+def _is_intrusive_import(imp: RawImport) -> bool:
+    return imp.is_wildcard or any(
+        nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__")) for nm in imp.imported_names
+    )
 
 
 def _resolve_module_edges(
@@ -367,52 +464,51 @@ def _resolve_module_edges(
     file_to_module: Dict[str, str],
     idx: _ResolutionIndexes,
 ) -> List[DependencyEdge]:
-    edge_evidences: Dict[Tuple[str, str], List[DependencyEvidence]] = defaultdict(list)
-    edge_intrusive: Dict[Tuple[str, str], bool] = defaultdict(bool)
+    # pair -> {(source_file, target_file, line, raw_import): kind}. The dict keeps first-seen order
+    # and the last-seen kind, i.e. exactly what deduplicating a list of evidences through a dict did,
+    # without materialising a frozen DependencyEvidence for every duplicate site.
+    edge_sites: Dict[Tuple[str, str], Dict[Tuple[str, str, int, str], str]] = defaultdict(dict)
+    edge_intrusive: Set[Tuple[str, str]] = set()
     edge_type_only: Dict[Tuple[str, str], bool] = {}
 
     for sf in source_files:
+        src_mod = sf.module_id
         for i, imp in enumerate(sf.imports):
             targets = _resolve_file_import(sf, i, idx)
-            is_intrusive = imp.is_wildcard or any(
-                nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__"))
-                for nm in imp.imported_names
-            )
+            if not targets:
+                continue
+            is_intrusive = _is_intrusive_import(imp)
+            is_type = imp.kind == "type_import"
             for tgt_rel in targets:
                 tgt_mod = file_to_module.get(tgt_rel)
-                if not tgt_mod or tgt_mod == sf.module_id:
+                if not tgt_mod or tgt_mod == src_mod:
                     continue
-                pair = (sf.module_id, tgt_mod)
-                edge_evidences[pair].append(
-                    DependencyEvidence(
-                        source_file=sf.rel_path,
-                        target_file=tgt_rel,
-                        line=imp.line,
-                        raw_import=imp.raw_target,
-                        kind=imp.kind,
-                    )
-                )
+                pair = (src_mod, tgt_mod)
+                edge_sites[pair][(sf.rel_path, tgt_rel, imp.line, imp.raw_target)] = imp.kind
                 if is_intrusive:
-                    edge_intrusive[pair] = True
-                edge_type_only[pair] = edge_type_only.get(pair, True) and (imp.kind == "type_import")
+                    edge_intrusive.add(pair)
+                edge_type_only[pair] = edge_type_only.get(pair, True) and is_type
 
     edges: List[DependencyEdge] = []
-    for (src, dst), evs in sorted(edge_evidences.items()):
-        unique_evs = list({(e.source_file, e.target_file, e.line, e.raw_import): e for e in evs}.values())
-        unique_evs.sort(key=lambda e: (e.source_file, e.line, e.target_file))
+    for pair in sorted(edge_sites):
+        sites = sorted(edge_sites[pair].items(), key=lambda site: (site[0][0], site[0][2], site[0][1]))
+        evidences = tuple(
+            DependencyEvidence(source_file=src_rel, target_file=tgt_rel, line=line, raw_import=raw, kind=kind)
+            for (src_rel, tgt_rel, line, raw), kind in sites
+        )
         strength = (
             "intrusive"
-            if edge_intrusive[(src, dst)]
-            else ("contract" if edge_type_only.get((src, dst), False) or len(unique_evs) < 4 else "model")
+            if pair in edge_intrusive
+            else ("contract" if edge_type_only.get(pair, False) or len(evidences) < 4 else "model")
         )
         edges.append(
             DependencyEdge(
-                source=src,
-                target=dst,
-                weight=len(unique_evs),
-                evidences=tuple(unique_evs),
+                source=pair[0],
+                target=pair[1],
+                weight=len(evidences),
+                evidences=evidences,
                 strength=strength,
-                distance=tree_distance(src, dst),
+                distance=tree_distance(pair[0], pair[1]),
             )
         )
     return edges

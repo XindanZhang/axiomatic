@@ -6,8 +6,9 @@ import json
 import os
 import posixpath
 import re
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from axiomatic.extractors.common import (
     IGNORED_DIRS,
@@ -15,9 +16,10 @@ from axiomatic.extractors.common import (
     count_lines,
     estimate_branch_complexity,
     is_test_path,
-    line_number_at,
+    line_locator,
     strip_c_style_comments,
 )
+from axiomatic.extractors.function_complexity import estimate_max_function_complexity
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
 _ES_IMPORT_FROM_RE = re.compile(
@@ -44,8 +46,9 @@ _ES_EXPORT_FROM_RE = re.compile(
     """
 )
 _SIDE_EFFECT_IMPORT_RE = re.compile(r"""(?m)^[ \t]*import[ \t]+['"](?P<path>[^'"]+)['"]""")
-_REQUIRE_RE = re.compile(r"""\brequire\s*\(\s*['"](?P<path>[^'"]+)['"]\s*\)""")
-_DYNAMIC_IMPORT_RE = re.compile(r"""\bimport\s*\(\s*['"](?P<path>[^'"]+)['"]\s*\)""")
+# `r(?<!\wr)equire` == `\brequire`, but literal-first so sre can prefix-scan (~9x faster).
+_REQUIRE_RE = re.compile(r"""r(?<!\wr)equire\s*\(\s*['"](?P<path>[^'"]+)['"]\s*\)""")
+_DYNAMIC_IMPORT_RE = re.compile(r"""i(?<!\wi)mport\s*\(\s*['"](?P<path>[^'"]+)['"]\s*\)""")
 
 _EXPORT_DECL_RE = re.compile(
     r"""(?m)^[ \t]*export[ \t]+(?:default[ \t]+)?(?:declare[ \t]+)?(?:async[ \t]+)?"""
@@ -63,37 +66,62 @@ _JSONC_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 _TS_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 
 
+_PAREN_SCAN_RE = re.compile(r"""[\\'"`()]""")
+_PARAM_TOKEN_RE = re.compile(r"[({<\[)}>\],]")
+
+
 def _extract_balanced_parens(text: str, open_idx: int) -> Optional[str]:
-    """Scan forward from an opening `(` at open_idx and return inner text up to matching `)`."""
+    """Scan forward from an opening `(` at open_idx and return inner text up to matching `)`.
+
+    Visits only the characters that matter (quotes, backslashes, parens) via a C-level regex
+    scan instead of stepping through every character in Python.
+    """
     depth = 1
-    i = open_idx + 1
     n = min(len(text), open_idx + 1200)
     in_str: Optional[str] = None
-    while i < n and depth > 0:
+    escaped_until = -1
+    for m in _PAREN_SCAN_RE.finditer(text, open_idx + 1, n):
+        i = m.start()
+        if i < escaped_until:
+            continue
         ch = text[i]
         if in_str is not None:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == in_str:
+            if ch == "\\":
+                if i + 1 < n:
+                    escaped_until = i + 2
+            elif ch == in_str:
                 in_str = None
-        else:
-            if ch in ("'", '"', "`"):
-                in_str = ch
-            elif ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    return text[open_idx + 1 : i]
-        i += 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i]
+        elif ch != "\\":
+            in_str = ch
     return None
+
+
+def _count_top_level_params(raw_params: str) -> int:
+    """Top-level comma count + 1, ignoring commas nested inside (), {}, <> or []."""
+    depth = 0
+    commas = 0
+    for ch in _PARAM_TOKEN_RE.findall(raw_params):
+        if ch in "({<[":
+            depth += 1
+        elif ch == ",":
+            if depth == 0:
+                commas += 1
+        elif depth:
+            depth -= 1
+    return commas + 1
 
 
 def extract_ts_js_file(rel_path: str, text: str, module_id: str, language: str) -> SourceFile:
     """Extract imports, symbols, abstractness, complexity, and smells from TS/JS."""
     loc, blank, comment = count_lines(text, comment_prefix="//")
     cleaned = strip_c_style_comments(text)
+    line_at = line_locator(cleaned)
     imports: List[RawImport] = []
     smells: List[CodeSmell] = []
     seen_sites: Set[Tuple[str, int]] = set()
@@ -101,7 +129,7 @@ def extract_ts_js_file(rel_path: str, text: str, module_id: str, language: str) 
     for pat in (_ES_IMPORT_FROM_RE, _ES_EXPORT_FROM_RE):
         for m in pat.finditer(cleaned):
             raw_p = m.group("path")
-            line = line_number_at(cleaned, m.start())
+            line = line_at(m.start())
             gd = m.groupdict()
             is_wild = bool(gd.get("wild") or gd.get("wild2") or gd.get("wild_reexport"))
             kind = "type_import" if gd.get("type_kw") else "import"
@@ -138,7 +166,7 @@ def extract_ts_js_file(rel_path: str, text: str, module_id: str, language: str) 
     ):
         for m in pat.finditer(cleaned):
             raw_p = m.group("path")
-            line = line_number_at(cleaned, m.start())
+            line = line_at(m.start())
             if (raw_p, line) not in seen_sites:
                 seen_sites.add((raw_p, line))
                 imports.append(RawImport(raw_target=raw_p, line=line, kind=kind))
@@ -158,17 +186,7 @@ def extract_ts_js_file(rel_path: str, text: str, module_id: str, language: str) 
         raw_params = extracted.strip()
         if not raw_params:
             continue
-        # Count top-level commas (ignore commas inside <...> or {...} or (...))
-        depth = 0
-        commas = 0
-        for ch in raw_params:
-            if ch in "({<[":
-                depth += 1
-            elif ch in ")}>]":
-                depth = max(0, depth - 1)
-            elif ch == "," and depth == 0:
-                commas += 1
-        pcount = commas + 1
+        pcount = _count_top_level_params(raw_params)
         if pcount > max_params:
             max_params = pcount
         if pcount >= 6:
@@ -176,14 +194,15 @@ def extract_ts_js_file(rel_path: str, text: str, module_id: str, language: str) 
                 CodeSmell(
                     kind="high-arity-cop",
                     file=rel_path,
-                    line=line_number_at(cleaned, m.start()),
+                    line=line_at(m.start()),
                     symbol=fn_name,
                     detail=f"Function `{fn_name}` accepts {pcount} positional parameters (Connascence of Position); pass an options object.",
                     connascence_level="static",
                 )
             )
 
-    smells.extend(check_god_file_smell(rel_path, loc, complexity))
+    max_fn_cc = min(complexity, estimate_max_function_complexity(cleaned, language))
+    smells.extend(check_god_file_smell(rel_path, loc, complexity, max_fn_complexity=max_fn_cc))
 
     return SourceFile(
         rel_path=rel_path,
@@ -197,7 +216,7 @@ def extract_ts_js_file(rel_path: str, text: str, module_id: str, language: str) 
         abstract_symbols=abstract_symbols,
         concrete_symbols=concrete_symbols,
         cyclomatic_complexity=complexity,
-        max_function_complexity=complexity,
+        max_function_complexity=max_fn_cc,
         max_param_count=max_params,
         imports=tuple(imports),
         smells=tuple(smells),
@@ -272,7 +291,10 @@ def load_tsconfig_configs(
 
 
 def _try_resolve_candidate(base: str, all_files_set: Set[str]) -> Optional[str]:
-    norm = posixpath.normpath(base)
+    if base and "//" not in base and "/." not in base and not base.startswith(".") and not base.endswith("/"):
+        norm = base  # already normal: no empty, `.` or `..` segments (normpath would return it as is)
+    else:
+        norm = posixpath.normpath(base)
     if norm == ".":
         norm = ""
     elif norm.startswith("./"):
@@ -297,6 +319,23 @@ def _try_resolve_candidate(base: str, all_files_set: Set[str]) -> Optional[str]:
         if idx in all_files_set:
             return idx
     return None
+
+
+def make_candidate_resolver(all_files_set: Set[str]) -> Callable[[str], Optional[str]]:
+    """Return a memoised `_try_resolve_candidate` bound to `all_files_set`.
+
+    Many files import the same targets, so one scan repeats most candidate probes; only valid
+    while `all_files_set` is not mutated.
+    """
+    memo: Dict[str, Optional[str]] = {}
+
+    def resolve(base: str) -> Optional[str]:
+        if base in memo:
+            return memo[base]
+        hit = memo[base] = _try_resolve_candidate(base, all_files_set)
+        return hit
+
+    return resolve
 
 
 def _extract_pkg_entry(pkg_data: Dict[str, Any]) -> Optional[str]:
@@ -363,7 +402,7 @@ def load_js_workspace_packages(
 
 def _resolve_workspace_package(
     target: str,
-    all_files_set: Set[str],
+    resolve_candidate: Callable[[str], Optional[str]],
     workspace_packages: Dict[str, Tuple[str, Optional[str]]],
 ) -> Optional[str]:
     """Resolve `@scope/pkg` or `@scope/pkg/subpath` against discovered workspace packages."""
@@ -382,7 +421,7 @@ def _resolve_workspace_package(
             cands.append(posixpath.join(pkg_dir, clean_entry))
         cands.extend([posixpath.join(pkg_dir, "src", "index"), posixpath.join(pkg_dir, "src"), pkg_dir])
         for cand in cands:
-            hit = _try_resolve_candidate(cand, all_files_set)
+            hit = resolve_candidate(cand)
             if hit:
                 return hit
         return None
@@ -392,14 +431,15 @@ def _resolve_workspace_package(
         if target.startswith(pkg_name + "/"):
             sub = target[len(pkg_name) + 1 :]
             for cand in (posixpath.join(pkg_dir, "src", sub), posixpath.join(pkg_dir, sub)):
-                hit = _try_resolve_candidate(cand, all_files_set)
+                hit = resolve_candidate(cand)
                 if hit:
                     return hit
             return None
     return None
 
 
-def _ancestor_dirs(rel_path: str) -> List[str]:
+@lru_cache(maxsize=8192)
+def _ancestor_dirs(rel_path: str) -> Tuple[str, ...]:
     """Return ancestor POSIX directories from deepest parent down to '' (repo root)."""
     cur = posixpath.dirname(rel_path)
     out: List[str] = []
@@ -410,7 +450,7 @@ def _ancestor_dirs(rel_path: str) -> List[str]:
             break
         cur = nxt
     out.append("")
-    return out
+    return tuple(out)
 
 
 def _match_tsconfig_in_dir(
@@ -418,7 +458,7 @@ def _match_tsconfig_in_dir(
     cfg_dir: str,
     base_url: Optional[str],
     aliases: Dict[str, List[str]],
-    all_files_set: Set[str],
+    resolve_candidate: Callable[[str], Optional[str]],
 ) -> Optional[str]:
     anchor = posixpath.join(cfg_dir, base_url) if (cfg_dir and base_url) else (cfg_dir or base_url or "")
     for pattern, replacements in aliases.items():
@@ -428,16 +468,16 @@ def _match_tsconfig_in_dir(
                 rest = target[len(prefix) :]
                 for rep in replacements:
                     rep_prefix = rep[:-1] if rep.endswith("/*") else rep
-                    hit = _try_resolve_candidate(posixpath.join(anchor, rep_prefix + rest), all_files_set)
+                    hit = resolve_candidate(posixpath.join(anchor, rep_prefix + rest))
                     if hit:
                         return hit
         elif target == pattern:
             for rep in replacements:
-                hit = _try_resolve_candidate(posixpath.join(anchor, rep), all_files_set)
+                hit = resolve_candidate(posixpath.join(anchor, rep))
                 if hit:
                     return hit
     if base_url is not None:
-        hit = _try_resolve_candidate(posixpath.join(anchor, target), all_files_set)
+        hit = resolve_candidate(posixpath.join(anchor, target))
         if hit:
             return hit
     return None
@@ -446,12 +486,15 @@ def _match_tsconfig_in_dir(
 def resolve_ts_js_import(
     source_rel: str,
     raw_imp: RawImport,
-    all_files_set: Set[str],
+    resolve_candidate: Callable[[str], Optional[str]],
     *,
     tsconfig_configs: Optional[Dict[str, Tuple[Optional[str], Dict[str, List[str]]]]] = None,
     workspace_packages: Optional[Dict[str, Tuple[str, Optional[str]]]] = None,
 ) -> List[str]:
-    """Resolve relative, nearest-tsconfig alias, monorepo workspace, or `@/` TS/JS imports."""
+    """Resolve relative, nearest-tsconfig alias, monorepo workspace, or `@/` TS/JS imports.
+
+    `resolve_candidate` maps a repo-relative base path to an existing file (see `make_candidate_resolver`).
+    """
     target = raw_imp.raw_target
     if not target:
         return []
@@ -460,7 +503,7 @@ def resolve_ts_js_import(
     if target.startswith("."):
         src_dir = posixpath.dirname(source_rel)
         joined = posixpath.join(src_dir, target) if src_dir else target
-        hit = _try_resolve_candidate(joined, all_files_set)
+        hit = resolve_candidate(joined)
         return [hit] if hit and hit != source_rel else []
 
     # 2. Nearest-ancestor tsconfig.json / jsconfig.json path aliases & baseUrl
@@ -470,13 +513,13 @@ def resolve_ts_js_import(
             cfg = tsconfig_configs.get(anc)
             if cfg is None:
                 continue
-            hit = _match_tsconfig_in_dir(target, anc, cfg[0], cfg[1], all_files_set)
+            hit = _match_tsconfig_in_dir(target, anc, cfg[0], cfg[1], resolve_candidate)
             if hit and hit != source_rel:
                 return [hit]
 
     # 3. Monorepo workspace packages (pnpm / yarn / npm workspaces)
     if workspace_packages:
-        hit = _resolve_workspace_package(target, all_files_set, workspace_packages)
+        hit = _resolve_workspace_package(target, resolve_candidate, workspace_packages)
         if hit and hit != source_rel:
             return [hit]
 
@@ -485,7 +528,7 @@ def resolve_ts_js_import(
         sub = target[2:]
         for anc in ancestors:
             for cand in (posixpath.join(anc, "src", sub), posixpath.join(anc, sub)):
-                hit = _try_resolve_candidate(cand, all_files_set)
+                hit = resolve_candidate(cand)
                 if hit and hit != source_rel:
                     return [hit]
 

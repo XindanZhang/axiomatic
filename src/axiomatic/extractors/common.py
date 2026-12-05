@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
+from bisect import bisect_right
+from itertools import accumulate
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from axiomatic.models import CodeSmell
 
@@ -127,8 +130,12 @@ _TEST_FILE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r".*_spec\.rb$"),
 )
 
-_BRANCH_TOKEN_RE = re.compile(
-    r"\b(if|else\s+if|elif|for|while|case|catch|except|when|match|guard)\b|&&|\|\||\?\s*[^:?]+\s*:"
+# Same matches as `\b(if|else\s+if|elif|for|while|case|catch|except|when|match|guard)\b|&&|\|\||\?\s*[^:?]+\s*:`,
+# rewritten so every alternative starts with a literal character (`c(?<!\wc)` == `\bc` for a word
+# char `c`): sre can then skip ahead with its first-character prefix scan (~2x faster).
+BRANCH_TOKEN_RE = re.compile(
+    r"i(?<!\wi)f\b|e(?<!\we)(?:lse\s+if|lif|xcept)\b|f(?<!\wf)or\b|w(?<!\ww)(?:hile|hen)\b"
+    r"|c(?<!\wc)a(?:se|tch)\b|m(?<!\wm)atch\b|g(?<!\wg)uard\b|&&|\|\||\?\s*[^:?]+\s*:"
 )
 
 
@@ -142,11 +149,15 @@ def is_test_path(rel_path: str) -> bool:
     return any(pat.match(name) for pat in _TEST_FILE_PATTERNS)
 
 
+# Strings ("..", '..', `..`), // line and /* block */ comments. The leading character class lets sre
+# prefix-scan for the four start characters; each lookbehind re-selects the alternative that the
+# grouped form `(?P<str>"..|'..|`..)|(?P<line>//..)|(?P<block>/*..*/)` would have tried.
 _C_STYLE_TOKEN_RE = re.compile(
-    r"""(?P<str>"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`)|(?P<line>//[^\n]*)|(?P<block>/\*[\s\S]*?\*/)"""
+    r"""["'`/](?:(?<=")(?:\\[\s\S]|[^"\\\n])*"|(?<=')(?:\\[\s\S]|[^'\\\n])*'|(?<=`)(?:\\[\s\S]|[^`\\])*`"""
+    r"""|(?<=/)/[^\n]*|(?<=/)\*[\s\S]*?\*/)"""
 )
 _RUST_TOKEN_RE = re.compile(
-    r"""(?P<str>\b[bc]?r(#*)"[\s\S]*?"\2|\b[bc]?"(?:\\[\s\S]|[^"\\])*"|\bb?'(?:[^'\\\n]|\\(?:['"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))')|(?P<line>//[^\n]*)|(?P<block>/\*[\s\S]*?\*/)"""
+    r"""(?P<str>(?<!\w)[bc]?r(#*)"[\s\S]*?"\2|(?<!\w)[bc]?"(?:\\[\s\S]|[^"\\])*"|(?<!\w)b?'(?:[^'\\\n]|\\(?:['"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))')|(?P<line>//[^\n]*)|(?P<block>/\*[\s\S]*?\*/)"""
 )
 _HASH_TOKEN_RE = re.compile(
     r"""(?P<str>\"\"\"(?:\\[\s\S]|[^\\])*?\"\"\"|'''(?:\\[\s\S]|[^\\])*?'''|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*')|(?P<comment>#[^\n]*)"""
@@ -161,14 +172,23 @@ def _keep_newlines(m: re.Match[str]) -> str:
     return "\n" * nl if nl else ""
 
 
+def _keep_c_strings(m: re.Match[str]) -> str:
+    txt = m.group(0)
+    if txt[0] != "/":  # string literal: keep verbatim
+        return txt
+    nl = txt.count("\n")
+    return "\n" * nl if nl else ""
+
+
 def strip_c_style_comments(code: str, *, rust_lifetimes: bool = False) -> str:
     """Strip // and /* */ comments via single-pass C-engine regex while preserving line breaks & strings.
 
     When `rust_lifetimes=True`, natively preserves Rust raw strings (`r#"..."#`), byte strings,
     and single-line char literals while leaving lifetimes (`'static`, `'a`) untouched.
     """
-    pat = _RUST_TOKEN_RE if rust_lifetimes else _C_STYLE_TOKEN_RE
-    return pat.sub(_keep_newlines, code)
+    if rust_lifetimes:
+        return _RUST_TOKEN_RE.sub(_keep_newlines, code)
+    return _C_STYLE_TOKEN_RE.sub(_keep_c_strings, code)
 
 
 def strip_hash_comments(code: str) -> str:
@@ -178,26 +198,31 @@ def strip_hash_comments(code: str) -> str:
 
 def count_lines(raw_text: str, comment_prefix: str = "//") -> Tuple[int, int, int]:
     """Return (code_loc, blank_lines, comment_lines)."""
+    lines = [ln.strip() for ln in raw_text.splitlines()]
+    blank = lines.count("")
+    c_style = comment_prefix == "//"
+    if not c_style or "/*" not in raw_text:
+        # No block comment can open: each non-blank line is a comment or code by its prefix alone.
+        prefixes = ("//", "*") if c_style else (comment_prefix,)
+        comment = sum(1 for s in lines if s and s.startswith(prefixes))
+        return len(lines) - blank - comment, blank, comment
     loc = 0
-    blank = 0
     comment = 0
     in_block = False
-    for line in raw_text.splitlines():
-        s = line.strip()
+    for s in lines:
         if not s:
-            blank += 1
             continue
         if in_block:
             comment += 1
             if "*/" in s:
                 in_block = False
             continue
-        if comment_prefix == "//" and s.startswith("/*"):
+        if s.startswith("/*"):
             comment += 1
             if "*/" not in s:
                 in_block = True
             continue
-        if s.startswith(comment_prefix) or (comment_prefix == "//" and s.startswith("*")):
+        if s.startswith(("//", "*")):
             comment += 1
             continue
         loc += 1
@@ -206,12 +231,17 @@ def count_lines(raw_text: str, comment_prefix: str = "//") -> Tuple[int, int, in
 
 def estimate_branch_complexity(cleaned_code: str) -> int:
     """Estimate file-level cyclomatic complexity from branch tokens."""
-    return 1 + len(_BRANCH_TOKEN_RE.findall(cleaned_code))
+    return 1 + len(BRANCH_TOKEN_RE.findall(cleaned_code))
 
 
-def line_number_at(text: str, offset: int) -> int:
-    """Return 1-based line number for a character offset."""
-    return text.count("\n", 0, offset) + 1
+def line_locator(text: str) -> Callable[[int], int]:
+    """Return an O(log n) `offset -> 1-based line` lookup (line = count of "\n" before offset, plus 1).
+
+    Precomputes line-end offsets once, so N lookups cost O(len(text) + N log lines) instead of
+    the O(N * len(text)) of repeated `str.count` scans on large files.
+    """
+    line_ends = list(accumulate(len(ln) + 1 for ln in text.split("\n")))
+    return lambda offset: bisect_right(line_ends, offset) + 1
 
 
 def load_gitignore_patterns(repo_root: Path) -> List[str]:
@@ -231,30 +261,48 @@ def load_gitignore_patterns(repo_root: Path) -> List[str]:
     return patterns
 
 
-def matches_any_pattern(rel_posix: str, patterns: Iterable[str]) -> bool:
-    """Return True if a POSIX relative path matches any glob/gitignore pattern."""
-    parts = rel_posix.split("/")
-    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+def _alternation(regexes: List[str]) -> Optional[Callable[[str], Optional[re.Match[str]]]]:
+    return re.compile("|".join(regexes)).match if regexes else None
+
+
+def compile_path_matcher(patterns: Iterable[str]) -> Callable[[str, bool], bool]:
+    """Precompile glob/gitignore patterns into `matches(rel, parent_checked)`.
+
+    A path matches when any pattern matches: bare names against any component (anchored `/name`: first
+    component only), multi-segment patterns against leading (anchored) or any contiguous component runs.
+
+    `fnmatch` re-normalizes and re-looks-up every pattern on every call (O(paths x patterns x
+    segments) Python-level work); here each pattern family becomes one alternation regex built
+    from the exact `fnmatch.translate` output, so a path check is a few C-level regex matches.
+    With `parent_checked=True` the caller guarantees the parent directory was already tested and
+    did not match (as in a pruning walk), so only component runs ending at the last one are tried.
+    """
+    segment: List[str] = []  # unanchored single segment: any path component
+    first: List[str] = []  # anchored single segment: first component only
+    prefix: List[str] = []  # anchored multi-segment: leading component runs
+    anywhere: List[str] = []  # unanchored multi-segment: any contiguous component run
     for pat in patterns:
-        anchored = pat.startswith("/")
         clean = pat.lstrip("/")
-        if "/" in clean:
-            if any(fnmatch.fnmatch(pref, clean) for pref in prefixes):
-                return True
-            if not anchored:
-                # Match unanchored multi-segment patterns at any subpath depth
-                for start in range(1, len(parts)):
-                    sub_parts = parts[start:]
-                    for end in range(1, len(sub_parts) + 1):
-                        if fnmatch.fnmatch("/".join(sub_parts[:end]), clean):
-                            return True
-        else:
-            if anchored:
-                if fnmatch.fnmatch(parts[0], clean):
-                    return True
-            elif any(fnmatch.fnmatch(p, clean) for p in parts):
-                return True
-    return False
+        family = (prefix if pat.startswith("/") else anywhere) if "/" in clean else (first if pat.startswith("/") else segment)
+        family.append(fnmatch.translate(os.path.normcase(clean)))
+    seg_m, first_m, prefix_m, any_m = (_alternation(f) for f in (segment, first, prefix, anywhere))
+    norm = os.path.normcase
+
+    def matches(rel_posix: str, parent_checked: bool = False) -> bool:
+        parts = rel_posix.split("/")
+        n = len(parts)
+        lo = n - 1 if parent_checked else 0
+        if seg_m is not None and any(seg_m(norm(p)) for p in parts[lo:]):
+            return True
+        if first_m is not None and lo == 0 and first_m(norm(parts[0])):
+            return True
+        if prefix_m is not None and any(prefix_m(norm("/".join(parts[:e]))) for e in range(lo + 1, n + 1)):
+            return True
+        return any_m is not None and any(
+            any_m(norm("/".join(parts[s:e]))) for e in range(lo + 1, n + 1) for s in range(e)
+        )
+
+    return matches
 
 
 def check_god_file_smell(

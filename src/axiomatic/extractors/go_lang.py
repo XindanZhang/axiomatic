@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -13,9 +14,10 @@ from axiomatic.extractors.common import (
     count_lines,
     estimate_branch_complexity,
     is_test_path,
-    line_number_at,
+    line_locator,
     strip_c_style_comments,
 )
+from axiomatic.extractors.function_complexity import estimate_max_function_complexity
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
 _SINGLE_IMPORT_CLEAN_RE = re.compile(
@@ -37,6 +39,7 @@ def extract_go_file(rel_path: str, text: str, module_id: str) -> SourceFile:
     """Extract imports, exported/unexported symbols, interfaces, and complexity from Go."""
     loc, blank, comment = count_lines(text, comment_prefix="//")
     cleaned = strip_c_style_comments(text)
+    line_at = line_locator(cleaned)
     imports: List[RawImport] = []
     smells: List[CodeSmell] = []
 
@@ -45,7 +48,7 @@ def extract_go_file(rel_path: str, text: str, module_id: str) -> SourceFile:
         path = m.group("path") or m.group("raw_path") or ""
         if not path:
             continue
-        line = line_number_at(cleaned, m.start())
+        line = line_at(m.start())
         is_wild = alias == "."
         imports.append(RawImport(raw_target=path, line=line, kind="import", is_wildcard=is_wild))
         if is_wild:
@@ -68,7 +71,7 @@ def extract_go_file(rel_path: str, text: str, module_id: str) -> SourceFile:
             path = lm.group("path") or lm.group("raw_path") or ""
             if not path:
                 continue
-            line = line_number_at(cleaned, block_offset + lm.start())
+            line = line_at(block_offset + lm.start())
             is_wild = alias == "."
             imports.append(RawImport(raw_target=path, line=line, kind="import", is_wildcard=is_wild))
             if is_wild:
@@ -105,7 +108,7 @@ def extract_go_file(rel_path: str, text: str, module_id: str) -> SourceFile:
                     CodeSmell(
                         kind="high-arity-cop",
                         file=rel_path,
-                        line=line_number_at(cleaned, m.start()),
+                        line=line_at(m.start()),
                         symbol=name,
                         detail=f"Function `{name}` takes {pcount} parameters (Connascence of Position); consider an Options struct.",
                         connascence_level="static",
@@ -136,7 +139,8 @@ def extract_go_file(rel_path: str, text: str, module_id: str) -> SourceFile:
                 concrete_symbols += 1
 
     complexity = estimate_branch_complexity(cleaned)
-    smells.extend(check_god_file_smell(rel_path, loc, complexity))
+    max_fn_cc = min(complexity, estimate_max_function_complexity(cleaned, "go"))
+    smells.extend(check_god_file_smell(rel_path, loc, complexity, max_fn_complexity=max_fn_cc))
 
     return SourceFile(
         rel_path=rel_path,
@@ -150,7 +154,7 @@ def extract_go_file(rel_path: str, text: str, module_id: str) -> SourceFile:
         abstract_symbols=abstract_symbols,
         concrete_symbols=concrete_symbols,
         cyclomatic_complexity=complexity,
-        max_function_complexity=complexity,
+        max_function_complexity=max_fn_cc,
         max_param_count=max_params,
         imports=tuple(imports),
         smells=tuple(smells),
@@ -208,9 +212,7 @@ def resolve_go_import(
 ) -> List[str]:
     """Resolve an internal Go package import to a representative target file."""
     target = raw_imp.raw_target
-    src_dir = Path(source_rel).parent.as_posix()
-    if src_dir == ".":
-        src_dir = ""
+    src_dir = posixpath.dirname(source_rel)  # == Path(source_rel).parent.as_posix(), with "." as ""
 
     # Match longest go.mod prefix first
     for mod_name, rel_root in sorted(go_modules.items(), key=lambda kv: -len(kv[0])):
