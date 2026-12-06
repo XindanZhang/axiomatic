@@ -1,6 +1,6 @@
-//! Line counting, UTF-8 ignore-mode decoding, and byte-offset line lookup (Layer 0).
+//! Line counting, UTF-8 lossy/ignore decoding, and byte-offset line lookup (Layer 0).
 
-/// Decode raw bytes with Python `raw.decode("utf-8", "ignore")` + universal newline normalization.
+/// Decode raw bytes ignoring invalid UTF-8 sequences and normalizing `\r\n`/`\r` to `\n`.
 pub fn decode_utf8_ignore_and_normalize(raw: &[u8]) -> String {
     let decoded = match std::str::from_utf8(raw) {
         Ok(s) => {
@@ -60,7 +60,7 @@ fn normalize_newlines(s: &str) -> String {
     out
 }
 
-/// Fast `O(log lines)` lookup from byte offset to 1-based line number (`count('\n', 0..offset) + 1`).
+/// Fast `O(log lines)` lookup from byte offset to 1-based line number.
 pub struct LineLocator {
     nl_offsets: Vec<usize>,
 }
@@ -82,55 +82,15 @@ impl LineLocator {
     }
 }
 
-#[inline]
-fn is_py_whitespace(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\x1c' | '\x1d' | '\x1e' | '\x1f')
-}
-
-/// Yield lines using exact Python `str.splitlines()` boundary rules.
-fn py_splitlines(raw: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    let mut iter = raw.char_indices().peekable();
-    while let Some((idx, ch)) = iter.next() {
-        let is_break = matches!(
-            ch,
-            '\n' | '\r'
-                | '\x0b'
-                | '\x0c'
-                | '\x1c'
-                | '\x1d'
-                | '\x1e'
-                | '\u{0085}'
-                | '\u{2028}'
-                | '\u{2029}'
-        );
-        if is_break {
-            lines.push(&raw[start..idx]);
-            if ch == '\r' && matches!(iter.peek(), Some(&(_, '\n'))) {
-                iter.next();
-                start = idx + 2;
-            } else {
-                start = idx + ch.len_utf8();
-            }
-        }
-    }
-    if start < raw.len() {
-        lines.push(&raw[start..]);
-    }
-    lines
-}
-
-/// Count `(code_loc, blank_lines, comment_lines)` matching `common.count_lines` identically.
+/// Zero-allocation line classifier returning `(code_loc, blank_lines, comment_lines)`.
 pub fn count_lines(raw_text: &str, comment_prefix: &str) -> (usize, usize, usize) {
-    let lines = py_splitlines(raw_text);
     let c_style = comment_prefix == "//";
     let mut loc = 0usize;
     let mut blank = 0usize;
     let mut comment = 0usize;
     let mut in_block = false;
-    for raw_line in lines {
-        let s = raw_line.trim_matches(is_py_whitespace);
+    for raw_line in raw_text.lines() {
+        let s = raw_line.trim();
         if s.is_empty() {
             blank += 1;
             continue;
@@ -149,7 +109,9 @@ pub fn count_lines(raw_text: &str, comment_prefix: &str) -> (usize, usize, usize
             }
             continue;
         }
-        if s.starts_with(comment_prefix) || (c_style && s.starts_with('*')) {
+        if (!comment_prefix.is_empty() && s.starts_with(comment_prefix))
+            || (c_style && s.starts_with('*'))
+        {
             comment += 1;
             continue;
         }

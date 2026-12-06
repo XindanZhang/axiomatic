@@ -1,4 +1,4 @@
-//! Standalone native Rust CLI for Axiomatic (`cli.py` parity, zero Python/PyO3 dependencies).
+//! Standalone native Rust CLI for Axiomatic (zero Python/PyO3 dependencies).
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -11,11 +11,9 @@ use axiomatic_core::axiomatic_math::verify_axiomatic_design;
 use axiomatic_core::frdp_spec::load_fr_dp_spec;
 use axiomatic_core::json_writer::{generate_fr_dp_skeleton, write_scan_json};
 use axiomatic_core::pipeline::run_full_scan;
-use axiomatic_core::render_html::render_html_dashboard;
 use axiomatic_core::render_terminal::{
     render_axiomatic_verdict_terminal, render_diff_terminal, render_scan_terminal,
 };
-use axiomatic_core::rounding::fmt_py_float;
 use axiomatic_core::scan_types::{ScanConfig, ScanResult};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -125,26 +123,12 @@ enum Commands {
         /// Write full scan JSON to path
         #[arg(long)]
         json_out: Option<PathBuf>,
-        /// Write interactive HTML dashboard to path
-        #[arg(long)]
-        html_out: Option<PathBuf>,
         /// Exit non-zero (1) if DSM is COUPLED (upper-triangle edges > 0)
         #[arg(long)]
         fail_on_coupled: bool,
         /// CI quality gate: exit non-zero (1) if health score < threshold
         #[arg(long, allow_hyphen_values = true)]
         min_health: Option<f64>,
-    },
-    /// Generate standalone interactive HTML 4-Axis Dashboard
-    Report {
-        #[command(flatten)]
-        common: ScanCommonArgs,
-        /// HTML output path
-        #[arg(short = 'o', long, default_value = "axiomatic-report.html")]
-        output: PathBuf,
-        /// Optional FR x DP JSON to embed in dashboard
-        #[arg(long)]
-        matrix: Option<PathBuf>,
     },
     /// Verify an MIT Axiomatic Design FR x DP matrix (with optional ground-truth code penetration!)
     Verify {
@@ -437,61 +421,11 @@ fn run_cli() -> u8 {
             }
             0
         }
-        Commands::Report {
-            common,
-            output,
-            matrix,
-        } => {
-            let result = match run_full_scan(&common.path, &common.to_config()) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("axiomatic error: {e}");
-                    return 2;
-                }
-            };
-            if let Err(e) = maybe_update_allowlist(common.update_allow.as_deref(), &result) {
-                eprintln!("axiomatic error: {e}");
-                return 2;
-            }
-            let verdict = if let Some(mat_path) = matrix {
-                let spec = match load_fr_dp_spec(&mat_path) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("axiomatic error: {e}");
-                        return 2;
-                    }
-                };
-                Some(verify_axiomatic_design(&spec, Some(&result)))
-            } else {
-                None
-            };
-            let html = match render_html_dashboard(&result, verdict.as_ref()) {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("axiomatic error: {e}");
-                    return 2;
-                }
-            };
-            if let Err(e) = write_text_safe(&output, &html) {
-                eprintln!("axiomatic error: {e}");
-                return 2;
-            }
-            let resolved = fs::canonicalize(&output).unwrap_or(output);
-            println!(
-                "Generated 4-Axis Axiomatic HTML dashboard -> {} [{} \u{00b7} {}/100 \u{00b7} {}]",
-                resolved.display(),
-                result.summary.grade,
-                fmt_py_float(result.summary.health_score),
-                result.summary.matrix_classification
-            );
-            0
-        }
         Commands::Scan {
             common,
             no_matrix,
             no_matrices,
             json_out,
-            html_out,
             fail_on_coupled,
             min_health,
         } => {
@@ -515,20 +449,6 @@ fn run_cli() -> u8 {
                 if let Err(e) = write_scan_json_file(&json_p, &result, !no_matrices) {
                     eprintln!("axiomatic error: {e}");
                     return 2;
-                }
-            }
-            if let Some(html_p) = html_out {
-                match render_html_dashboard(&result, None) {
-                    Ok(html) => {
-                        if let Err(e) = write_text_safe(&html_p, &html) {
-                            eprintln!("axiomatic error: {e}");
-                            return 2;
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("axiomatic error: {e}");
-                        return 2;
-                    }
                 }
             }
             let failed = (fail_on_coupled && result.summary.matrix_classification == "COUPLED")

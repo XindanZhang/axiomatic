@@ -1,4 +1,5 @@
-//! Per-function cyclomatic complexity estimator matching `function_complexity.py`.
+//! Per-function cyclomatic complexity estimator for secondary polyglot languages
+//! (Java, Kotlin, C#, C, C++, Swift, Ruby, PHP).
 
 use std::sync::OnceLock;
 
@@ -44,47 +45,44 @@ fn is_control_word(word: &str, language: &str) -> bool {
         return true;
     }
     match language {
-        "javascript" | "typescript" => matches!(word, "with" | "await" | "yield" | "typeof"),
-        "go" => matches!(word, "go" | "defer" | "select"),
-        "rust" => matches!(word, "match" | "loop" | "unsafe"),
         "java" => word == "synchronized",
         "kotlin" => word == "when",
         "csharp" => matches!(
             word,
-            "foreach" | "using" | "lock" | "fixed" | "checked" | "unchecked" | "await" | "yield" | "typeof" | "sizeof"
+            "foreach"
+                | "using"
+                | "lock"
+                | "fixed"
+                | "checked"
+                | "unchecked"
+                | "await"
+                | "yield"
+                | "typeof"
+                | "sizeof"
         ),
         "c" | "cpp" => word == "sizeof",
         "swift" => matches!(word, "guard" | "defer" | "repeat"),
         "php" => matches!(word, "foreach" | "elseif"),
         _ => matches!(
             word,
-            "with"
-                | "await"
-                | "yield"
-                | "typeof"
-                | "go"
-                | "defer"
-                | "select"
-                | "match"
-                | "loop"
-                | "unsafe"
-                | "synchronized"
+            "synchronized"
                 | "when"
                 | "foreach"
                 | "using"
                 | "lock"
-                | "fixed"
-                | "checked"
-                | "unchecked"
                 | "sizeof"
                 | "guard"
                 | "repeat"
                 | "elseif"
-                | "elif"
-                | "unless"
-                | "until"
         ),
     }
+}
+
+fn is_embeddable_control(tok: &str, language: &str) -> bool {
+    matches!(
+        tok,
+        "if" | "for" | "foreach" | "while" | "switch" | "when" | "catch" | "elseif"
+    ) && is_control_word(tok, language)
 }
 
 fn has_embedded_control(h: &str, language: &str) -> bool {
@@ -94,8 +92,7 @@ fn has_embedded_control(h: &str, language: &str) -> bool {
         match (start, is_w) {
             (None, true) => start = Some(idx),
             (Some(s), false) => {
-                let tok = &h[s..idx];
-                if is_embeddable_control(tok, language) {
+                if is_embeddable_control(&h[s..idx], language) {
                     return true;
                 }
                 start = None;
@@ -103,28 +100,7 @@ fn has_embedded_control(h: &str, language: &str) -> bool {
             _ => {}
         }
     }
-    if let Some(s) = start {
-        if is_embeddable_control(&h[s..], language) {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_embeddable_control(tok: &str, language: &str) -> bool {
-    matches!(
-        tok,
-        "if" | "for"
-            | "foreach"
-            | "while"
-            | "switch"
-            | "match"
-            | "when"
-            | "loop"
-            | "unsafe"
-            | "catch"
-            | "elseif"
-    ) && is_control_word(tok, language)
+    start.is_some_and(|s| is_embeddable_control(&h[s..], language))
 }
 
 fn has_word(h: &str, target: &str) -> bool {
@@ -147,48 +123,13 @@ fn has_word(h: &str, target: &str) -> bool {
 
 fn has_lang_fn_keyword(h: &str, language: &str) -> bool {
     match language {
-        "javascript" | "typescript" | "php" => has_word(h, "function"),
-        "go" | "swift" => has_word(h, "func"),
-        "rust" => has_word(h, "fn"),
+        "php" => has_word(h, "function"),
+        "swift" => has_word(h, "func"),
         "kotlin" => has_word(h, "fun"),
         "csharp" => has_word(h, "delegate"),
         "java" | "c" | "cpp" => false,
-        _ => {
-            has_word(h, "function")
-                || has_word(h, "func")
-                || has_word(h, "fn")
-                || has_word(h, "fun")
-                || has_word(h, "def")
-        }
+        _ => has_word(h, "function") || has_word(h, "func") || has_word(h, "fun") || has_word(h, "def"),
     }
-}
-
-fn is_ts_type_context(h: &str) -> bool {
-    let last = h.as_bytes().last().copied().unwrap_or(0);
-    let tail_ok = matches!(last, b':' | b'<' | b'|' | b'&' | b',')
-        || (h.ends_with("extends")
-            && (h.len() == 7
-                || !h[..h.len() - 7]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')));
-    if !tail_ok {
-        return false;
-    }
-    let cut = h
-        .bytes()
-        .rposition(|b| matches!(b, b'{' | b'}' | b';' | b'='))
-        .map(|p| p + 1)
-        .unwrap_or(0);
-    static TS_START_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TS_START_RE.get_or_init(|| Regex::new(r"\)\s*:|\bfunction\b|<").unwrap());
-    re.is_match(&h[cut..])
-}
-
-fn is_rust_closure_tail(h: &str) -> bool {
-    static RUST_CLOSURE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = RUST_CLOSURE_RE.get_or_init(|| Regex::new(r"\|\s*(?:->[^|]*)?$").unwrap());
-    re.is_match(h)
 }
 
 fn is_type_decl_without_c_struct_return(pre: &str, language: &str) -> bool {
@@ -196,7 +137,7 @@ fn is_type_decl_without_c_struct_return(pre: &str, language: &str) -> bool {
     static C_STRUCT_RET_RE: OnceLock<Regex> = OnceLock::new();
     let td = TYPE_DECL_RE.get_or_init(|| {
         Regex::new(
-            r"\b(?:class|struct|interface|enum|trait|impl|object|namespace|record|union|extension|protocol|module|package|mod)\b\s*[<A-Za-z_]",
+            r"\b(?:class|struct|interface|enum|object|namespace|record|union|extension|protocol|module|package)\b\s*[<A-Za-z_]",
         )
         .unwrap()
     });
@@ -213,45 +154,35 @@ fn is_type_decl_without_c_struct_return(pre: &str, language: &str) -> bool {
     true
 }
 
-fn classify_header(header: &str, language: &str) -> (bool, bool) {
+fn classify_header(header: &str, language: &str) -> bool {
     let h = header.trim();
     if h.is_empty() {
-        return (false, false);
+        return false;
     }
     let first = first_word(h);
-    if language == "typescript" && !matches!(first, "case" | "default") && is_ts_type_context(h) {
-        return (false, true);
-    }
     if h.ends_with("=>") || h.ends_with("->") {
         let arrow = match language {
-            "javascript" | "typescript" | "csharp" => Some("=>"),
+            "csharp" => Some("=>"),
             "java" => Some("->"),
             _ => None,
         };
-        let is_lambda = arrow.is_some_and(|a| h.ends_with(a)) && !matches!(first, "case" | "default");
-        return (is_lambda, false);
-    }
-    if language == "rust" && !is_control_word(first, language) && is_rust_closure_tail(h) {
-        return (true, false);
+        return arrow.is_some_and(|a| h.ends_with(a)) && !matches!(first, "case" | "default");
     }
     if has_lang_fn_keyword(h, language) {
-        return (true, false);
+        return true;
     }
     let Some(paren_at) = h.find("()") else {
-        return (false, false);
+        return false;
     };
     if is_control_word(first, language) || has_embedded_control(h, language) {
-        return (false, false);
+        return false;
     }
-    if is_type_decl_without_c_struct_return(&h[..paren_at], language) {
-        return (false, false);
-    }
-    (true, false)
+    !is_type_decl_without_c_struct_return(&h[..paren_at], language)
 }
 
 type Span = (usize, usize);
 type ParenLevel = (usize, Vec<Span>, usize);
-type BraceFrame = (usize, Vec<ParenLevel>, usize, Vec<Span>, bool);
+type BraceFrame = (usize, Vec<ParenLevel>);
 
 fn build_header_text(text: &str, hs: usize, end: usize, excl: &[Span]) -> String {
     if excl.is_empty() {
@@ -293,14 +224,9 @@ fn function_change_points(text: &str, language: &str) -> (Vec<usize>, Vec<usize>
             }
             b'{' => {
                 let hdr = build_header_text(text, hs, p, &excl);
-                let (is_fn, is_type) = classify_header(&hdr, language);
-                brace_stack.push((
-                    cur_fn,
-                    std::mem::take(&mut lvl_stack),
-                    hs,
-                    std::mem::take(&mut excl),
-                    is_type,
-                ));
+                let is_fn = classify_header(&hdr, language);
+                brace_stack.push((cur_fn, std::mem::take(&mut lvl_stack)));
+                excl.clear();
                 hs = p + 1;
                 if is_fn {
                     cur_fn = n_frames;
@@ -310,17 +236,12 @@ fn function_change_points(text: &str, language: &str) -> (Vec<usize>, Vec<usize>
                 }
             }
             b'}' => {
-                if let Some((prev_fn, saved_lvls, saved_hs, saved_excl, was_type)) = brace_stack.pop() {
+                if let Some((prev_fn, saved_lvls)) = brace_stack.pop() {
                     lvl_stack = saved_lvls;
                     if prev_fn != cur_fn {
                         cur_fn = prev_fn;
                         cp_pos.push(p);
                         cp_frame.push(cur_fn);
-                    }
-                    if was_type {
-                        hs = saved_hs;
-                        excl = saved_excl;
-                        continue;
                     }
                 }
                 hs = p + 1;
@@ -358,7 +279,7 @@ fn max_frame_branches(blanked: &str, cp_pos: &[usize], cp_frame: &[usize], n_fra
     counts.into_iter().max().unwrap_or(0)
 }
 
-/// Estimate maximum per-function cyclomatic complexity on comment-stripped source.
+/// Estimate maximum per-function cyclomatic complexity on comment-stripped polyglot source.
 pub fn estimate_max_function_complexity(cleaned_code: &str, language: &str) -> usize {
     let text = blank_literals(cleaned_code, language);
     if language == "ruby" {

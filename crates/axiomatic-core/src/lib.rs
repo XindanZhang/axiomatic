@@ -1,7 +1,6 @@
 //! Pure-Rust core engine for Axiomatic (zero Python/PyO3 dependencies).
 //!
-//! Structured as a strict lower-triangular module DAG shared by both `axiomatic-py`
-//! (`axiomatic._native`) and the standalone native CLI (`axiomatic-cli`).
+//! Structured as a strict lower-triangular module DAG powering `axiomatic-cli`.
 
 pub mod allowlist;
 pub mod ast_helpers;
@@ -38,7 +37,6 @@ pub mod optimizer;
 pub mod optimizer_smells;
 pub mod path_match;
 pub mod pipeline;
-pub mod render_html;
 pub mod render_terminal;
 pub mod replay;
 pub mod repo_scanner;

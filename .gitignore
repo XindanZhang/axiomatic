@@ -9,7 +9,6 @@ build/
 .venv/
 venv/
 *.html
-!crates/axiomatic-core/src/dashboard_template.html
 before.json
 after.json
 .DS_Store

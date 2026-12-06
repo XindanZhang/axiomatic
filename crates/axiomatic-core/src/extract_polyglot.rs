@@ -60,7 +60,7 @@ pub fn extract_polyglot_file(
     let cleaned = if language == "ruby" {
         strip_hash_comments(text)
     } else {
-        strip_c_style_comments(text, false)
+        strip_c_style_comments(text)
     };
     let locator = LineLocator::new(&cleaned);
 

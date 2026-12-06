@@ -113,7 +113,7 @@ fn render_dsm_ascii(result: &ScanResult, c: &Palette, max_modules: usize) -> Vec
             .map(|(i, _)| i)
             .collect();
         let note = format!(
-            " (showing {} of {} most significant modules; use HTML report for full matrix)",
+            " (showing {} of {} most significant modules; use --json-out for full matrix)",
             idxs.len(),
             mods.len()
         );
@@ -196,7 +196,7 @@ fn render_cut_sections(result: &ScanResult, c: &Palette) -> Vec<String> {
             ));
             let suffix = if plan.steps.len() < plan.cuts.len() {
                 format!(
-                    "  {}(first {} cut(s) shown; all in --json-out / HTML){}",
+                    "  {}(first {} cut(s) shown; all in --json-out){}",
                     c.dim, plan.steps.len(), c.reset
                 )
             } else {
@@ -361,7 +361,7 @@ fn render_hotspots_and_playbook(result: &ScanResult, c: &Palette, max_actions: u
         }
         if result.actions.len() > max_actions {
             out.push(format!(
-                "  {}... and {} more action(s) (use --json-out or HTML report){}",
+                "  {}... and {} more action(s) (use --json-out){}",
                 c.dim,
                 result.actions.len() - max_actions,
                 c.reset
