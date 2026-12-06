@@ -29,7 +29,7 @@ use crate::symbol_graph::analyze_symbol_tangles;
 struct ResolutionIndexes<'a> {
     all_files: &'a HashSet<String>,
     py_index: HashMap<String, String>,
-    ts_state: TsResolveState<'a>,
+    ts_state: Option<TsResolveState<'a>>,
     go_modules: Vec<(String, String)>,
     go_dir_index: HashMap<String, String>,
     rs_index: RustResolveIndex,
@@ -59,11 +59,9 @@ fn build_resolution_indexes<'a>(
     }
 
     let py_index = if py_files.is_empty() { HashMap::default() } else { build_python_index(&py_files) };
-    let ts_state = if has_ts_js {
+    let ts_state = has_ts_js.then(|| {
         build_ts_resolve_state(repo_root, all_files, &walk.tsconfig_paths, &walk.package_json_paths)
-    } else {
-        build_ts_resolve_state(repo_root, all_files, &[], &[])
-    };
+    });
     let go_modules = if go_files.is_empty() { Vec::new() } else { load_go_modules(repo_root, &walk.go_mod_paths) };
     let go_dir_index = if go_files.is_empty() { HashMap::default() } else { build_go_dir_index(&go_files) };
     let rs_index = if rs_files.is_empty() {
@@ -83,7 +81,11 @@ fn resolve_import_for_file(
 ) -> Vec<String> {
     match sf.language.as_str() {
         "python" => resolve_python_import(&sf.rel_path, imp, &idx.py_index),
-        "typescript" | "javascript" => resolve_ts_js_import(&sf.rel_path, imp, &idx.ts_state),
+        "typescript" | "javascript" => idx
+            .ts_state
+            .as_ref()
+            .map(|st| resolve_ts_js_import(&sf.rel_path, imp, st))
+            .unwrap_or_default(),
         "go" => resolve_go_import(&sf.rel_path, imp, &idx.go_modules, &idx.go_dir_index),
         "rust" => resolve_rust_import(&sf.rel_path, imp, &idx.rs_index),
         _ => resolve_polyglot_import(&sf.rel_path, &sf.language, imp, idx.all_files, &idx.poly_index),
@@ -148,8 +150,9 @@ pub fn scan_with_walk(
     let t_gran = t1.elapsed();
 
     let t3 = Instant::now();
+    let n_files = walk.source_files.len();
     let mut uncached_tasks: Vec<(String, String, String)> = Vec::new();
-    let mut is_cached = vec![false; walk.source_files.len()];
+    let mut is_cached = vec![false; n_files];
     for (i, disc) in walk.source_files.iter().enumerate() {
         if config.use_cache && cache.matches(&disc.rel_path, disc.mtime_ns, disc.size, config.include_tests) {
             is_cached[i] = true;
@@ -161,7 +164,7 @@ pub fn scan_with_walk(
 
     let t4 = Instant::now();
     let mut t_cache_save = Duration::ZERO;
-    let mut by_rel: HashMap<String, ExtractedFileData> = HashMap::default();
+    let mut source_files: Vec<ExtractedFileData> = Vec::with_capacity(n_files);
     if !uncached_tasks.is_empty() {
         let extracted = extract_files_batch(repo_root, config.include_tests, &uncached_tasks);
         if config.use_cache {
@@ -171,24 +174,19 @@ pub fn scan_with_walk(
             let ts = Instant::now();
             cache.save();
             t_cache_save = ts.elapsed();
-            // Now take ALL files (cached + freshly extracted) zero-clone from cache!
             for (i, disc) in walk.source_files.iter().enumerate() {
                 if let Some(sf) = cache.take(&disc.rel_path, config.include_tests, &mod_ids[i]) {
-                    by_rel.insert(disc.rel_path.clone(), sf);
+                    source_files.push(sf);
                 }
             }
         } else {
-            by_rel.reserve(extracted.len());
-            for item in extracted {
-                by_rel.insert(item.rel_path, item.file);
-            }
+            source_files = extracted.into_iter().map(|it| it.file).collect();
         }
     } else {
-        by_rel.reserve(walk.source_files.len());
         for (i, disc) in walk.source_files.iter().enumerate() {
             if is_cached[i] {
                 if let Some(sf) = cache.take(&disc.rel_path, config.include_tests, &mod_ids[i]) {
-                    by_rel.insert(disc.rel_path.clone(), sf);
+                    source_files.push(sf);
                 }
             }
         }
@@ -196,11 +194,6 @@ pub fn scan_with_walk(
     let t_extract = t4.elapsed().saturating_sub(t_cache_save);
 
     let t5 = Instant::now();
-    let mut source_files: Vec<ExtractedFileData> = walk
-        .source_files
-        .iter()
-        .filter_map(|d| by_rel.remove(&d.rel_path))
-        .collect();
     let mut all_files: HashSet<String> = HashSet::default();
     all_files.reserve(source_files.len());
     for sf in &source_files {

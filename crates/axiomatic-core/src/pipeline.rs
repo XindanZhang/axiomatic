@@ -36,6 +36,15 @@ fn stat_allowlist(path: &Path) -> Result<(String, i64, u64), String> {
 
 /// Execute the complete deterministic 4-Axis static architectural scan natively in Rust.
 pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult, String> {
+    run_full_scan_with_mode(repo_root, config, true)
+}
+
+/// Execute the 4-Axis scan; when `need_full` is false, a clean snapshot hit loads only the compact terminal view.
+pub fn run_full_scan_with_mode(
+    repo_root: &Path,
+    config: &ScanConfig,
+    need_full: bool,
+) -> Result<ScanResult, String> {
     let root = fs::canonicalize(repo_root).map_err(|_| {
         format!(
             "Repository path does not exist or is not a directory: {}",
@@ -78,11 +87,11 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
         let fp = compute_scan_fingerprint(config, &walk, allow_ref);
         let t_fp = tfp0.elapsed();
         let ts0 = Instant::now();
-        if let Some(mut hit) = load_scan_snapshot(&root, config, allow_path_str, &fp) {
+        if let Some(mut hit) = load_scan_snapshot(&root, config, allow_path_str, &fp, need_full) {
             hit.timestamp = utc_timestamp_now();
             if prof {
                 eprintln!(
-                    "[prof:pipe] snapshot_hit=true walk={:.2}ms fp={:.2}ms snap_load={:.2}ms total_core={:.2}ms",
+                    "[prof:pipe] snapshot_hit=true full={need_full} walk={:.2}ms fp={:.2}ms snap_load={:.2}ms total_core={:.2}ms",
                     t_walk.as_secs_f64() * 1e3,
                     t_fp.as_secs_f64() * 1e3,
                     ts0.elapsed().as_secs_f64() * 1e3,
@@ -126,9 +135,13 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
         ext_findings = found;
     }
 
-    let t_opt0 = Instant::now();
+    let twi0 = Instant::now();
     let what_if_cuts = simulate_what_if_cuts(&eval, 8);
+    let t_wi = twi0.elapsed();
+    let tzc0 = Instant::now();
     let zero_cycle_plan = compute_zero_cycle_plan(&eval, 32);
+    let t_zc = tzc0.elapsed();
+    let tpb0 = Instant::now();
     let mut actions = build_optimization_playbook(
         &eval,
         &all_smells,
@@ -136,7 +149,7 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
         &ext_findings,
         Some(&semantic_report),
     );
-    let t_opt = t_opt0.elapsed();
+    let t_pb = tpb0.elapsed();
 
     let mut suppressed: Vec<String> = Vec::new();
     if let Some(allow_path) = &config.allowlist_path {
@@ -179,9 +192,11 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
 
     if prof {
         eprintln!(
-            "[prof:pipe] dsm_eval={:.2}ms opt={:.2}ms snap_save={:.2}ms total_core={:.2}ms",
+            "[prof:pipe] dsm_eval={:.2}ms what_if={:.2}ms zero_cyc={:.2}ms playbook={:.2}ms snap_save={:.2}ms total_core={:.2}ms",
             t_dsm.as_secs_f64() * 1e3,
-            t_opt.as_secs_f64() * 1e3,
+            t_wi.as_secs_f64() * 1e3,
+            t_zc.as_secs_f64() * 1e3,
+            t_pb.as_secs_f64() * 1e3,
             t_snap_save.as_secs_f64() * 1e3,
             t_start.elapsed().as_secs_f64() * 1e3,
         );

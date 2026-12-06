@@ -115,9 +115,16 @@ fn render_dsm_ascii(result: &ScanResult, c: &Palette, max_modules: usize) -> Vec
         let note = format!(
             " (showing {} of {} most significant modules; use --json-out for full matrix)",
             idxs.len(),
-            mods.len()
+            result.summary.total_modules.max(mods.len())
         );
         (idxs, note)
+    } else if mods.len() < result.summary.total_modules {
+        let note = format!(
+            " (showing {} of {} most significant modules; use --json-out for full matrix)",
+            mods.len(),
+            result.summary.total_modules
+        );
+        ((0..mods.len()).collect(), note)
     } else {
         ((0..mods.len()).collect(), String::new())
     };

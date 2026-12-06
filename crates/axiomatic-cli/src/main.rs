@@ -10,7 +10,7 @@ use axiomatic_core::allowlist::{compute_scan_diff, save_allowlist};
 use axiomatic_core::axiomatic_math::verify_axiomatic_design;
 use axiomatic_core::frdp_spec::load_fr_dp_spec;
 use axiomatic_core::json_writer::{generate_fr_dp_skeleton, write_scan_json};
-use axiomatic_core::pipeline::run_full_scan;
+use axiomatic_core::pipeline::{run_full_scan, run_full_scan_with_mode};
 use axiomatic_core::render_terminal::{
     render_axiomatic_verdict_terminal, render_diff_terminal, render_scan_terminal,
 };
@@ -437,7 +437,7 @@ fn run_cli() -> u8 {
             min_health,
         } => {
             let use_color = is_tty && !common.no_color;
-            let result = match run_full_scan(&common.path, &common.to_config()) {
+            let result = match run_full_scan_with_mode(&common.path, &common.to_config(), json_out.is_some()) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("axiomatic error: {e}");
