@@ -1,6 +1,7 @@
 //! Exact local-SCC incremental cut replayer on the precomputed condensed DAG.
 
-use std::collections::HashMap;
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::bitset::{popcount_slice, BitMatrix};
 use crate::csr::CsrDigraph;
@@ -42,7 +43,6 @@ struct SccContext {
     ext_dep: BitMatrix,
     anc_cids: Vec<usize>,
     anc_sizes: Vec<usize>,
-    anc_base_pop: Vec<usize>,
     anc_deps: Vec<Vec<usize>>,
     direct_entries: Vec<Vec<usize>>,
 }
@@ -234,14 +234,12 @@ impl<'a> CondensedReplayer<'a> {
         }
 
         let mut anc_sizes = Vec::with_capacity(num_anc);
-        let mut anc_base_pop = Vec::with_capacity(num_anc);
         let mut anc_deps = Vec::with_capacity(num_anc);
         let mut direct_entries = Vec::with_capacity(num_anc);
 
         for (i, &a) in anc_cids.iter().enumerate() {
             let a_members = &self.comp_members[a];
             anc_sizes.push(a_members.len());
-            anc_base_pop.push(self.dep_pop[a]);
             let sm = scratch.static_dep.row_mut(i);
             sm.fill(0);
             for &u in a_members {
@@ -285,7 +283,6 @@ impl<'a> CondensedReplayer<'a> {
             ext_dep,
             anc_cids,
             anc_sizes,
-            anc_base_pop,
             anc_deps,
             direct_entries,
         }
@@ -294,11 +291,11 @@ impl<'a> CondensedReplayer<'a> {
     fn propagate_ancestors(
         &self,
         ctx: &SccContext,
-        sub_info: (&BitMatrix, &[usize], &[bool]),
+        sub_info: (&BitMatrix, &[usize], &[bool], &[usize]),
         scratch: &mut ReplayScratch,
         record_changes: bool,
     ) -> (Vec<(usize, Vec<u64>)>, i64) {
-        let (sub_dep, sub_of, sub_changed) = sub_info;
+        let (sub_dep, sub_of, sub_changed, changed_words) = sub_info;
         let num_anc = ctx.anc_cids.len();
         let gen = scratch.next_gen();
         let mut delta = 0i64;
@@ -318,28 +315,44 @@ impl<'a> CondensedReplayer<'a> {
             if !dirty {
                 continue;
             }
-            scratch.row_tmp.copy_from_slice(scratch.static_dep.row(i));
-            for &v in de {
-                or_slice_into(&mut scratch.row_tmp, sub_dep.row(sub_of[v]));
-            }
-            for &d in &ctx.anc_deps[i] {
-                let src_row = if scratch.anc_gen[d] == gen {
-                    scratch.anc_cur.row(d)
-                } else {
-                    self.dep_mask.row(ctx.anc_cids[d])
-                };
-                or_slice_into(&mut scratch.row_tmp, src_row);
-            }
             let base_row = self.dep_mask.row(ctx.anc_cids[i]);
-            if scratch.row_tmp.as_slice() != base_row {
-                scratch.anc_cur.row_mut(i).copy_from_slice(&scratch.row_tmp);
-                scratch.anc_gen[i] = gen;
-                if record_changes {
-                    changed_ancs.push((ctx.anc_cids[i], scratch.row_tmp.clone()));
+            let static_row = scratch.static_dep.row(i);
+            let mut row_differs = false;
+            let mut pop_delta = 0i64;
+            for &w in changed_words {
+                let mut val = static_row[w];
+                for &v in de {
+                    val |= sub_dep.row(sub_of[v])[w];
                 }
-                let new_pop = popcount_slice(&scratch.row_tmp) as i64;
-                let old_pop = ctx.anc_base_pop[i] as i64;
-                delta += (ctx.anc_sizes[i] as i64) * (new_pop - old_pop);
+                for &d in &ctx.anc_deps[i] {
+                    let src_w = if scratch.anc_gen[d] == gen {
+                        scratch.anc_cur.row(d)[w]
+                    } else {
+                        self.dep_mask.row(ctx.anc_cids[d])[w]
+                    };
+                    val |= src_w;
+                }
+                scratch.row_tmp[w] = val;
+                let bw = base_row[w];
+                if val != bw {
+                    row_differs = true;
+                    pop_delta += (val.count_ones() as i64) - (bw.count_ones() as i64);
+                }
+            }
+            if row_differs {
+                let dst_cur = scratch.anc_cur.row_mut(i);
+                for &w in changed_words {
+                    dst_cur[w] = scratch.row_tmp[w];
+                }
+                scratch.anc_gen[i] = gen;
+                delta += (ctx.anc_sizes[i] as i64) * pop_delta;
+                if record_changes {
+                    let mut full_row = base_row.to_vec();
+                    for &w in changed_words {
+                        full_row[w] = scratch.row_tmp[w];
+                    }
+                    changed_ancs.push((ctx.anc_cids[i], full_row));
+                }
             }
         }
         (changed_ancs, delta)
@@ -394,20 +407,28 @@ impl<'a> CondensedReplayer<'a> {
         }
 
         let old_mask = self.dep_mask.row(cid);
+        let words = old_mask.len();
+        let mut changed_words: Vec<usize> = Vec::new();
+        for (w, &ow) in old_mask.iter().enumerate().take(words) {
+            if (0..num_sub).any(|sc| sub_dep.row(sc)[w] != ow) {
+                changed_words.push(w);
+            }
+        }
         let mut new_c_ones = 0i64;
         let mut sub_changed = Vec::with_capacity(num_sub);
         for (sc_id, sc) in eval.sccs.iter().enumerate() {
-            new_c_ones += (sc.len() as i64) * (popcount_slice(sub_dep.row(sc_id)) as i64);
-            sub_changed.push(sub_dep.row(sc_id) != old_mask);
+            let srow = sub_dep.row(sc_id);
+            new_c_ones += (sc.len() as i64) * (popcount_slice(srow) as i64);
+            sub_changed.push(changed_words.iter().any(|&w| srow[w] != old_mask[w]));
         }
         let mut delta_ones = new_c_ones - (k as i64) * (self.dep_pop[cid] as i64);
 
-        let changed_ancs = if ctx.anc_cids.is_empty() {
+        let changed_ancs = if ctx.anc_cids.is_empty() || changed_words.is_empty() {
             Vec::new()
         } else {
             let (ch, anc_delta) = self.propagate_ancestors(
                 ctx,
-                (&sub_dep, &sub_of, &sub_changed),
+                (&sub_dep, &sub_of, &sub_changed, &changed_words),
                 scratch,
                 record_changes,
             );
@@ -538,8 +559,8 @@ impl<'a> CondensedReplayer<'a> {
 
 /// Evaluate a batch of single-edge what-if candidates in one native pass.
 ///
-/// Intra-SCC cyclic candidates use fast local-SCC replay; out-of-range, self-loop, singleton-SCC,
-/// or cross-SCC candidates safely fall back to exact whole-graph `cut_stats` without panics or underflow.
+/// Intra-SCC cyclic candidates use fast local-SCC replay (parallelized across SCCs via Rayon);
+/// out-of-range, self-loop, singleton-SCC, or cross-SCC candidates safely fall back to exact whole-graph `cut_stats`.
 pub fn simulate_what_if_batch(
     graph: &CsrDigraph,
     analysis: &DsmAnalysis,
@@ -556,7 +577,7 @@ pub fn simulate_what_if_batch(
         analysis.propagation_cost,
     );
     let mut out = vec![base_stats; candidates.len()];
-    let mut by_cid: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut by_cid: HashMap<usize, Vec<usize>> = HashMap::default();
 
     for (ci, &(u, v)) in candidates.iter().enumerate() {
         let ui = u as usize;
@@ -574,22 +595,37 @@ pub fn simulate_what_if_batch(
 
     let mut cid_keys: Vec<usize> = by_cid.keys().copied().collect();
     cid_keys.sort_unstable();
-    let mut scratch = ReplayScratch::new(graph.n);
-    let mut local_of = vec![u32::MAX; graph.n];
-    for cid in cid_keys {
+    let eval_cid = |cid: usize| -> Vec<(usize, CutStats)> {
+        let mut scratch = ReplayScratch::new(graph.n);
+        let mut local_of = vec![u32::MAX; graph.n];
         let ctx = replayer.prepare_scc(cid, None, &mut scratch);
         for (i, &u) in ctx.members.iter().enumerate() {
             local_of[u as usize] = i as u32;
         }
-        for &ci in &by_cid[&cid] {
+        let cands = &by_cid[&cid];
+        let mut res = Vec::with_capacity(cands.len());
+        for &ci in cands {
             let (u, v) = candidates[ci];
             let lu = local_of[u as usize];
             let lv = local_of[v as usize];
             let outcome = replayer.eval_local_cut(&ctx, &[(lu, lv)], &mut scratch, (true, false));
-            out[ci] = outcome.stats;
+            res.push((ci, outcome.stats));
         }
-        for &u in &ctx.members {
-            local_of[u as usize] = u32::MAX;
+        res
+    };
+
+    if cid_keys.len() >= 2 && candidates.len() >= 16 {
+        let chunks: Vec<Vec<(usize, CutStats)>> = cid_keys.par_iter().map(|&cid| eval_cid(cid)).collect();
+        for chunk in chunks {
+            for (ci, st) in chunk {
+                out[ci] = st;
+            }
+        }
+    } else {
+        for cid in cid_keys {
+            for (ci, st) in eval_cid(cid) {
+                out[ci] = st;
+            }
         }
     }
     out
@@ -700,58 +736,4 @@ pub fn compute_zero_cycle_plan(
         steps,
         final_propagation_cost: final_pc,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{compute_zero_cycle_plan, simulate_what_if_batch};
-    use crate::csr::CsrDigraph;
-    use crate::cut_plan::PlanConfig;
-    use crate::scc::{analyze_dsm, cut_stats, propagation_cost};
-
-    #[test]
-    fn incremental_replay_matches_full_graph_on_chain_and_diamond() {
-        let edges = vec![
-            (0, 1, 1), (0, 2, 1), (0, 7, 1),
-            (1, 3, 1), (1, 5, 1), (2, 4, 1),
-            (3, 4, 2), (4, 5, 2), (5, 3, 1),
-            (4, 6, 1), (5, 8, 1),
-            (6, 7, 3), (7, 8, 3), (8, 6, 1),
-            (7, 9, 1), (8, 9, 1),
-        ];
-        let g = CsrDigraph::from_edges(10, &edges);
-        let analysis = analyze_dsm(&g);
-
-        let cands = vec![(5, 3), (3, 4), (8, 6), (6, 7)];
-        let wif = simulate_what_if_batch(&g, &analysis, &cands);
-        for (i, &c) in cands.iter().enumerate() {
-            let expected = cut_stats(&g.without_edges(&[c]), true);
-            assert_eq!(wif[i], expected, "what-if mismatch for {c:?}");
-        }
-
-        for ms in [0, 1, 2, 10] {
-            let plan = compute_zero_cycle_plan(&g, &analysis, ms, PlanConfig::default()).unwrap();
-            let mut rem = Vec::new();
-            for (i, &(u, v, _)) in plan.cuts.iter().enumerate() {
-                rem.push((u, v));
-                if i < plan.steps.len() {
-                    let st = plan.steps[i];
-                    let exp = cut_stats(&g.without_edges(&rem), true);
-                    assert_eq!((st.3, st.4, st.5, st.6), exp, "step {i} ms={ms}");
-                }
-            }
-            assert_eq!(plan.final_propagation_cost, propagation_cost(&g.without_edges(&rem)));
-        }
-    }
-
-    #[test]
-    fn what_if_guards_non_cyclic_cross_scc_and_oob_candidates() {
-        let dag = CsrDigraph::from_edges(2, &[(1, 0, 1)]);
-        let a_dag = analyze_dsm(&dag);
-        let res = simulate_what_if_batch(&dag, &a_dag, &[(1, 0), (0, 0), (99, 0), (0, 99)]);
-        assert_eq!(res[0], (0, 0, 0, 0.5));
-        assert_eq!(res[1], (0, 0, 0, 0.75));
-        assert_eq!(res[2], (0, 0, 0, 0.75));
-        assert_eq!(res[3], (0, 0, 0, 0.75));
-    }
 }

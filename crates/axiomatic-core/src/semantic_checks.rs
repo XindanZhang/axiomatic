@@ -1,6 +1,8 @@
 //! Cross-module `field-leak`, `pass-through-wrapper`, semantic edge strength, and module depth checks (Layer 3).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ast_helpers::{is_mutating_method, is_readonly_method, CALL_TYPE_PREFIX};
 use crate::dsm_types::{DependencyEdge, DependencyEvidence};
@@ -230,7 +232,7 @@ pub fn run_field_leak_and_wrapper_checks(
     propagate_self_field_mutations(source_files, index);
 
     let mut new_smells: Vec<(usize, CodeSmellData)> = Vec::new();
-    let mut seen_leaks: HashSet<(usize, usize, String)> = HashSet::new();
+    let mut seen_leaks: HashSet<(usize, usize, String)> = HashSet::default();
 
     for (src_fi, sf) in source_files.iter().enumerate() {
         if !sf.semantics.has_ast_semantics || sf.semantics.field_accesses.is_empty() {
@@ -298,7 +300,7 @@ pub fn run_field_leak_and_wrapper_checks(
         }
     }
 
-    let mut cleared_files: HashSet<usize> = HashSet::new();
+    let mut cleared_files: HashSet<usize> = HashSet::default();
     for (fi, si) in clear_pt {
         source_files[fi].semantics.symbols[si].is_pass_through = false;
         source_files[fi].semantics.symbols[si].delegate_target.clear();
@@ -311,7 +313,7 @@ pub fn run_field_leak_and_wrapper_checks(
         source_files[fi].smells.push(smell);
     }
 
-    let mut mod_all_ast: HashMap<&str, bool> = HashMap::with_capacity(source_files.len());
+    let mut mod_all_ast: HashMap<&str, bool> = HashMap::with_capacity_and_hasher(source_files.len(), Default::default());
     for sf in source_files.iter_mut() {
         let pt_cnt = sf
             .semantics
@@ -448,7 +450,7 @@ pub fn build_semantic_module_edges(
                 let acc = pairs
                     .entry((sf.module_id.as_str(), tgt_sf.module_id.as_str()))
                     .or_insert_with(|| SemEdgeAccum {
-                        sites: HashMap::with_capacity(1),
+                        sites: HashMap::with_capacity_and_hasher(1, Default::default()),
                         owned_sites: Vec::new(),
                         intrusive: false,
                         contract_only: true,
@@ -470,7 +472,7 @@ pub fn build_semantic_module_edges(
             .get(&sym_name)
             .is_some_and(|&si| is_contract_symbol(&source_files[tgt_fi].semantics.symbols[si]));
         let acc = pairs.entry((src_mod, tgt_mod)).or_insert_with(|| SemEdgeAccum {
-            sites: HashMap::with_capacity(1),
+            sites: HashMap::with_capacity_and_hasher(1, Default::default()),
             owned_sites: Vec::new(),
             intrusive: false,
             contract_only: true,

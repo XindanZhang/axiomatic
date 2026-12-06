@@ -13,7 +13,7 @@ use crate::extract_python::extract_python_file;
 use crate::extract_rust::extract_rust_file;
 use crate::extract_ts_js::extract_ts_js_file;
 use crate::extract_types::{ExtractedBatchItem, ExtractedFileData};
-use crate::line_scan::decode_utf8_ignore_and_normalize;
+use crate::line_scan::decode_utf8_ignore_and_normalize_owned;
 
 /// Extract one in-memory source string for any supported language.
 pub fn extract_single_text(
@@ -42,9 +42,9 @@ fn read_source_file(full_path: &Path) -> Option<(String, i64, u64)> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
-    let mut raw = Vec::with_capacity(size as usize);
+    let mut raw = Vec::with_capacity((size as usize).saturating_add(1));
     fh.read_to_end(&mut raw).ok()?;
-    let text = decode_utf8_ignore_and_normalize(&raw);
+    let text = decode_utf8_ignore_and_normalize_owned(raw);
     Some((text, mtime_ns, size))
 }
 

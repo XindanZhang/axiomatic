@@ -1,19 +1,20 @@
 //! Intra-repository import resolvers for Python and Go (matching `python_lang.py` and `go_lang.py`).
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::extract_types::RawImportData;
 use crate::rounding::split_stem_suffix;
 
 /// Map dotted Python module names (including `src/`/`lib/`/`python/`-stripped variants) to `rel_path`.
 pub fn build_python_index(py_files: &[String]) -> HashMap<String, String> {
-    let mut index = HashMap::with_capacity(py_files.len() * 2);
+    let mut index = HashMap::default();
+    index.reserve(py_files.len() * 2);
     for rel in py_files {
         let mut parts: Vec<&str> = rel.split('/').collect();
         if let Some(last) = parts.last_mut() {
@@ -82,7 +83,7 @@ fn match_prefix_in_index(
 }
 
 fn dedupe_except(paths: Vec<String>, self_path: &str) -> Vec<String> {
-    let mut seen = HashSet::with_capacity(paths.len());
+    let mut seen = HashSet::with_capacity_and_hasher(paths.len(), Default::default());
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
         if p != self_path && seen.insert(p.clone()) {
@@ -162,7 +163,7 @@ pub fn load_go_modules(repo_root: &Path, manifests: &[PathBuf]) -> Vec<(String, 
     });
 
     let mut mods: Vec<(String, String)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     let re = gomod_module_re();
     for gomod in sorted {
         let rel_dir = gomod
@@ -197,7 +198,7 @@ pub fn load_go_modules(repo_root: &Path, manifests: &[PathBuf]) -> Vec<(String, 
 pub fn build_go_dir_index(go_files: &[String]) -> HashMap<String, String> {
     let mut sorted: Vec<&String> = go_files.iter().collect();
     sorted.sort_by(|a, b| a.ends_with("_test.go").cmp(&b.ends_with("_test.go")).then_with(|| a.cmp(b)));
-    let mut idx = HashMap::new();
+    let mut idx = HashMap::default();
     for rel in sorted {
         let parent = match rel.rfind('/') {
             Some(i) => &rel[..i],

@@ -1,8 +1,8 @@
 //! Shared tree-sitter parsing pool, scoped type environment, and AST helpers (Layer 1).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::semantic_types::FileSemantics;
@@ -13,7 +13,7 @@ pub const CALL_TYPE_PREFIX: &str = "@call:";
 /// Scoped variable-to-type map using an undo log (zero `HashMap::clone()` per block/function).
 #[derive(Default)]
 pub struct TypeEnv {
-    map: HashMap<String, String>,
+    map: FxHashMap<String, String>,
     undo: Vec<(String, Option<String>)>,
 }
 
@@ -55,7 +55,7 @@ impl TypeEnv {
 /// Allocation-light deduplicator for `(caller, qualifier, callee)` symbol references.
 #[derive(Default)]
 pub struct RefDeduper {
-    seen: HashSet<String>,
+    seen: FxHashSet<String>,
     buf: String,
 }
 

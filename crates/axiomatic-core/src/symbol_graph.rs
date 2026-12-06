@@ -1,6 +1,9 @@
 //! Symbol-level dependency graph and Tarjan SCC tangle analyzer (Layer 3).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+
+use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::csr::{tarjan_scc, CsrDigraph};
 use crate::extract_types::{CodeSmellData, ExtractedFileData};
@@ -14,6 +17,11 @@ struct SymNodeRef {
     file_idx: usize,
     sym_idx: usize,
     line: usize,
+}
+
+#[inline]
+fn sym_id_of(offsets: &[u32], hit: (usize, usize)) -> u32 {
+    offsets[hit.0] + (hit.1 as u32)
 }
 
 fn go_pkg_key(sf: &ExtractedFileData) -> Option<(String, String)> {
@@ -30,7 +38,7 @@ fn go_pkg_key(sf: &ExtractedFileData) -> Option<(String, String)> {
 fn resolve_unqualified_sym(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
-    sym_id_map: &HashMap<(usize, usize), u32>,
+    offsets: &[u32],
     src_fi: usize,
     callee: &str,
 ) -> Option<u32> {
@@ -42,7 +50,7 @@ fn resolve_unqualified_sym(
                 let orig = if ib.orig_name == "*" { callee } else { ib.orig_name.as_str() };
                 for &tfi in targets {
                     if let Some(hit) = index.resolve_exported_symbol(source_files, tfi, orig, 0) {
-                        return sym_id_map.get(&hit).copied();
+                        return Some(sym_id_of(offsets, hit));
                     }
                 }
             }
@@ -53,20 +61,20 @@ fn resolve_unqualified_sym(
             if let Some(targets) = index.resolved_imports[src_fi].get(&ib.raw_target) {
                 for &tfi in targets {
                     if let Some(hit) = index.resolve_exported_symbol(source_files, tfi, callee, 0) {
-                        return sym_id_map.get(&hit).copied();
+                        return Some(sym_id_of(offsets, hit));
                     }
                 }
             }
         }
     }
     if let Some(&si) = index.top_sym_by_file[src_fi].get(callee) {
-        return sym_id_map.get(&(src_fi, si)).copied();
+        return Some(sym_id_of(offsets, (src_fi, si)));
     }
     if !index.go_pkg_syms.is_empty() {
         if let Some(pkg_k) = go_pkg_key(src_sf) {
             if let Some(&tfi) = index.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(callee)) {
                 if let Some(&si) = index.top_sym_by_file[tfi].get(callee) {
-                    return sym_id_map.get(&(tfi, si)).copied();
+                    return Some(sym_id_of(offsets, (tfi, si)));
                 }
             }
         }
@@ -77,18 +85,18 @@ fn resolve_unqualified_sym(
 fn resolve_self_member_sym(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
-    sym_id_map: &HashMap<(usize, usize), u32>,
+    offsets: &[u32],
     src_fi: usize,
     member: &str,
 ) -> Option<u32> {
     if let Some(&si) = index.member_sym_by_file[src_fi].get(member) {
-        return sym_id_map.get(&(src_fi, si)).copied();
+        return Some(sym_id_of(offsets, (src_fi, si)));
     }
     if !index.go_pkg_members.is_empty() {
         if let Some(pkg_k) = go_pkg_key(&source_files[src_fi]) {
             if let Some(&tfi) = index.go_pkg_members.get(&pkg_k).and_then(|m| m.get(member)) {
                 if let Some(&si) = index.member_sym_by_file[tfi].get(member) {
-                    return sym_id_map.get(&(tfi, si)).copied();
+                    return Some(sym_id_of(offsets, (tfi, si)));
                 }
             }
         }
@@ -99,7 +107,7 @@ fn resolve_self_member_sym(
 fn resolve_qualified_sym(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
-    sym_id_map: &HashMap<(usize, usize), u32>,
+    offsets: &[u32],
     src_fi: usize,
     pair: (&str, &str),
 ) -> Option<u32> {
@@ -112,7 +120,7 @@ fn resolve_qualified_sym(
             if let Some(targets) = index.resolved_imports[src_fi].get(&ib.raw_target) {
                 for &tfi in targets {
                     if let Some(hit) = index.resolve_exported_symbol(source_files, tfi, callee, 0) {
-                        return sym_id_map.get(&hit).copied();
+                        return Some(sym_id_of(offsets, hit));
                     }
                 }
             }
@@ -123,7 +131,7 @@ fn resolve_qualified_sym(
             if raw_t.starts_with(qualifier) || qualifier.starts_with(raw_t.as_str()) {
                 for &tfi in targets {
                     if let Some(hit) = index.resolve_exported_symbol(source_files, tfi, callee, 0) {
-                        return sym_id_map.get(&hit).copied();
+                        return Some(sym_id_of(offsets, hit));
                     }
                 }
             }
@@ -132,11 +140,11 @@ fn resolve_qualified_sym(
     if let Some((tfi, tsi)) = index.resolve_type_in_file(source_files, src_fi, qualifier) {
         if !index.member_sym_by_file[tfi].is_empty() || !index.go_pkg_members.is_empty() {
             let member = format!("{}.{callee}", source_files[tfi].semantics.symbols[tsi].name);
-            if let Some(id) = resolve_self_member_sym(source_files, index, sym_id_map, tfi, &member) {
+            if let Some(id) = resolve_self_member_sym(source_files, index, offsets, tfi, &member) {
                 return Some(id);
             }
         }
-        return sym_id_map.get(&(tfi, tsi)).copied();
+        return Some(sym_id_of(offsets, (tfi, tsi)));
     }
     None
 }
@@ -144,19 +152,19 @@ fn resolve_qualified_sym(
 fn resolve_target_sym(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
-    sym_id_map: &HashMap<(usize, usize), u32>,
+    offsets: &[u32],
     src_fi: usize,
     ref_info: (&str, &str, &str),
 ) -> Option<u32> {
     let (caller_owner, qualifier, callee) = ref_info;
     if qualifier.is_empty() {
-        return resolve_unqualified_sym(source_files, index, sym_id_map, src_fi, callee);
+        return resolve_unqualified_sym(source_files, index, offsets, src_fi, callee);
     }
     if matches!(qualifier, "self" | "this") && !caller_owner.is_empty() {
         let member = format!("{caller_owner}.{callee}");
-        return resolve_self_member_sym(source_files, index, sym_id_map, src_fi, &member);
+        return resolve_self_member_sym(source_files, index, offsets, src_fi, &member);
     }
-    resolve_qualified_sym(source_files, index, sym_id_map, src_fi, (qualifier, callee))
+    resolve_qualified_sym(source_files, index, offsets, src_fi, (qualifier, callee))
 }
 
 fn sym_display(sf: &ExtractedFileData, sym_idx: usize) -> String {
@@ -184,21 +192,22 @@ pub fn analyze_symbol_tangles(
     }
 
     let mut nodes: Vec<SymNodeRef> = Vec::with_capacity(total_syms);
-    let mut sym_id_map: HashMap<(usize, usize), u32> = HashMap::with_capacity(total_syms);
+    let mut offsets: Vec<u32> = Vec::with_capacity(source_files.len());
     let mut caller_top: Vec<HashMap<&str, u32>> = Vec::with_capacity(source_files.len());
     let mut caller_mem: Vec<HashMap<(&str, &str), u32>> = Vec::with_capacity(source_files.len());
 
     for (fi, sf) in source_files.iter().enumerate() {
+        offsets.push(nodes.len() as u32);
         if !sf.semantics.has_ast_semantics {
-            caller_top.push(HashMap::new());
-            caller_mem.push(HashMap::new());
+            caller_top.push(HashMap::default());
+            caller_mem.push(HashMap::default());
             continue;
         }
-        let mut top_m = HashMap::with_capacity(sf.semantics.symbols.len());
-        let mut mem_m = HashMap::new();
+        let mut top_m = HashMap::default();
+        top_m.reserve(sf.semantics.symbols.len());
+        let mut mem_m = HashMap::default();
         for (si, sym) in sf.semantics.symbols.iter().enumerate() {
             let id = nodes.len() as u32;
-            sym_id_map.insert((fi, si), id);
             if sym.owner.is_empty() {
                 top_m.entry(sym.name.as_str()).or_insert(id);
             } else {
@@ -214,35 +223,48 @@ pub fn analyze_symbol_tangles(
         caller_mem.push(mem_m);
     }
 
-    let mut edges: Vec<(u32, u32, i64)> = Vec::with_capacity(total_syms);
-    for (fi, sf) in source_files.iter().enumerate() {
+    let build_file_edges = |fi: usize, sf: &ExtractedFileData| -> Vec<(u32, u32, i64)> {
         if !sf.semantics.has_ast_semantics || sf.semantics.symbol_refs.is_empty() {
-            continue;
+            return Vec::new();
         }
         let top_m = &caller_top[fi];
         let mem_m = &caller_mem[fi];
+        let mut local = Vec::with_capacity(sf.semantics.symbol_refs.len());
         for sr in &sf.semantics.symbol_refs {
             let found = if let Some((own, meth)) = sr.caller.split_once('.') {
                 mem_m.get(&(own, meth)).map(|&id| (id, own))
             } else {
                 top_m.get(sr.caller.as_str()).map(|&id| (id, ""))
             };
-            let Some((src_id, caller_owner)) = found else {
-                continue;
-            };
+            let Some((src_id, caller_owner)) = found else { continue };
             if let Some(tgt_id) = resolve_target_sym(
                 source_files,
                 index,
-                &sym_id_map,
+                &offsets,
                 fi,
                 (caller_owner, &sr.qualifier, &sr.callee),
             ) {
                 if tgt_id != src_id {
-                    edges.push((src_id, tgt_id, 1));
+                    local.push((src_id, tgt_id, 1));
                 }
             }
         }
-    }
+        local
+    };
+
+    let edges: Vec<(u32, u32, i64)> = if source_files.len() >= 128 {
+        source_files
+            .par_iter()
+            .enumerate()
+            .flat_map(|(fi, sf)| build_file_edges(fi, sf))
+            .collect()
+    } else {
+        source_files
+            .iter()
+            .enumerate()
+            .flat_map(|(fi, sf)| build_file_edges(fi, sf))
+            .collect()
+    };
 
     let graph = CsrDigraph::from_edges(nodes.len(), &edges);
     let sccs = tarjan_scc(&graph);

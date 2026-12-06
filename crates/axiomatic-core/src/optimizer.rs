@@ -1,6 +1,6 @@
 //! First-principles optimization advisor, what-if cycle cut simulator, and zero-cycle planner (`optimizer.py`).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::cut_plan::PlanConfig;
 use crate::dsm_eval::DsmEvaluation;
@@ -71,18 +71,18 @@ pub fn simulate_what_if_cuts(eval: &DsmEvaluation, max_candidates: usize) -> Vec
     if eval.coupled_blocks.is_empty() {
         return Vec::new();
     }
-    let mut order_idx: HashMap<&str, usize> = HashMap::with_capacity(eval.ordered_modules.len());
+    let mut order_idx: HashMap<&str, usize> = HashMap::with_capacity_and_hasher(eval.ordered_modules.len(), Default::default());
     for (i, m) in eval.ordered_modules.iter().enumerate() {
         order_idx.insert(m.as_str(), i);
     }
 
-    let mut mod_to_scc: HashMap<&str, usize> = HashMap::new();
+    let mut mod_to_scc: HashMap<&str, usize> = HashMap::default();
     for cb in &eval.coupled_blocks {
         for m in &cb.modules {
             mod_to_scc.insert(m.as_str(), cb.scc_id);
         }
     }
-    let mut edges_by_scc: HashMap<usize, Vec<&DependencyEdge>> = HashMap::new();
+    let mut edges_by_scc: HashMap<usize, Vec<&DependencyEdge>> = HashMap::default();
     for e in &eval.edges {
         if let Some(&cid) = mod_to_scc.get(e.source.as_str()) {
             if mod_to_scc.get(e.target.as_str()) == Some(&cid) {
@@ -153,7 +153,7 @@ pub fn compute_zero_cycle_plan(eval: &DsmEvaluation, max_steps: usize) -> Option
     }
     let res = replay_zero_cycle(&eval.graph, &eval.analysis, max_steps, PlanConfig::default())?;
     let mut edge_lookup: HashMap<(&str, &str), &DependencyEdge> =
-        HashMap::with_capacity(eval.edges.len());
+        HashMap::with_capacity_and_hasher(eval.edges.len(), Default::default());
     for e in &eval.edges {
         edge_lookup.insert((&e.source, &e.target), e);
     }

@@ -29,8 +29,12 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
         ));
     }
 
+    let prof = std::env::var_os("AXIOMATIC_PROFILE").is_some();
+    let t_start = std::time::Instant::now();
     let (granularity, source_files, raw_edges, semantic_report) = scan_repository(&root, config);
+    let t_dsm0 = std::time::Instant::now();
     let eval = evaluate_dsm(&source_files, raw_edges, &granularity);
+    let t_dsm = t_dsm0.elapsed();
 
     let mut all_smells: Vec<CodeSmellData> = Vec::new();
     for sf in &source_files {
@@ -54,6 +58,7 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
         ext_findings = found;
     }
 
+    let t_opt0 = std::time::Instant::now();
     let what_if_cuts = simulate_what_if_cuts(&eval, 8);
     let zero_cycle_plan = compute_zero_cycle_plan(&eval, 32);
     let mut actions = build_optimization_playbook(
@@ -63,6 +68,7 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
         &ext_findings,
         Some(&semantic_report),
     );
+    let t_opt = t_opt0.elapsed();
 
     let mut suppressed: Vec<String> = Vec::new();
     if let Some(allow_path) = &config.allowlist_path {
@@ -81,6 +87,15 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
         dep_masks: eval.analysis.dep_masks,
         row_comp: eval.row_comp,
     };
+
+    if prof {
+        eprintln!(
+            "[prof:pipe] dsm_eval={:.2}ms opt={:.2}ms total_core={:.2}ms",
+            t_dsm.as_secs_f64() * 1e3,
+            t_opt.as_secs_f64() * 1e3,
+            t_start.elapsed().as_secs_f64() * 1e3,
+        );
+    }
 
     Ok(ScanResult {
         repo_root: root.to_string_lossy().to_string(),

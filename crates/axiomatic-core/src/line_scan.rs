@@ -1,78 +1,87 @@
-//! Line counting, UTF-8 lossy/ignore decoding, and byte-offset line lookup (Layer 0).
+//! SIMD `memchr` line counting, zero-copy UTF-8 decoding, and byte-offset line lookup (Layer 0).
 
-/// Decode raw bytes ignoring invalid UTF-8 sequences and normalizing `\r\n`/`\r` to `\n`.
-pub fn decode_utf8_ignore_and_normalize(raw: &[u8]) -> String {
-    let decoded = match std::str::from_utf8(raw) {
+/// Decode owned raw bytes ignoring invalid UTF-8 and normalizing `\r\n`/`\r` to `\n` (zero-copy fast path).
+pub fn decode_utf8_ignore_and_normalize_owned(raw: Vec<u8>) -> String {
+    match String::from_utf8(raw) {
         Ok(s) => {
-            if !raw.contains(&b'\r') {
-                return s.to_string();
+            if memchr::memchr(b'\r', s.as_bytes()).is_none() {
+                s
+            } else {
+                normalize_newlines(&s)
             }
-            s.to_string()
         }
-        Err(_) => {
-            let mut out = String::with_capacity(raw.len());
-            let mut rest = raw;
-            while !rest.is_empty() {
-                match std::str::from_utf8(rest) {
-                    Ok(valid) => {
-                        out.push_str(valid);
-                        break;
-                    }
-                    Err(e) => {
-                        let valid_len = e.valid_up_to();
-                        if valid_len > 0 {
-                            out.push_str(std::str::from_utf8(&rest[..valid_len]).unwrap_or(""));
-                        }
-                        let skip = e.error_len().unwrap_or(rest.len() - valid_len);
-                        rest = &rest[valid_len + skip..];
-                    }
+        Err(err) => decode_invalid_utf8_ignore(err.as_bytes()),
+    }
+}
+
+/// Decode borrowed raw bytes ignoring invalid UTF-8 sequences and normalizing `\r\n`/`\r` to `\n`.
+pub fn decode_utf8_ignore_and_normalize(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) => {
+            if memchr::memchr(b'\r', raw).is_none() {
+                s.to_string()
+            } else {
+                normalize_newlines(s)
+            }
+        }
+        Err(_) => decode_invalid_utf8_ignore(raw),
+    }
+}
+
+fn decode_invalid_utf8_ignore(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    out.push_str(std::str::from_utf8(&rest[..valid_len]).unwrap_or(""));
                 }
+                let skip = e.error_len().unwrap_or(rest.len() - valid_len);
+                rest = &rest[valid_len + skip..];
             }
-            if !out.as_bytes().contains(&b'\r') {
-                return out;
-            }
-            out
         }
-    };
-    normalize_newlines(&decoded)
+    }
+    if memchr::memchr(b'\r', out.as_bytes()).is_none() {
+        out
+    } else {
+        normalize_newlines(&out)
+    }
 }
 
 fn normalize_newlines(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(bytes.len());
-    let mut i = 0usize;
     let mut start = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            out.push_str(&s[start..i]);
-            out.push('\n');
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            start = i;
+    let mut i = 0usize;
+    while let Some(rel) = memchr::memchr(b'\r', &bytes[i..]) {
+        let pos = i + rel;
+        out.push_str(&s[start..pos]);
+        out.push('\n');
+        i = if pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
+            pos + 2
         } else {
-            i += 1;
-        }
+            pos + 1
+        };
+        start = i;
     }
     out.push_str(&s[start..]);
     out
 }
 
-/// Fast `O(log lines)` lookup from byte offset to 1-based line number.
+/// Fast `O(log lines)` lookup from byte offset to 1-based line number using SIMD `memchr`.
 pub struct LineLocator {
     nl_offsets: Vec<usize>,
 }
 
 impl LineLocator {
     pub fn new(text: &str) -> Self {
-        let mut nl_offsets = Vec::new();
-        for (i, &b) in text.as_bytes().iter().enumerate() {
-            if b == b'\n' {
-                nl_offsets.push(i);
-            }
-        }
+        let nl_offsets = memchr::memchr_iter(b'\n', text.as_bytes()).collect();
         Self { nl_offsets }
     }
 
@@ -89,8 +98,25 @@ pub fn count_lines(raw_text: &str, comment_prefix: &str) -> (usize, usize, usize
     let mut blank = 0usize;
     let mut comment = 0usize;
     let mut in_block = false;
-    for raw_line in raw_text.lines() {
-        let s = raw_line.trim();
+    let bytes = raw_text.as_bytes();
+    let mut start = 0usize;
+    let mut nl_iter = memchr::memchr_iter(b'\n', bytes);
+    loop {
+        let end = match nl_iter.next() {
+            Some(pos) => pos,
+            None => {
+                if start >= bytes.len() {
+                    break;
+                }
+                bytes.len()
+            }
+        };
+        let mut line_end = end;
+        if line_end > start && bytes[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        let s = raw_text[start..line_end].trim();
+        start = end.saturating_add(1);
         if s.is_empty() {
             blank += 1;
             continue;

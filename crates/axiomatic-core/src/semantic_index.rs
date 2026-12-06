@@ -1,6 +1,6 @@
 //! Cross-module semantic index, barrel re-export resolver, type resolver, and Go same-package discovery (Layer 2).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::dsm_types::DependencyEvidence;
 use crate::extract_types::ExtractedFileData;
@@ -55,7 +55,7 @@ pub fn is_contract_symbol(sym: &SymbolDef) -> bool {
 }
 
 fn promote_go_cross_file_receivers(source_files: &mut [ExtractedFileData]) {
-    let mut go_receivers: HashMap<(String, String), HashSet<String>> = HashMap::new();
+    let mut go_receivers: HashMap<(String, String), HashSet<String>> = HashMap::default();
     for sf in source_files.iter() {
         if let Some(key) = go_pkg_key(sf) {
             let set = go_receivers.entry(key).or_default();
@@ -94,21 +94,21 @@ impl SemanticIndex {
         promote_go_cross_file_receivers(source_files);
 
         let n = source_files.len();
-        let mut file_idx_by_rel = HashMap::with_capacity(n);
+        let mut file_idx_by_rel = HashMap::with_capacity_and_hasher(n, Default::default());
         let mut top_sym_by_file = Vec::with_capacity(n);
         let mut member_sym_by_file = Vec::with_capacity(n);
         let mut bindings_by_local: Vec<HashMap<String, Vec<usize>>> = Vec::with_capacity(n);
-        let mut go_pkg_syms: HashMap<(String, String), HashMap<String, usize>> = HashMap::new();
-        let mut go_pkg_members: HashMap<(String, String), HashMap<String, usize>> = HashMap::new();
-        let mut unique_stateful_type: UniqueStatefulMap = HashMap::with_capacity(4);
+        let mut go_pkg_syms: HashMap<(String, String), HashMap<String, usize>> = HashMap::default();
+        let mut go_pkg_members: HashMap<(String, String), HashMap<String, usize>> = HashMap::default();
+        let mut unique_stateful_type: UniqueStatefulMap = HashMap::with_capacity_and_hasher(4, Default::default());
 
         for (fi, sf) in source_files.iter().enumerate() {
             file_idx_by_rel.insert(sf.rel_path.clone(), fi);
             let pkg_k = go_pkg_key(sf);
             let fam = lang_family(&sf.language);
             let syms = &sf.semantics.symbols;
-            let mut top_map = HashMap::with_capacity(syms.len());
-            let mut mem_map = HashMap::new();
+            let mut top_map = HashMap::with_capacity_and_hasher(syms.len(), Default::default());
+            let mut mem_map = HashMap::default();
 
             for (si, sym) in syms.iter().enumerate() {
                 if sym.owner.is_empty() {
@@ -136,7 +136,7 @@ impl SemanticIndex {
             member_sym_by_file.push(mem_map);
 
             let ibs = &sf.semantics.import_bindings;
-            let mut bind_map: HashMap<String, Vec<usize>> = HashMap::with_capacity(ibs.len());
+            let mut bind_map: HashMap<String, Vec<usize>> = HashMap::with_capacity_and_hasher(ibs.len(), Default::default());
             for (bi, ib) in ibs.iter().enumerate() {
                 bind_map.entry(ib.local_name.clone()).or_default().push(bi);
             }
@@ -253,7 +253,7 @@ impl SemanticIndex {
                 }
             }
         }
-        let mut visited: HashSet<usize> = HashSet::with_capacity(16);
+        let mut visited: HashSet<usize> = HashSet::with_capacity_and_hasher(16, Default::default());
         visited.insert(src_fi);
         let mut frontier: Vec<usize> = Vec::with_capacity(16);
         for targets in self.resolved_imports[src_fi].values() {
@@ -510,7 +510,7 @@ pub fn collect_go_same_package_edges(
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut seen: HashSet<(usize, usize, usize, String)> = HashSet::new();
+    let mut seen: HashSet<(usize, usize, usize, String)> = HashSet::default();
 
     for (src_fi, sf) in source_files.iter().enumerate() {
         let Some(pkg_k) = go_pkg_key(sf) else {

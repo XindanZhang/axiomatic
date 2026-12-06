@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use rustc_hash::FxHashMap;
+
 use crate::bitset::popcount_slice;
 use crate::csr::CsrDigraph;
 use crate::dsm_types::{
@@ -21,7 +23,7 @@ pub struct DsmEvaluation {
     pub coupled_blocks: Vec<CoupledBlock>,
     pub summary: DsmSummary,
     pub graph_names: Vec<String>,
-    pub graph_index: HashMap<String, u32>,
+    pub graph_index: FxHashMap<String, u32>,
     pub graph: CsrDigraph,
     pub analysis: DsmAnalysis,
     pub shallow_modules: BTreeSet<String>,
@@ -352,16 +354,16 @@ fn score_and_grade(s: &ScoreInputs) -> (f64, String) {
 
 struct AnnotatedEdgesOut {
     annotated: Vec<DependencyEdge>,
-    upper_by_scc: HashMap<usize, Vec<DependencyEdge>>,
-    internal_by_scc: HashMap<usize, usize>,
+    upper_by_scc: FxHashMap<usize, Vec<DependencyEdge>>,
+    internal_by_scc: FxHashMap<usize, usize>,
     sdp_count: usize,
     upper_count: usize,
 }
 
 struct AnnotateInputs<'a> {
-    graph_index: &'a HashMap<String, u32>,
+    graph_index: &'a FxHashMap<String, u32>,
     pos: &'a [u32],
-    mod_to_scc: &'a HashMap<String, usize>,
+    mod_to_scc: &'a FxHashMap<String, usize>,
     fan_in: &'a [usize],
     fan_out: &'a [usize],
     instability: &'a [f64],
@@ -369,8 +371,8 @@ struct AnnotateInputs<'a> {
 
 fn annotate_edges(dedup_edges: Vec<DependencyEdge>, ctx: &AnnotateInputs<'_>) -> AnnotatedEdgesOut {
     let mut annotated = Vec::with_capacity(dedup_edges.len());
-    let mut upper_by_scc: HashMap<usize, Vec<DependencyEdge>> = HashMap::new();
-    let mut internal_by_scc: HashMap<usize, usize> = HashMap::new();
+    let mut upper_by_scc: FxHashMap<usize, Vec<DependencyEdge>> = FxHashMap::default();
+    let mut internal_by_scc: FxHashMap<usize, usize> = FxHashMap::default();
     let mut sdp_count = 0usize;
     let mut upper_count = 0usize;
 
@@ -422,8 +424,8 @@ fn annotate_edges(dedup_edges: Vec<DependencyEdge>, ctx: &AnnotateInputs<'_>) ->
 fn build_coupled_blocks(
     cycle_sccs: &[Vec<String>],
     modules_metrics: &HashMap<String, ModuleMetrics>,
-    upper_by_scc: &mut HashMap<usize, Vec<DependencyEdge>>,
-    internal_by_scc: &HashMap<usize, usize>,
+    upper_by_scc: &mut FxHashMap<usize, Vec<DependencyEdge>>,
+    internal_by_scc: &FxHashMap<usize, usize>,
 ) -> Vec<CoupledBlock> {
     let mut blocks = Vec::with_capacity(cycle_sccs.len());
     for (scc_id, comp) in cycle_sccs.iter().enumerate() {
@@ -460,7 +462,7 @@ pub fn evaluate_dsm(
     raw_edges: Vec<DependencyEdge>,
     granularity: &str,
 ) -> DsmEvaluation {
-    let mut mod_files: HashMap<&str, Vec<&ExtractedFileData>> = HashMap::new();
+    let mut mod_files: FxHashMap<&str, Vec<&ExtractedFileData>> = FxHashMap::default();
     let mut lang_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_loc = 0usize;
     for sf in source_files {
@@ -473,7 +475,8 @@ pub fn evaluate_dsm(
     let mut graph_names: Vec<String> = mod_files.keys().map(|s| (*s).to_string()).collect();
     graph_names.sort();
     let n_mods = graph_names.len();
-    let mut graph_index: HashMap<String, u32> = HashMap::with_capacity(n_mods);
+    let mut graph_index: FxHashMap<String, u32> =
+        FxHashMap::with_capacity_and_hasher(n_mods, Default::default());
     for (i, name) in graph_names.iter().enumerate() {
         graph_index.insert(name.clone(), i as u32);
     }
@@ -500,7 +503,7 @@ pub fn evaluate_dsm(
         .map(|comp| comp.iter().map(|&u| graph_names[u as usize].clone()).collect())
         .collect();
 
-    let mut mod_to_scc: HashMap<String, usize> = HashMap::new();
+    let mut mod_to_scc: FxHashMap<String, usize> = FxHashMap::default();
     for (cid, comp) in cycle_sccs.iter().enumerate() {
         for m in comp {
             mod_to_scc.insert(m.clone(), cid);
