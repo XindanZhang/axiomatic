@@ -46,6 +46,7 @@ struct SccContext {
     anc_sizes: Vec<usize>,
     anc_deps: Vec<Vec<usize>>,
     direct_entries: Vec<Vec<usize>>,
+    entry_lu: Vec<usize>,
 }
 
 /// Compact reusable scratch buffers sized to `num_anc * cid_words.len()` (fits in L1/L2 cache).
@@ -284,17 +285,14 @@ impl<'a> CondensedReplayer<'a> {
             }
         }
 
-        SccContext {
-            cid,
-            members,
-            sub,
-            ext_dep,
-            cid_words,
-            anc_cids,
-            anc_sizes,
-            anc_deps,
-            direct_entries,
+        let mut entry_lu = Vec::new();
+        for de in &direct_entries {
+            entry_lu.extend_from_slice(de);
         }
+        entry_lu.sort_unstable();
+        entry_lu.dedup();
+
+        SccContext { cid, members, sub, ext_dep, cid_words, anc_cids, anc_sizes, anc_deps, direct_entries, entry_lu }
     }
 
     fn propagate_ancestors(
@@ -393,10 +391,7 @@ impl<'a> CondensedReplayer<'a> {
             sub_dep.row_mut(0).copy_from_slice(self.dep_mask.row(cid));
             return LocalOutcome {
                 stats: (g_sccs, g_mods, g_upper, self.propagation_cost()),
-                eval,
-                sub_dep,
-                changed_ancs: Vec::new(),
-                delta_ones: 0,
+                eval, sub_dep, changed_ancs: Vec::new(), delta_ones: 0,
             };
         }
 
@@ -417,37 +412,40 @@ impl<'a> CondensedReplayer<'a> {
         }
 
         let old_mask = self.dep_mask.row(cid);
-        let mut changed_ci: Vec<usize> = Vec::new();
-        for (ci, &w) in ctx.cid_words.iter().enumerate() {
-            let ow = old_mask[w];
-            if (0..num_sub).any(|sc| sub_dep.row(sc)[w] != ow) {
-                changed_ci.push(ci);
-            }
-        }
         let mut new_c_ones = 0i64;
-        let mut sub_changed = Vec::with_capacity(num_sub);
         for (sc_id, sc) in eval.sccs.iter().enumerate() {
-            let srow = sub_dep.row(sc_id);
-            new_c_ones += (sc.len() as i64) * (popcount_slice(srow) as i64);
-            sub_changed.push(changed_ci.iter().any(|&ci| {
-                let w = ctx.cid_words[ci];
-                srow[w] != old_mask[w]
-            }));
+            new_c_ones += (sc.len() as i64) * (popcount_slice(sub_dep.row(sc_id)) as i64);
         }
         let mut delta_ones = new_c_ones - (k as i64) * (self.dep_pop[cid] as i64);
 
-        let changed_ancs = if ctx.anc_cids.is_empty() || changed_ci.is_empty() {
-            Vec::new()
-        } else {
-            let (ch, anc_delta) = self.propagate_ancestors(
-                ctx,
-                (&sub_dep, &sub_of, &sub_changed, &changed_ci),
-                scratch,
-                record_changes,
-            );
-            delta_ones += anc_delta;
-            ch
-        };
+        let mut changed_ancs = Vec::new();
+        if !ctx.anc_cids.is_empty() && !ctx.entry_lu.is_empty() {
+            let mut entry_subs: Vec<usize> = ctx.entry_lu.iter().map(|&lu| sub_of[lu]).collect();
+            entry_subs.sort_unstable();
+            entry_subs.dedup();
+            let mut changed_ci: Vec<usize> = Vec::new();
+            for (ci, &w) in ctx.cid_words.iter().enumerate() {
+                let ow = old_mask[w];
+                if entry_subs.iter().any(|&sc| sub_dep.row(sc)[w] != ow) {
+                    changed_ci.push(ci);
+                }
+            }
+            if !changed_ci.is_empty() {
+                let mut sub_changed = vec![false; num_sub];
+                for &sc in &entry_subs {
+                    let srow = sub_dep.row(sc);
+                    sub_changed[sc] = changed_ci.iter().any(|&ci| {
+                        let w = ctx.cid_words[ci];
+                        srow[w] != old_mask[w]
+                    });
+                }
+                let (ch, anc_delta) = self.propagate_ancestors(
+                    ctx, (&sub_dep, &sub_of, &sub_changed, &changed_ci), scratch, record_changes,
+                );
+                delta_ones += anc_delta;
+                changed_ancs = ch;
+            }
+        }
 
         let new_total = (self.total_ones as i64 + delta_ones) as u64;
         let new_pc = round_propagation_cost(new_total, self.n);
