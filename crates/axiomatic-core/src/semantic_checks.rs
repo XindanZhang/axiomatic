@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::ast_helpers::{is_mutating_method, is_readonly_method, CALL_TYPE_PREFIX};
 use crate::dsm_types::{DependencyEdge, DependencyEvidence};
 use crate::extract_types::{CodeSmellData, ExtractedFileData, RawImportData};
 use crate::rounding::{round_py, tree_distance};
@@ -31,13 +32,70 @@ fn access_verb(kind: &str) -> &'static str {
     }
 }
 
+/// Resolve field chain `parts[..len-1]` through declared `field_types` to check if the terminal
+/// `method` on an in-repo type has AST-determined `mutates_self = Some(flag)`.
+fn resolve_field_call_mutation(
+    source_files: &[ExtractedFileData],
+    index: &SemanticIndex,
+    owner: (usize, usize),
+    parts: &[&str],
+) -> Option<bool> {
+    if parts.len() < 2 {
+        return None;
+    }
+    let method = parts[parts.len() - 1];
+    let (mut cur_fi, mut cur_si) = owner;
+    for &field in &parts[..parts.len() - 1] {
+        let cur_sym = &source_files[cur_fi].semantics.symbols[cur_si];
+        let fty = cur_sym
+            .field_types
+            .iter()
+            .find(|(k, _)| k == field)
+            .map(|(_, v)| v.as_str())?;
+        let (next_fi, next_si) = index.resolve_type_in_file(source_files, cur_fi, fty)?;
+        cur_fi = next_fi;
+        cur_si = next_si;
+    }
+    let target_name = &source_files[cur_fi].semantics.symbols[cur_si].name;
+    let (mfi, msi) = index.resolve_member_symbol(source_files, cur_fi, target_name, method)?;
+    source_files[mfi].semantics.symbols[msi].mutates_self
+}
+
+fn classify_field_call_verb(
+    source_files: &[ExtractedFileData],
+    index: &SemanticIndex,
+    owner: (usize, usize),
+    src_lang: &str,
+    chain: &str,
+) -> Option<&'static str> {
+    let parts: Vec<&str> = chain.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    if let Some(mutates) = resolve_field_call_mutation(source_files, index, owner, &parts) {
+        return if mutates { Some("mutating call on") } else { None };
+    }
+    let method = parts[parts.len() - 1];
+    if is_mutating_method(src_lang, method) {
+        Some("mutating call on")
+    } else if parts.len() >= 3 && !is_readonly_method(method) {
+        Some("interior reach-in on")
+    } else {
+        None
+    }
+}
+
 fn check_single_field_access(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
     src_fi: usize,
     site: &FieldAccessSite,
 ) -> Option<(usize, String, CodeSmellData)> {
-    let (owner_fi, sym_idx) = index.resolve_type_in_file(source_files, src_fi, &site.receiver_type)?;
+    let (owner_fi, sym_idx) = if let Some(call_expr) = site.receiver_type.strip_prefix(CALL_TYPE_PREFIX) {
+        index.resolve_call_return_type(source_files, src_fi, call_expr)?
+    } else {
+        index.resolve_type_in_file(source_files, src_fi, &site.receiver_type)?
+    };
     let src_sf = &source_files[src_fi];
     let owner_sf = &source_files[owner_fi];
     if owner_fi == src_fi || owner_sf.module_id == src_sf.module_id {
@@ -47,16 +105,20 @@ fn check_single_field_access(
     if !sym.is_stateful || sym.is_dto || sym.is_abstract {
         return None;
     }
-    if !index.member_sym_by_file[owner_fi].is_empty() {
-        let method_key = format!("{}.{}", sym.name, site.field);
-        if index.member_sym_by_file[owner_fi].contains_key(&method_key) {
-            return None;
-        }
+    if index
+        .resolve_member_symbol(source_files, owner_fi, &sym.name, &site.field)
+        .is_some()
+    {
+        return None;
     }
     if !sym.fields.is_empty() && !sym.fields.contains(&site.field) && !site.field.starts_with('_') {
         return None;
     }
-    let verb = access_verb(&site.access_kind);
+    let verb = if site.access_kind == "field_call" {
+        classify_field_call_verb(source_files, index, (owner_fi, sym_idx), &src_sf.language, &site.chain)?
+    } else {
+        access_verb(&site.access_kind)
+    };
     let smell = CodeSmellData {
         kind: "field-leak".to_string(),
         file: src_sf.rel_path.clone(),

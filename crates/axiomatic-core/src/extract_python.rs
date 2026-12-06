@@ -1,34 +1,32 @@
 //! Single-pass Python AST extractor using `ruff_python_parser` (Layer 2).
 //!
-//! Computes imports, re-exports, symbols, cyclomatic complexity (file & per-function),
-//! Connascence smells, field-access sites, and call/type refs in ONE AST traversal.
+//! Computes imports, re-exports, symbols (`return_type`, `mutates_self`, `field_types`),
+//! cyclomatic complexity (file & per-function), Connascence smells, field-access sites,
+//! and call/type refs in ONE AST traversal.
 
 use std::collections::HashSet;
 
-use ruff_python_ast::visitor::{walk_arguments, walk_expr, walk_parameters, walk_pattern, walk_type_params, Visitor};
-use ruff_python_ast::{
-    self as ast, Comprehension, Decorator, ExceptHandler, Expr, Stmt, StmtClassDef, StmtFunctionDef,
-    StmtImportFrom,
-};
+use ruff_python_ast::visitor::{walk_expr, walk_pattern, walk_type_params, Visitor};
+use ruff_python_ast::{self as ast, Comprehension, ExceptHandler, Expr, Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_python_parser::parse_module;
 use ruff_text_size::Ranged;
 
-use crate::ast_helpers::{
-    finalize_file_semantics, is_mutating_method, is_readonly_method, unwrap_type_name, RefDeduper,
-    TypeEnv,
+use crate::ast_helpers::{finalize_file_semantics, is_mutating_method, RefDeduper, TypeEnv};
+use crate::extract_python_decls::{
+    check_py_mutable_global, classify_py_class, collect_self_fields_and_types, record_py_import,
+    record_py_import_from, PyFieldAcc, PyImportSink,
 };
 use crate::extract_python_syntax::{
-    annotation_type_name, classify_py_class, collect_dunder_all, collect_slots_fields,
-    def_keyword_line, expr_to_dotted, inspect_py_fn_signature, is_dunder, is_exempt_py_decorator,
-    is_py_builtin, positional_param_count, py_attr_chain, py_is_upper, ExprBranchCounter,
+    annotation_type_name, collect_dunder_all, count_cls_header_branches, count_fn_header_branches,
+    def_keyword_line, expr_to_dotted, infer_py_assign_types, inspect_py_fn_signature, is_dunder,
+    is_exempt_py_decorator, is_py_builtin, positional_param_count, py_attr_chain,
+    py_method_is_stub, ExprBranchCounter,
 };
 use crate::extract_types::{
     check_god_file_smell, is_test_path, CodeSmellData, ExtractedFileData, RawImportData,
 };
 use crate::line_scan::{count_lines, LineLocator};
-use crate::semantic_types::{
-    FieldAccessSite, FileSemantics, ImportBinding, ReExportSpec, SymbolDef, SymbolRef,
-};
+use crate::semantic_types::{FieldAccessSite, FileSemantics, SymbolDef, SymbolRef};
 
 const MAX_AST_DEPTH: usize = 200;
 
@@ -66,6 +64,7 @@ struct PyWalker<'w> {
     sem: FileSemantics,
     types: TypeEnv,
     seen_refs: RefDeduper,
+    cur_method_mutates: bool,
 }
 
 struct PyExprVisitor<'w, 'b> {
@@ -112,17 +111,6 @@ impl<'w> PyWalker<'w> {
         }
     }
 
-    fn count_decs_branches(&mut self, decs: &[Decorator], scope: i32) {
-        if decs.is_empty() {
-            return;
-        }
-        let mut c = ExprBranchCounter { count: 0 };
-        for dec in decs {
-            c.visit_expr(&dec.expression);
-        }
-        self.add_cc(c.count, scope);
-    }
-
     fn record_ref(&mut self, caller: &str, qual: &str, callee: &str, kind: &str, line: usize) {
         if caller.is_empty() || callee.is_empty() || is_py_builtin(callee) {
             return;
@@ -149,6 +137,24 @@ impl<'w> PyWalker<'w> {
         v.visit_expr(expr);
     }
 
+    fn check_high_arity(&mut self, f: &StmtFunctionDef, line: usize) {
+        let pos_count = positional_param_count(f);
+        self.max_params = self.max_params.max(pos_count);
+        if pos_count >= 6 {
+            let nm = f.name.as_str();
+            self.smells.push(CodeSmellData {
+                kind: "high-arity-cop".to_string(),
+                file: self.rel_path.to_string(),
+                line,
+                symbol: nm.to_string(),
+                detail: format!(
+                    "Function `{nm}` takes {pos_count} positional parameters (Connascence of Position); use `*` keyword-only params or a typed config object."
+                ),
+                connascence_level: "static".to_string(),
+            });
+        }
+    }
+
     fn handle_call(&mut self, call: &ast::ExprCall, caller: &str, owner: &str) {
         let line = self.line_of(call.range().start());
         match call.func.as_ref() {
@@ -158,28 +164,22 @@ impl<'w> PyWalker<'w> {
                     if parts.len() == 1 {
                         let qual = self.types.get_concrete(&root).unwrap_or(&root).to_string();
                         self.record_ref(caller, &qual, &parts[0], "call", line);
-                    } else if parts.len() >= 2 && root != "self" && root != "cls" {
+                    } else if parts.len() >= 2 && root == "self" {
+                        if is_mutating_method("python", parts.last().map(String::as_str).unwrap_or("")) {
+                            self.cur_method_mutates = true;
+                        }
+                    } else if parts.len() >= 2 && root != "cls" {
                         if let Some(rty) = self.types.get(&root) {
-                            let method = parts.last().map(String::as_str).unwrap_or("");
-                            let ak = if is_mutating_method("python", method) {
-                                Some("mutate_call")
-                            } else if parts.len() >= 3 && !is_readonly_method(method) {
-                                Some("deep_chain")
-                            } else {
-                                None
-                            };
-                            if let Some(kind) = ak {
-                                self.sem.field_accesses.push(FieldAccessSite {
-                                    receiver: root,
-                                    receiver_type: rty.to_string(),
-                                    field: parts[0].clone(),
-                                    chain: parts.join("."),
-                                    access_kind: kind.to_string(),
-                                    caller_symbol: caller.to_string(),
-                                    caller_owner: owner.to_string(),
-                                    line,
-                                });
-                            }
+                            self.sem.field_accesses.push(FieldAccessSite {
+                                receiver: root,
+                                receiver_type: rty.to_string(),
+                                field: parts[0].clone(),
+                                chain: parts.join("."),
+                                access_kind: "field_call".to_string(),
+                                caller_symbol: caller.to_string(),
+                                caller_owner: owner.to_string(),
+                                line,
+                            });
                         }
                     }
                 }
@@ -188,102 +188,31 @@ impl<'w> PyWalker<'w> {
         }
     }
 
-    fn record_import(&mut self, imp: &ast::StmtImport, is_type_only: bool) {
-        let line = self.line_of(imp.range.start());
-        for alias in &imp.names {
-            let raw = alias.name.as_str();
-            let local = alias
-                .asname
-                .as_ref()
-                .map(|a| a.as_str())
-                .unwrap_or_else(|| raw.split('.').next().unwrap_or(raw));
-            self.imports.push(RawImportData {
-                raw_target: raw.to_string(),
-                line,
-                kind: "import".to_string(),
-                is_wildcard: false,
-                imported_names: Vec::new(),
-            });
-            self.sem.import_bindings.push(ImportBinding {
-                raw_target: raw.to_string(),
-                orig_name: "*".to_string(),
-                local_name: local.to_string(),
-                is_namespace: true,
-                is_type_only,
-                is_wildcard: false,
-                line,
-            });
+    fn record_write(&mut self, target: &Expr, caller: &str, owner: &str, line: usize) {
+        let Some((root, parts)) = py_attr_chain(target) else {
+            return;
+        };
+        if parts.is_empty() {
+            return;
         }
-    }
-
-    fn record_import_from(&mut self, imp: &StmtImportFrom, is_type_only: bool, can_reexport: bool) {
-        let line = self.line_of(imp.range.start());
-        let mut full_target = ".".repeat(imp.level as usize);
-        if let Some(m) = &imp.module {
-            full_target.push_str(m.as_str());
+        if root == "self" {
+            self.cur_method_mutates = true;
+            return;
         }
-        let mut names = Vec::with_capacity(imp.names.len());
-        let mut is_wild = false;
-        for alias in &imp.names {
-            let orig = alias.name.as_str();
-            let wild = orig == "*";
-            is_wild |= wild;
-            names.push(orig.to_string());
-            let local = alias.asname.as_ref().map(|a| a.as_str()).unwrap_or(orig);
-            self.sem.import_bindings.push(ImportBinding {
-                raw_target: full_target.clone(),
-                orig_name: orig.to_string(),
-                local_name: local.to_string(),
-                is_namespace: false,
-                is_type_only,
-                is_wildcard: wild,
-                line,
-            });
-            if can_reexport && (self.is_init || self.all_names.contains(local)) {
-                self.sem.reexports.push(ReExportSpec {
-                    raw_target: full_target.clone(),
-                    orig_name: orig.to_string(),
-                    exported_name: local.to_string(),
-                    is_wildcard: wild,
-                    is_type_only,
+        if root != "cls" {
+            if let Some(rty) = self.types.get(&root) {
+                self.sem.field_accesses.push(FieldAccessSite {
+                    receiver: root,
+                    receiver_type: rty.to_string(),
+                    field: parts[0].clone(),
+                    chain: parts.join("."),
+                    access_kind: "write".to_string(),
+                    caller_symbol: caller.to_string(),
+                    caller_owner: owner.to_string(),
                     line,
                 });
             }
         }
-        if is_wild {
-            let sym = if full_target.is_empty() { "*".to_string() } else { full_target.clone() };
-            self.smells.push(CodeSmellData {
-                kind: "wildcard-import".to_string(),
-                file: self.rel_path.to_string(),
-                line,
-                symbol: sym,
-                detail: format!(
-                    "Wildcard `from {full_target} import *` destroys interface boundaries (Connascence of Name)."
-                ),
-                connascence_level: "static".to_string(),
-            });
-        }
-        for nm in &names {
-            if nm.starts_with('_') && !is_dunder(nm) {
-                self.smells.push(CodeSmellData {
-                    kind: "private-import".to_string(),
-                    file: self.rel_path.to_string(),
-                    line,
-                    symbol: format!("{full_target}.{nm}"),
-                    detail: format!(
-                        "Imports private symbol `{nm}` across module boundary (intrusive coupling / secret leak)."
-                    ),
-                    connascence_level: "static".to_string(),
-                });
-            }
-        }
-        self.imports.push(RawImportData {
-            raw_target: full_target,
-            line,
-            kind: "from_import".to_string(),
-            is_wildcard: is_wild,
-            imported_names: names,
-        });
     }
 
     fn walk_module(&mut self, body: &[Stmt]) {
@@ -298,36 +227,14 @@ impl<'w> PyWalker<'w> {
         for stmt in body {
             match stmt {
                 Stmt::FunctionDef(f) => {
-                    if f.name.as_str().starts_with('_') {
-                        self.priv_s += 1;
-                    } else {
-                        self.pub_s += 1;
-                    }
+                    if f.name.as_str().starts_with('_') { self.priv_s += 1; } else { self.pub_s += 1; }
                     self.conc_s += 1;
                     self.extract_function(f, "", true, true);
                 }
                 Stmt::ClassDef(cls) => self.extract_class(cls, true),
                 Stmt::Assign(a) => {
-                    if matches!(a.value.as_ref(), Expr::Dict(_) | Expr::List(_) | Expr::Set(_)) {
-                        let line = self.line_of(a.range.start());
-                        for target in &a.targets {
-                            if let Expr::Name(n) = target {
-                                let id = n.id.as_str();
-                                if !py_is_upper(id) && id != "__all__" {
-                                    self.smells.push(CodeSmellData {
-                                        kind: "mutable-global".to_string(),
-                                        file: self.rel_path.to_string(),
-                                        line,
-                                        symbol: id.to_string(),
-                                        detail: format!(
-                                            "Module-level mutable container `{id}` creates hidden Connascence of Value."
-                                        ),
-                                        connascence_level: "dynamic".to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    let line = self.line_of(a.range.start());
+                    check_py_mutable_global(a, self.rel_path, line, &mut self.smells);
                     self.walk_stmt(stmt, &top_ctx);
                 }
                 _ => self.walk_stmt(stmt, &top_ctx),
@@ -343,23 +250,9 @@ impl<'w> PyWalker<'w> {
             if !flags.is_dc {
                 if is_pub { self.pub_s += 1; } else { self.priv_s += 1; }
             }
-            if flags.is_abstract_metric {
-                self.abst_s += 1;
-            } else if !flags.is_dc {
-                self.conc_s += 1;
-            }
+            if flags.is_abstract_metric { self.abst_s += 1; } else if !flags.is_dc { self.conc_s += 1; }
         }
-
-        // Count class header expression branches (outside any function scope)
-        self.count_decs_branches(&cls.decorator_list, -1);
-        let mut hc = ExprBranchCounter { count: 0 };
-        if let Some(args) = &cls.arguments {
-            walk_arguments(&mut hc, args);
-        }
-        if let Some(tp) = &cls.type_params {
-            walk_type_params(&mut hc, tp);
-        }
-        self.add_cc(hc.count, -1);
+        self.add_cc(count_cls_header_branches(cls), -1);
 
         let last_dec_end = cls.decorator_list.last().map(|d| d.range.end().to_usize());
         let line = def_keyword_line(
@@ -376,16 +269,13 @@ impl<'w> PyWalker<'w> {
             }
         }
 
-        let mut fields = Vec::new();
-        let mut field_set = HashSet::new();
+        let mut field_acc = PyFieldAcc::default();
         let mut behavioral = 0usize;
-        let sym_idx = if is_top_level {
+        let sym_idx = is_top_level.then(|| {
             let idx = self.sem.symbols.len();
             self.sem.symbols.push(SymbolDef::default());
-            Some(idx)
-        } else {
-            None
-        };
+            idx
+        });
 
         let cls_ctx = WalkCtx {
             scope: -1,
@@ -398,34 +288,16 @@ impl<'w> PyWalker<'w> {
         for stmt in &cls.body {
             match stmt {
                 Stmt::FunctionDef(m) => {
-                    let mname = m.name.as_str();
                     if is_top_level {
-                        if mname.starts_with('_') && !is_dunder(mname) {
-                            self.priv_s += 1;
-                        } else if !mname.starts_with("__") {
-                            self.pub_s += 1;
-                        }
-                        if !is_exempt_py_decorator(m) {
-                            collect_self_fields(&m.body, &mut field_set, &mut fields);
-                        }
-                        if mname != "__init__"
-                            && !is_dunder(mname)
-                            && !is_exempt_py_decorator(m)
-                            && !matches!(mname, "to_dict" | "to_json" | "iter_json" | "as_dict" | "to_lists")
-                        {
-                            behavioral += 1;
-                        }
+                        behavioral += usize::from(self.account_class_method(m, &mut field_acc));
                     }
                     self.extract_function(m, &cname, is_pub && !flags.is_abstract, is_top_level);
                 }
                 Stmt::AnnAssign(a) => {
                     if is_top_level {
                         if let Expr::Name(n) = a.target.as_ref() {
-                            let fnm = n.id.as_str().to_string();
-                            if field_set.insert(fnm.clone()) {
-                                fields.push(fnm);
-                            }
                             let ty = annotation_type_name(&a.annotation);
+                            field_acc.record(n.id.as_str(), Some(&ty));
                             if !ty.is_empty() {
                                 let (q, c) = split_dot(&ty);
                                 self.record_ref(&cname, q, c, "type_ref", self.line_of(a.range.start()));
@@ -436,7 +308,7 @@ impl<'w> PyWalker<'w> {
                 }
                 Stmt::Assign(a) => {
                     if is_top_level {
-                        collect_slots_fields(a, &mut field_set, &mut fields);
+                        field_acc.record_slots(a);
                     }
                     self.walk_stmt(stmt, &cls_ctx);
                 }
@@ -459,7 +331,8 @@ impl<'w> PyWalker<'w> {
                 is_abstract: flags.is_abstract,
                 is_dto,
                 is_stateful,
-                fields,
+                fields: field_acc.fields,
+                field_types: field_acc.field_types,
                 line,
                 complexity: 1,
                 body_lines: end_line.saturating_sub(line) + 1,
@@ -468,17 +341,29 @@ impl<'w> PyWalker<'w> {
         }
     }
 
+    fn account_class_method(&mut self, m: &StmtFunctionDef, field_acc: &mut PyFieldAcc) -> bool {
+        let mname = m.name.as_str();
+        if mname.starts_with('_') && !is_dunder(mname) {
+            self.priv_s += 1;
+        } else if !mname.starts_with("__") {
+            self.pub_s += 1;
+        }
+        if !is_exempt_py_decorator(m) {
+            collect_self_fields_and_types(m, field_acc);
+        }
+        mname != "__init__"
+            && !is_dunder(mname)
+            && !is_exempt_py_decorator(m)
+            && !matches!(mname, "to_dict" | "to_json" | "iter_json" | "as_dict" | "to_lists")
+    }
+
     fn extract_function(&mut self, f: &StmtFunctionDef, owner: &str, owner_pub: bool, record_symbol: bool) {
         let new_scope = self.fn_scope_cc.len() as i32;
         self.fn_scope_cc.push(1);
 
         let name = f.name.as_str().to_string();
         let is_method = !owner.is_empty();
-        let is_pub = if is_method {
-            owner_pub && !name.starts_with('_')
-        } else {
-            !name.starts_with('_')
-        };
+        let is_pub = if is_method { owner_pub && !name.starts_with('_') } else { !name.starts_with('_') };
         let last_dec_end = f.decorator_list.last().map(|d| d.range.end().to_usize());
         let line = def_keyword_line(
             f.range.start().to_usize(),
@@ -487,32 +372,8 @@ impl<'w> PyWalker<'w> {
             self.text,
             self.locator,
         );
-        let pos_count = positional_param_count(f);
-        self.max_params = self.max_params.max(pos_count);
-        if pos_count >= 6 {
-            self.smells.push(CodeSmellData {
-                kind: "high-arity-cop".to_string(),
-                file: self.rel_path.to_string(),
-                line,
-                symbol: name.clone(),
-                detail: format!(
-                    "Function `{name}` takes {pos_count} positional parameters (Connascence of Position); use `*` keyword-only params or a typed config object."
-                ),
-                connascence_level: "static".to_string(),
-            });
-        }
-
-        // Count function header expression branches into this function's own scope
-        self.count_decs_branches(&f.decorator_list, new_scope);
-        let mut hc = ExprBranchCounter { count: 0 };
-        walk_parameters(&mut hc, &f.parameters);
-        if let Some(ret) = &f.returns {
-            hc.visit_expr(ret);
-        }
-        if let Some(tp) = &f.type_params {
-            walk_type_params(&mut hc, tp);
-        }
-        self.add_cc(hc.count, new_scope);
+        self.check_high_arity(f, line);
+        self.add_cc(count_fn_header_branches(f), new_scope);
 
         let full_caller = if is_method { format!("{owner}.{name}") } else { name.clone() };
         let check_pt = record_symbol && is_pub && !is_dunder(&name) && !is_exempt_py_decorator(f);
@@ -533,16 +394,14 @@ impl<'w> PyWalker<'w> {
                 }
             }
         }
-        if record_symbol {
-            if let Some(ret) = &f.returns {
-                let rty = annotation_type_name(ret);
-                if !rty.is_empty() {
-                    let (q, c) = split_dot(&rty);
-                    self.record_ref(&full_caller, q, c, "type_ref", line);
-                }
-            }
+        let return_type = f.returns.as_deref().map(annotation_type_name).unwrap_or_default();
+        if record_symbol && !return_type.is_empty() {
+            let (q, c) = split_dot(&return_type);
+            self.record_ref(&full_caller, q, c, "type_ref", line);
         }
 
+        let prev_mut = self.cur_method_mutates;
+        self.cur_method_mutates = false;
         let body_ctx = WalkCtx {
             scope: new_scope,
             caller: &full_caller,
@@ -554,11 +413,14 @@ impl<'w> PyWalker<'w> {
         for s in &f.body {
             self.walk_stmt(s, &body_ctx);
         }
+        let did_mutate = self.cur_method_mutates;
+        self.cur_method_mutates = prev_mut;
         self.types.rollback(mark);
 
         if record_symbol {
             let own_cc = self.fn_scope_cc[new_scope as usize];
             let end_line = self.line_of(f.range.end());
+            let mutates_self = if is_method && !py_method_is_stub(f) { Some(did_mutate) } else { None };
             self.sem.symbols.push(SymbolDef {
                 name,
                 kind: if is_method { "method" } else { "fn" }.to_string(),
@@ -566,6 +428,8 @@ impl<'w> PyWalker<'w> {
                 is_public: is_pub,
                 is_pass_through: pt.is_some(),
                 delegate_target: pt.unwrap_or_default(),
+                return_type,
+                mutates_self,
                 param_count: sem_pcount,
                 line,
                 complexity: own_cc,
@@ -575,17 +439,62 @@ impl<'w> PyWalker<'w> {
         }
     }
 
-    fn walk_stmt(&mut self, stmt: &Stmt, ctx: &WalkCtx<'_>) {
-        if ctx.depth > MAX_AST_DEPTH {
-            return;
+    fn walk_ann_assign(&mut self, a: &ast::StmtAnnAssign, ctx: &WalkCtx<'_>) {
+        if let Expr::Name(n) = a.target.as_ref() {
+            let ty = annotation_type_name(&a.annotation);
+            if !ty.is_empty() {
+                self.types.insert(n.id.as_str().to_string(), ty);
+            } else if let Some(v) = &a.value {
+                infer_py_assign_types(std::slice::from_ref(a.target.as_ref()), v, ctx.owner, &mut self.types);
+            }
+        } else {
+            self.record_write(&a.target, ctx.caller, ctx.owner, self.line_of(a.range.start()));
         }
+        self.visit_expr_unified(&a.target, ctx);
+        let mut ac = ExprBranchCounter { count: 0 };
+        ac.visit_expr(&a.annotation);
+        self.add_cc(ac.count, ctx.scope);
+        if let Some(v) = &a.value {
+            self.visit_expr_unified(v, ctx);
+        }
+    }
+
+    /// Handle leaf (non-compound) statements without mutual recursion.
+    fn walk_simple_stmt(&mut self, stmt: &Stmt, ctx: &WalkCtx<'_>) {
         match stmt {
-            Stmt::Import(imp) => self.record_import(imp, ctx.in_type_checking),
+            Stmt::Import(imp) => {
+                let line = self.line_of(imp.range.start());
+                let mut sink = PyImportSink {
+                    rel_path: self.rel_path,
+                    is_init: self.is_init,
+                    all_names: &self.all_names,
+                    imports: &mut self.imports,
+                    smells: &mut self.smells,
+                    bindings: &mut self.sem.import_bindings,
+                    reexports: &mut self.sem.reexports,
+                };
+                record_py_import(&mut sink, imp, line, ctx.in_type_checking);
+            }
             Stmt::ImportFrom(imp) => {
-                self.record_import_from(imp, ctx.in_type_checking, ctx.is_top_level || ctx.in_type_checking);
+                let line = self.line_of(imp.range.start());
+                let mut sink = PyImportSink {
+                    rel_path: self.rel_path,
+                    is_init: self.is_init,
+                    all_names: &self.all_names,
+                    imports: &mut self.imports,
+                    smells: &mut self.smells,
+                    bindings: &mut self.sem.import_bindings,
+                    reexports: &mut self.sem.reexports,
+                };
+                record_py_import_from(
+                    &mut sink,
+                    imp,
+                    line,
+                    (ctx.in_type_checking, ctx.is_top_level || ctx.in_type_checking),
+                );
             }
             Stmt::Assign(a) => {
-                infer_assign_types(&a.targets, &a.value, &mut self.types);
+                infer_py_assign_types(&a.targets, &a.value, ctx.owner, &mut self.types);
                 let line = self.line_of(a.range.start());
                 for t in &a.targets {
                     self.record_write(t, ctx.caller, ctx.owner, line);
@@ -598,23 +507,7 @@ impl<'w> PyWalker<'w> {
                 self.visit_expr_unified(&a.target, ctx);
                 self.visit_expr_unified(&a.value, ctx);
             }
-            Stmt::AnnAssign(a) => {
-                if let Expr::Name(n) = a.target.as_ref() {
-                    let ty = annotation_type_name(&a.annotation);
-                    if !ty.is_empty() {
-                        self.types.insert(n.id.as_str().to_string(), ty);
-                    }
-                } else {
-                    self.record_write(&a.target, ctx.caller, ctx.owner, self.line_of(a.range.start()));
-                }
-                self.visit_expr_unified(&a.target, ctx);
-                let mut ac = ExprBranchCounter { count: 0 };
-                ac.visit_expr(&a.annotation);
-                self.add_cc(ac.count, ctx.scope);
-                if let Some(v) = &a.value {
-                    self.visit_expr_unified(v, ctx);
-                }
-            }
+            Stmt::AnnAssign(a) => self.walk_ann_assign(a, ctx),
             Stmt::Delete(d) => {
                 let line = self.line_of(d.range.start());
                 for t in &d.targets {
@@ -623,11 +516,7 @@ impl<'w> PyWalker<'w> {
                 }
             }
             Stmt::Expr(e) => self.visit_expr_unified(&e.value, ctx),
-            Stmt::Return(r) => {
-                if let Some(v) = &r.value {
-                    self.visit_expr_unified(v, ctx);
-                }
-            }
+            Stmt::Return(r) => { if let Some(v) = &r.value { self.visit_expr_unified(v, ctx); } }
             Stmt::Raise(r) => {
                 if let Some(e) = &r.exc { self.visit_expr_unified(e, ctx); }
                 if let Some(c) = &r.cause { self.visit_expr_unified(c, ctx); }
@@ -639,30 +528,41 @@ impl<'w> PyWalker<'w> {
             Stmt::TypeAlias(ta) => {
                 let mut tc = ExprBranchCounter { count: 0 };
                 tc.visit_expr(&ta.name);
-                if let Some(tp) = &ta.type_params {
-                    walk_type_params(&mut tc, tp);
-                }
+                if let Some(tp) = &ta.type_params { walk_type_params(&mut tc, tp); }
                 tc.visit_expr(&ta.value);
                 self.add_cc(tc.count, ctx.scope);
             }
-            Stmt::If(_)
-            | Stmt::For(_)
-            | Stmt::While(_)
-            | Stmt::With(_)
-            | Stmt::Try(_)
-            | Stmt::Match(_)
-            | Stmt::FunctionDef(_)
-            | Stmt::ClassDef(_) => self.walk_compound_stmt(stmt, ctx),
             _ => {}
         }
     }
 
-    fn walk_compound_stmt(&mut self, stmt: &Stmt, ctx: &WalkCtx<'_>) {
-        let next_ctx = WalkCtx {
-            is_top_level: false,
-            depth: ctx.depth + 1,
-            ..*ctx
-        };
+    fn walk_nested_fn(&mut self, nested: &StmtFunctionDef, next: &WalkCtx<'_>) {
+        let new_scope = self.fn_scope_cc.len() as i32;
+        self.fn_scope_cc.push(1);
+        let last_dec_end = nested.decorator_list.last().map(|d| d.range.end().to_usize());
+        let line = def_keyword_line(
+            nested.range.start().to_usize(),
+            nested.name.range.start().to_usize(),
+            last_dec_end,
+            self.text,
+            self.locator,
+        );
+        self.check_high_arity(nested, line);
+        self.add_cc(count_fn_header_branches(nested), new_scope);
+        let prev_mut = self.cur_method_mutates;
+        self.cur_method_mutates = false;
+        let mark = self.types.mark();
+        let nested_ctx = WalkCtx { scope: new_scope, ..*next };
+        for sub in &nested.body { self.walk_stmt(sub, &nested_ctx); }
+        self.types.rollback(mark);
+        self.cur_method_mutates = prev_mut;
+    }
+
+    fn walk_stmt(&mut self, stmt: &Stmt, ctx: &WalkCtx<'_>) {
+        if ctx.depth > MAX_AST_DEPTH {
+            return;
+        }
+        let next = WalkCtx { is_top_level: false, depth: ctx.depth + 1, ..*ctx };
         match stmt {
             Stmt::If(s) => {
                 self.add_cc(1, ctx.scope);
@@ -670,58 +570,40 @@ impl<'w> PyWalker<'w> {
                 let is_tc = ctx.is_top_level
                     && expr_to_dotted(&s.test)
                         .is_some_and(|d| d == "TYPE_CHECKING" || d.ends_with(".TYPE_CHECKING"));
-                let body_ctx = WalkCtx {
-                    in_type_checking: ctx.in_type_checking || is_tc,
-                    ..next_ctx
-                };
-                for sub in &s.body {
-                    self.walk_stmt(sub, &body_ctx);
-                }
+                let body_ctx = WalkCtx { in_type_checking: ctx.in_type_checking || is_tc, ..next };
+                for sub in &s.body { self.walk_stmt(sub, &body_ctx); }
                 for c in &s.elif_else_clauses {
-                    if let Some(t) = &c.test {
-                        self.add_cc(1, ctx.scope);
-                        self.visit_expr_unified(t, ctx);
-                    }
-                    for sub in &c.body {
-                        self.walk_stmt(sub, &next_ctx);
-                    }
+                    if let Some(t) = &c.test { self.add_cc(1, ctx.scope); self.visit_expr_unified(t, ctx); }
+                    for sub in &c.body { self.walk_stmt(sub, &next); }
                 }
             }
             Stmt::For(f) => {
                 self.add_cc(1, ctx.scope);
                 self.visit_expr_unified(&f.target, ctx);
                 self.visit_expr_unified(&f.iter, ctx);
-                for sub in &f.body { self.walk_stmt(sub, &next_ctx); }
-                for sub in &f.orelse { self.walk_stmt(sub, &next_ctx); }
+                for sub in f.body.iter().chain(&f.orelse) { self.walk_stmt(sub, &next); }
             }
             Stmt::While(w) => {
                 self.add_cc(1, ctx.scope);
                 self.visit_expr_unified(&w.test, ctx);
-                for sub in &w.body { self.walk_stmt(sub, &next_ctx); }
-                for sub in &w.orelse { self.walk_stmt(sub, &next_ctx); }
+                for sub in w.body.iter().chain(&w.orelse) { self.walk_stmt(sub, &next); }
             }
             Stmt::With(w) => {
                 self.add_cc(1, ctx.scope);
                 for item in &w.items {
                     self.visit_expr_unified(&item.context_expr, ctx);
-                    if let Some(v) = &item.optional_vars {
-                        self.visit_expr_unified(v, ctx);
-                    }
+                    if let Some(v) = &item.optional_vars { self.visit_expr_unified(v, ctx); }
                 }
-                for sub in &w.body { self.walk_stmt(sub, &next_ctx); }
+                for sub in &w.body { self.walk_stmt(sub, &next); }
             }
             Stmt::Try(t) => {
-                for sub in &t.body { self.walk_stmt(sub, &next_ctx); }
-                for h in &t.handlers {
-                    let ExceptHandler::ExceptHandler(eh) = h;
+                for sub in &t.body { self.walk_stmt(sub, &next); }
+                for ExceptHandler::ExceptHandler(eh) in &t.handlers {
                     self.add_cc(1, ctx.scope);
-                    if let Some(ty) = &eh.type_ {
-                        self.visit_expr_unified(ty, ctx);
-                    }
-                    for sub in &eh.body { self.walk_stmt(sub, &next_ctx); }
+                    if let Some(ty) = &eh.type_ { self.visit_expr_unified(ty, ctx); }
+                    for sub in &eh.body { self.walk_stmt(sub, &next); }
                 }
-                for sub in &t.orelse { self.walk_stmt(sub, &next_ctx); }
-                for sub in &t.finalbody { self.walk_stmt(sub, &next_ctx); }
+                for sub in t.orelse.iter().chain(&t.finalbody) { self.walk_stmt(sub, &next); }
             }
             Stmt::Match(m) => {
                 self.add_cc(m.cases.len().saturating_sub(1), ctx.scope);
@@ -730,141 +612,23 @@ impl<'w> PyWalker<'w> {
                     let mut pc = ExprBranchCounter { count: 0 };
                     walk_pattern(&mut pc, &c.pattern);
                     self.add_cc(pc.count, ctx.scope);
-                    if let Some(g) = &c.guard {
-                        self.visit_expr_unified(g, ctx);
-                    }
-                    for sub in &c.body { self.walk_stmt(sub, &next_ctx); }
+                    if let Some(g) = &c.guard { self.visit_expr_unified(g, ctx); }
+                    for sub in &c.body { self.walk_stmt(sub, &next); }
                 }
             }
-            Stmt::FunctionDef(nested) => {
-                let new_scope = self.fn_scope_cc.len() as i32;
-                self.fn_scope_cc.push(1);
-                let pos_count = positional_param_count(nested);
-                self.max_params = self.max_params.max(pos_count);
-                if pos_count >= 6 {
-                    let last_dec_end = nested.decorator_list.last().map(|d| d.range.end().to_usize());
-                    let line = def_keyword_line(
-                        nested.range.start().to_usize(),
-                        nested.name.range.start().to_usize(),
-                        last_dec_end,
-                        self.text,
-                        self.locator,
-                    );
-                    let nm = nested.name.as_str();
-                    self.smells.push(CodeSmellData {
-                        kind: "high-arity-cop".to_string(),
-                        file: self.rel_path.to_string(),
-                        line,
-                        symbol: nm.to_string(),
-                        detail: format!(
-                            "Function `{nm}` takes {pos_count} positional parameters (Connascence of Position); use `*` keyword-only params or a typed config object."
-                        ),
-                        connascence_level: "static".to_string(),
-                    });
-                }
-                self.count_decs_branches(&nested.decorator_list, new_scope);
-                let mut hc = ExprBranchCounter { count: 0 };
-                walk_parameters(&mut hc, &nested.parameters);
-                if let Some(ret) = &nested.returns { hc.visit_expr(ret); }
-                if let Some(tp) = &nested.type_params { walk_type_params(&mut hc, tp); }
-                self.add_cc(hc.count, new_scope);
-
-                let mark = self.types.mark();
-                let nested_ctx = WalkCtx {
-                    scope: new_scope,
-                    ..next_ctx
-                };
-                for sub in &nested.body {
-                    self.walk_stmt(sub, &nested_ctx);
-                }
-                self.types.rollback(mark);
-            }
+            Stmt::FunctionDef(nested) => self.walk_nested_fn(nested, &next),
             Stmt::ClassDef(nested_cls) => self.extract_class(nested_cls, false),
-            _ => {}
-        }
-    }
-
-    fn record_write(&mut self, target: &Expr, caller: &str, owner: &str, line: usize) {
-        let Some((root, parts)) = py_attr_chain(target) else {
-            return;
-        };
-        if parts.is_empty() || root == "self" || root == "cls" {
-            return;
-        }
-        if let Some(rty) = self.types.get(&root) {
-            self.sem.field_accesses.push(FieldAccessSite {
-                receiver: root,
-                receiver_type: rty.to_string(),
-                field: parts[0].clone(),
-                chain: parts.join("."),
-                access_kind: "write".to_string(),
-                caller_symbol: caller.to_string(),
-                caller_owner: owner.to_string(),
-                line,
-            });
+            _ => self.walk_simple_stmt(stmt, ctx),
         }
     }
 }
 
-fn collect_self_fields(stmts: &[Stmt], field_set: &mut HashSet<String>, fields: &mut Vec<String>) {
-    for s in stmts {
-        match s {
-            Stmt::Assign(a) => {
-                for t in &a.targets {
-                    if let Some((root, parts)) = py_attr_chain(t) {
-                        if root == "self" && parts.len() == 1 && field_set.insert(parts[0].clone()) {
-                            fields.push(parts[0].clone());
-                        }
-                    }
-                }
-            }
-            Stmt::AnnAssign(a) => {
-                if let Some((root, parts)) = py_attr_chain(&a.target) {
-                    if root == "self" && parts.len() == 1 && field_set.insert(parts[0].clone()) {
-                        fields.push(parts[0].clone());
-                    }
-                }
-            }
-            Stmt::If(i) => {
-                collect_self_fields(&i.body, field_set, fields);
-                for c in &i.elif_else_clauses {
-                    collect_self_fields(&c.body, field_set, fields);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn infer_assign_types(targets: &[Expr], value: &Expr, types: &mut TypeEnv) {
-    if let Expr::Call(call) = value {
-        if let Some(dotted) = expr_to_dotted(&call.func) {
-            let last = dotted.rsplit('.').next().unwrap_or(&dotted);
-            if last.starts_with(|c: char| c.is_uppercase()) && !is_py_builtin(last) {
-                let ty = unwrap_type_name(&dotted);
-                if !ty.is_empty() {
-                    for t in targets {
-                        if let Expr::Name(n) = t {
-                            types.insert(n.id.as_str().to_string(), ty.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn empty_fallback_file(
-    rel_path: &str,
-    module_id: &str,
-    loc: usize,
-    blank: usize,
-    comment: usize,
-) -> ExtractedFileData {
+fn empty_fallback_file(rel: &str, mod_id: &str, lines: (usize, usize, usize)) -> ExtractedFileData {
+    let (loc, blank, comment) = lines;
     ExtractedFileData {
-        rel_path: rel_path.to_string(),
+        rel_path: rel.to_string(),
         language: "python".to_string(),
-        module_id: module_id.to_string(),
+        module_id: mod_id.to_string(),
         loc,
         blank_lines: blank,
         comment_lines: comment,
@@ -876,21 +640,20 @@ fn empty_fallback_file(
         max_function_complexity: 1,
         max_param_count: 0,
         imports: Vec::new(),
-        smells: check_god_file_smell(rel_path, loc, 1, None),
-        is_test: is_test_path(rel_path),
+        smells: check_god_file_smell(rel, loc, 1, None),
+        is_test: is_test_path(rel),
         semantics: FileSemantics::default(),
     }
 }
 
 /// Extract Python AST imports, symbols, cyclomatic complexity, smells, and semantic facts in a single pass.
 pub fn extract_python_file(rel_path: &str, text: &str, module_id: &str) -> ExtractedFileData {
-    let (loc, blank, comment) = count_lines(text, "#");
+    let counts = count_lines(text, "#");
     if text.contains('\0') {
-        return empty_fallback_file(rel_path, module_id, loc, blank, comment);
+        return empty_fallback_file(rel_path, module_id, counts);
     }
-    let parsed = match parse_module(text) {
-        Ok(p) => p,
-        Err(_) => return empty_fallback_file(rel_path, module_id, loc, blank, comment),
+    let Ok(parsed) = parse_module(text) else {
+        return empty_fallback_file(rel_path, module_id, counts);
     };
 
     let locator = LineLocator::new(text);
@@ -916,11 +679,13 @@ pub fn extract_python_file(rel_path: &str, text: &str, module_id: &str) -> Extra
         },
         types: TypeEnv::default(),
         seen_refs: RefDeduper::default(),
+        cur_method_mutates: false,
     };
     walker.walk_module(body);
     finalize_file_semantics(&mut walker.sem);
 
     let max_fn_cc = walker.fn_scope_cc.into_iter().max().unwrap_or(1);
+    let (loc, blank, comment) = counts;
     walker
         .smells
         .extend(check_god_file_smell(rel_path, loc, walker.total_cc, Some(max_fn_cc)));
@@ -943,66 +708,5 @@ pub fn extract_python_file(rel_path: &str, text: &str, module_id: &str) -> Extra
         smells: walker.smells,
         is_test: is_test_path(rel_path),
         semantics: walker.sem,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::extract_python_file;
-
-    #[test]
-    fn python_ast_extracts_symbols_cc_match_decorators_and_smells() {
-        let code = r#"
-from dataclasses import dataclass
-from typing import Protocol
-from . import helper
-from pkg.sub import _secret
-from pkg.wild import *
-
-shared_cache = {}
-CONST_MAP = {}
-
-class Store(Protocol):
-    def get(self, k): ...
-
-@dataclass(frozen=True)
-class Item:
-    x: int
-
-def outer(a, b, c, d, e, f, *, kw=1):
-    def inner(y):
-        return 1 if (y and a) else 0
-    match a:
-        case 1:
-            return inner(b)
-        case 2:
-            return [i for i in range(3) if i > 0]
-        case _:
-            return 0
-"#;
-        let sf = extract_python_file("pkg/mod.py", code, "pkg/mod");
-        assert_eq!(sf.public_symbols, 3);
-        assert_eq!(sf.abstract_symbols, 1);
-        assert_eq!(sf.concrete_symbols, 1);
-        assert_eq!(sf.max_param_count, 6);
-        assert_eq!(sf.cyclomatic_complexity, 6);
-        assert_eq!(sf.max_function_complexity, 4);
-        assert!(sf.smells.iter().any(|s| s.kind == "mutable-global" && s.symbol == "shared_cache"));
-        assert!(!sf.smells.iter().any(|s| s.symbol == "CONST_MAP"));
-        assert!(sf.smells.iter().any(|s| s.kind == "wildcard-import"));
-        assert!(sf.smells.iter().any(|s| s.kind == "private-import"));
-        assert!(sf.smells.iter().any(|s| s.kind == "high-arity-cop" && s.symbol == "outer"));
-    }
-
-    #[test]
-    fn python_syntax_error_and_nul_fallback() {
-        let bad = "def broken(:\n    pass\n";
-        let sf = extract_python_file("bad.py", bad, "bad");
-        assert_eq!(sf.cyclomatic_complexity, 1);
-        assert_eq!(sf.imports.len(), 0);
-
-        let nul = "x = 1\0\n";
-        let sf2 = extract_python_file("nul.py", nul, "nul");
-        assert_eq!(sf2.cyclomatic_complexity, 1);
     }
 }

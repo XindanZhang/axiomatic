@@ -1,4 +1,4 @@
-//! Pure Python AST syntax helpers (annotations, decorators, class flags, pass-through, line lookup; Layer 1).
+//! Pure Python AST syntax helpers (annotations, decorators, pass-through, header branches, line lookup; Layer 1).
 
 use std::collections::HashSet;
 
@@ -7,7 +7,7 @@ use ruff_python_ast::{
     self as ast, Comprehension, Expr, ParameterWithDefault, Stmt, StmtClassDef, StmtFunctionDef,
 };
 
-use crate::ast_helpers::unwrap_type_name;
+use crate::ast_helpers::{unwrap_type_name, TypeEnv, CALL_TYPE_PREFIX};
 use crate::line_scan::LineLocator;
 
 /// Return true if `name` is a Python dunder (`__init__`, `__all__`).
@@ -170,7 +170,8 @@ impl<'a> Visitor<'a> for ExprBranchCounter {
     }
 }
 
-fn has_decorator(f: &StmtFunctionDef, target: &str) -> bool {
+/// Return true if a Python function/method carries decorator `target`.
+pub fn has_py_decorator(f: &StmtFunctionDef, target: &str) -> bool {
     for dec in &f.decorator_list {
         match &dec.expression {
             Expr::Name(n) if n.id.as_str() == target => return true,
@@ -188,102 +189,113 @@ fn has_decorator(f: &StmtFunctionDef, target: &str) -> bool {
 
 /// Return true if a Python function/method carries property/abstract/overload decorators.
 pub fn is_exempt_py_decorator(f: &StmtFunctionDef) -> bool {
-    has_decorator(f, "property")
-        || has_decorator(f, "abstractmethod")
-        || has_decorator(f, "overload")
-        || has_decorator(f, "setter")
-        || has_decorator(f, "deleter")
+    has_py_decorator(f, "property")
+        || has_py_decorator(f, "abstractmethod")
+        || has_py_decorator(f, "overload")
+        || has_py_decorator(f, "setter")
+        || has_py_decorator(f, "deleter")
 }
 
-/// Classification flags extracted from a Python class definition.
-pub struct PyClassFlags {
-    pub is_dc: bool,
-    pub is_frozen_dc: bool,
-    pub is_abstract: bool,
-    pub is_abstract_metric: bool,
-    pub is_dto_base: bool,
-    pub bases: Vec<String>,
+/// Return true if a Python method body is an abstract stub (`pass`, `...`, or `raise NotImplementedError`).
+pub fn py_method_is_stub(f: &StmtFunctionDef) -> bool {
+    let mut stmts: &[Stmt] = &f.body;
+    if let Some(Stmt::Expr(e)) = stmts.first() {
+        if matches!(e.value.as_ref(), Expr::StringLiteral(_)) {
+            stmts = &stmts[1..];
+        }
+    }
+    if stmts.is_empty() {
+        return true;
+    }
+    if stmts.len() == 1 {
+        return match &stmts[0] {
+            Stmt::Pass(_) | Stmt::Raise(_) => true,
+            Stmt::Expr(e) => matches!(e.value.as_ref(), Expr::EllipsisLiteral(_)),
+            _ => false,
+        };
+    }
+    false
 }
 
-/// Classify a Python class's dataclass, abstract, DTO-base flags, and base type names.
-pub fn classify_py_class(cls: &StmtClassDef) -> PyClassFlags {
-    let mut is_dc = false;
-    let mut is_frozen = false;
+/// Count cyclomatic branches in function decorators, parameters, return annotation, and type params.
+pub fn count_fn_header_branches(f: &StmtFunctionDef) -> usize {
+    let mut c = ExprBranchCounter { count: 0 };
+    for dec in &f.decorator_list {
+        c.visit_expr(&dec.expression);
+    }
+    ast::visitor::walk_parameters(&mut c, &f.parameters);
+    if let Some(ret) = &f.returns {
+        c.visit_expr(ret);
+    }
+    if let Some(tp) = &f.type_params {
+        ast::visitor::walk_type_params(&mut c, tp);
+    }
+    c.count
+}
+
+/// Count cyclomatic branches in class decorators, base arguments, and type params.
+pub fn count_cls_header_branches(cls: &StmtClassDef) -> usize {
+    let mut c = ExprBranchCounter { count: 0 };
     for dec in &cls.decorator_list {
-        match &dec.expression {
-            Expr::Name(n) if n.id.as_str() == "dataclass" => is_dc = true,
-            Expr::Attribute(a) if a.attr.as_str() == "dataclass" => is_dc = true,
-            Expr::Call(call) => {
-                let matched = match call.func.as_ref() {
-                    Expr::Name(n) => n.id.as_str() == "dataclass",
-                    Expr::Attribute(a) => a.attr.as_str() == "dataclass",
-                    _ => false,
-                };
-                if matched {
-                    is_dc = true;
-                    for kw in &call.arguments.keywords {
-                        if kw.arg.as_ref().is_some_and(|a| a.as_str() == "frozen") {
-                            if let Expr::BooleanLiteral(b) = &kw.value {
-                                is_frozen = b.value;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+        c.visit_expr(&dec.expression);
     }
-    let mut is_abs = false;
-    let mut is_abs_metric = false;
-    let mut is_dto_b = false;
-    let mut bases = Vec::new();
     if let Some(args) = &cls.arguments {
-        for base in &args.args {
-            let bname = annotation_type_name(base);
-            let short = bname.rsplit('.').next().unwrap_or(&bname);
-            if matches!(short, "ABC" | "ABCMeta" | "Protocol" | "Generic" | "Interface") {
-                is_abs = true;
-                is_abs_metric = true;
-            }
-            if matches!(short, "TypedDict" | "NamedTuple") {
-                is_abs_metric = true;
-                is_dto_b = true;
-            } else if matches!(
-                short,
-                "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag" | "Exception" | "BaseException"
-            ) {
-                is_dto_b = true;
-            }
-            if !bname.is_empty() {
-                bases.push(bname);
-            }
-        }
-        for kw in &args.keywords {
-            if kw.arg.as_ref().is_some_and(|id| id.as_str() == "metaclass") {
-                let mname = annotation_type_name(&kw.value);
-                let short = mname.rsplit('.').next().unwrap_or(&mname);
-                if matches!(short, "ABC" | "ABCMeta" | "Protocol" | "Generic" | "Interface") {
-                    is_abs = true;
-                    is_abs_metric = true;
-                }
-            }
+        ast::visitor::walk_arguments(&mut c, args);
+    }
+    if let Some(tp) = &cls.type_params {
+        ast::visitor::walk_type_params(&mut c, tp);
+    }
+    c.count
+}
+
+/// Infer concrete constructor type or `@call:<target>` sentinel from a Python RHS expression.
+pub fn infer_py_value_type(
+    value: &Expr,
+    owner: &str,
+    types: &TypeEnv,
+    allow_call_sentinel: bool,
+) -> Option<String> {
+    let inner = match value {
+        Expr::Await(a) => a.value.as_ref(),
+        other => other,
+    };
+    let Expr::Call(call) = inner else {
+        return None;
+    };
+    let dotted = expr_to_dotted(&call.func)?;
+    let last = dotted.rsplit('.').next().unwrap_or(&dotted);
+    if is_py_builtin(last) {
+        return None;
+    }
+    if last.starts_with(|c: char| c.is_uppercase()) {
+        let ty = unwrap_type_name(&dotted);
+        return if ty.is_empty() { None } else { Some(ty) };
+    }
+    if !allow_call_sentinel {
+        return None;
+    }
+    if let Some((root, parts)) = py_attr_chain(&call.func) {
+        if parts.len() == 1 {
+            let qual = if matches!(root.as_str(), "self" | "cls") && !owner.is_empty() {
+                owner
+            } else {
+                types.get_concrete(&root).unwrap_or(&root)
+            };
+            return Some(format!("{CALL_TYPE_PREFIX}{qual}.{}", parts[0]));
         }
     }
-    for stmt in &cls.body {
-        if let Stmt::FunctionDef(f) = stmt {
-            if has_decorator(f, "abstractmethod") {
-                is_abs = true;
-                is_abs_metric = true;
-            }
+    Some(format!("{CALL_TYPE_PREFIX}{dotted}"))
+}
+
+/// Infer local variable type from constructor or single-hop function/method call RHS.
+pub fn infer_py_assign_types(targets: &[Expr], value: &Expr, owner: &str, types: &mut TypeEnv) {
+    let Some(ty) = infer_py_value_type(value, owner, types, true) else {
+        return;
+    };
+    for t in targets {
+        if let Expr::Name(n) = t {
+            types.insert(n.id.as_str().to_string(), ty.clone());
         }
-    }
-    PyClassFlags {
-        is_dc,
-        is_frozen_dc: is_frozen,
-        is_abstract: is_abs,
-        is_abstract_metric: is_abs_metric,
-        is_dto_base: is_dto_b,
-        bases,
     }
 }
 
@@ -310,30 +322,6 @@ pub fn collect_dunder_all(body: &[Stmt]) -> HashSet<String> {
         }
     }
     out
-}
-
-/// Collect field names declared in `__slots__ = (...)`.
-pub fn collect_slots_fields(a: &ast::StmtAssign, field_set: &mut HashSet<String>, fields: &mut Vec<String>) {
-    if !a
-        .targets
-        .iter()
-        .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == "__slots__"))
-    {
-        return;
-    }
-    let elts: &[Expr] = match a.value.as_ref() {
-        Expr::Tuple(t) => &t.elts,
-        Expr::List(l) => &l.elts,
-        _ => &[],
-    };
-    for e in elts {
-        if let Expr::StringLiteral(s) = e {
-            let fnm = s.value.to_str().to_string();
-            if field_set.insert(fnm.clone()) {
-                fields.push(fnm);
-            }
-        }
-    }
 }
 
 /// Extract `(param_name, unwrapped_type)` pairs and detect trivial 1:1 Python pass-through wrappers.

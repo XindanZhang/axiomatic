@@ -69,8 +69,150 @@ pub fn extract_go_params(plist: Node<'_>, src: &[u8]) -> Vec<(String, String)> {
     params
 }
 
-/// Infer a Go expression's concrete type from composite literals (`&Queue{}`) or `NewQueue(...)`.
-pub fn infer_go_expr_type(expr: Node<'_>, src: &[u8]) -> Option<String> {
+/// Extract declared return type from a Go function or method (`(*Queue, error)` -> `"Queue"`).
+pub fn extract_go_return_type(fn_node: Node<'_>, src: &[u8]) -> String {
+    let Some(res) = fn_node.child_by_field_name("result") else {
+        return String::new();
+    };
+    if res.kind() == "parameter_list" {
+        for (_, ty) in extract_go_params(res, src) {
+            if !ty.is_empty() {
+                return ty;
+            }
+        }
+        String::new()
+    } else {
+        unwrap_type_name(node_text(res, src))
+    }
+}
+
+/// Return true if a Go method receiver parameter list uses a pointer receiver (`(p *Type)`).
+pub fn is_go_pointer_receiver(recv: Node<'_>, src: &[u8]) -> bool {
+    let mut cur = recv.walk();
+    for ch in recv.named_children(&mut cur) {
+        if ch.kind() == "parameter_declaration" {
+            if let Some(ty) = ch.child_by_field_name("type") {
+                if ty.kind() == "pointer_type" || node_text(ty, src).trim_start().starts_with('*') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn assignment_mutates_recv(node: Node<'_>, src: &[u8], recv_var: &str) -> bool {
+    let Some(left) = node.child_by_field_name("left") else {
+        return false;
+    };
+    let mut c = left.walk();
+    for target in left.named_children(&mut c) {
+        if let Some((root, parts)) = go_selector_chain(target, src) {
+            if root == recv_var && !parts.is_empty() {
+                return true;
+            }
+        }
+        if target.kind() == "unary_expression"
+            && node_text(target, src).trim_start().starts_with('*')
+            && target
+                .child_by_field_name("operand")
+                .is_some_and(|op| node_text(op, src).trim() == recv_var)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn call_mutates_recv(node: Node<'_>, src: &[u8], recv_var: &str) -> bool {
+    let Some(func) = node.child_by_field_name("function") else {
+        return false;
+    };
+    if func.kind() == "identifier" && node_text(func, src) == "delete" {
+        return node
+            .child_by_field_name("arguments")
+            .and_then(|a| a.named_child(0))
+            .and_then(|first| go_selector_chain(first, src))
+            .is_some_and(|(root, _)| root == recv_var);
+    }
+    if let Some((root, parts)) = go_selector_chain(func, src) {
+        if root == recv_var && parts.len() >= 2 {
+            let m = parts.last().map(String::as_str).unwrap_or("");
+            return crate::ast_helpers::is_mutating_method("go", m);
+        }
+    }
+    false
+}
+
+/// Return true if a Go pointer-receiver method writes/mutates receiver fields or calls mutating ops on them.
+pub fn go_method_mutates_recv(body: Node<'_>, src: &[u8], recv_var: &str) -> bool {
+    if recv_var.is_empty() {
+        return false;
+    }
+    let mut stack = vec![body];
+    let mut steps = 0usize;
+    while let Some(n) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            break;
+        }
+        let hit = match n.kind() {
+            "assignment_statement" => assignment_mutates_recv(n, src, recv_var),
+            "inc_statement" | "dec_statement" => n
+                .named_child(0)
+                .and_then(|t| go_selector_chain(t, src))
+                .is_some_and(|(root, parts)| root == recv_var && !parts.is_empty()),
+            "call_expression" => call_mutates_recv(n, src, recv_var),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+        let mut cur = n.walk();
+        for ch in n.named_children(&mut cur) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+/// Collect `(path, alias, line)` tuples from a Go `import_declaration` AST node.
+pub fn collect_go_import_specs(node: Node<'_>, src: &[u8]) -> Vec<(String, String, usize)> {
+    let mut out = Vec::new();
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "import_spec" {
+            let path = cur
+                .child_by_field_name("path")
+                .map(|p| strip_go_quotes(node_text(p, src)).to_string())
+                .unwrap_or_default();
+            if path.is_empty() {
+                continue;
+            }
+            let alias = cur
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src).trim().to_string())
+                .unwrap_or_default();
+            out.push((path, alias, cur.start_position().row + 1));
+            continue;
+        }
+        let mut c = cur.walk();
+        let children: Vec<_> = cur.named_children(&mut c).collect();
+        for ch in children.into_iter().rev() {
+            stack.push(ch);
+        }
+    }
+    out
+}
+
+/// Infer a Go expression's concrete type from composite literals (`&Queue{}`) or `@call:<target>` sentinel.
+pub fn infer_go_expr_type(
+    expr: Node<'_>,
+    src: &[u8],
+    types: &crate::ast_helpers::TypeEnv,
+    owner: &str,
+    recv_var: &str,
+) -> Option<String> {
     let cur = if expr.kind() == "unary_expression" {
         expr.child_by_field_name("operand")?
     } else {
@@ -83,20 +225,29 @@ pub fn infer_go_expr_type(expr: Node<'_>, src: &[u8]) -> Option<String> {
         }
         "call_expression" => {
             let func = cur.child_by_field_name("function")?;
-            let txt = node_text(func, src).trim();
-            let (qual, name) = match txt.rsplit_once('.') {
-                Some((q, c)) => (q, c),
-                None => ("", txt),
-            };
-            let stem = name.strip_prefix("New")?;
-            if stem.starts_with(|c: char| c.is_uppercase()) {
-                if qual.is_empty() {
-                    Some(stem.to_string())
-                } else {
-                    Some(format!("{qual}.{stem}"))
+            match func.kind() {
+                "identifier" => {
+                    let nm = node_text(func, src).trim();
+                    if nm.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{}{nm}", crate::ast_helpers::CALL_TYPE_PREFIX))
+                    }
                 }
-            } else {
-                None
+                "selector_expression" => {
+                    let (root, parts) = go_selector_chain(func, src)?;
+                    if parts.len() == 1 {
+                        let qual = if !recv_var.is_empty() && root == recv_var && !owner.is_empty() {
+                            owner
+                        } else {
+                            types.get_concrete(&root).unwrap_or(&root)
+                        };
+                        Some(format!("{}{qual}.{}", crate::ast_helpers::CALL_TYPE_PREFIX, parts[0]))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             }
         }
         _ => None,

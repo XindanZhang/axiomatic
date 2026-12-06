@@ -312,6 +312,52 @@ impl SemanticIndex {
         (has_explicit, None)
     }
 
+    fn resolve_bare_in_file(
+        &self,
+        source_files: &[ExtractedFileData],
+        src_fi: usize,
+        name: &str,
+    ) -> Option<(usize, usize)> {
+        if let Some(&si) = self.top_sym_by_file[src_fi].get(name) {
+            return Some((src_fi, si));
+        }
+        let (has_explicit, hit) = self.resolve_explicit_bare_binding(source_files, src_fi, name);
+        if hit.is_some() {
+            return hit;
+        }
+        if has_explicit {
+            return None;
+        }
+        for ib in &source_files[src_fi].semantics.import_bindings {
+            if ib.is_wildcard {
+                if let Some(targets) = self.resolved_imports[src_fi].get(&ib.raw_target) {
+                    for &tfi in targets {
+                        if let Some(h) = self.resolve_exported_symbol(source_files, tfi, name, 0) {
+                            return Some(h);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.go_pkg_syms.is_empty() {
+            if let Some(pkg_k) = go_pkg_key(&source_files[src_fi]) {
+                if let Some(&tfi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(name)) {
+                    if let Some(&si) = self.top_sym_by_file[tfi].get(name) {
+                        return Some((tfi, si));
+                    }
+                }
+            }
+        }
+        for targets in self.resolved_imports[src_fi].values() {
+            for &tfi in targets {
+                if let Some(h) = self.resolve_exported_symbol(source_files, tfi, name, 0) {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+
     /// Resolve a type reference (`TaskQueue`, `store.Queue`, `queue::Queue`) visible in `src_fi`.
     pub fn resolve_type_in_file(
         &self,
@@ -332,47 +378,121 @@ impl SemanticIndex {
         if !qual.is_empty() {
             return self.resolve_qualified_type(source_files, src_fi, qual, base_name);
         }
-        if let Some(&si) = self.top_sym_by_file[src_fi].get(base_name) {
-            return Some((src_fi, si));
-        }
-        let (has_explicit, hit) = self.resolve_explicit_bare_binding(source_files, src_fi, base_name);
-        if hit.is_some() {
-            return hit;
-        }
-        if has_explicit {
-            return None;
-        }
-        for ib in &source_files[src_fi].semantics.import_bindings {
-            if ib.is_wildcard {
-                if let Some(targets) = self.resolved_imports[src_fi].get(&ib.raw_target) {
-                    for &tfi in targets {
-                        if let Some(h) = self.resolve_exported_symbol(source_files, tfi, base_name, 0) {
-                            return Some(h);
-                        }
-                    }
-                }
-            }
-        }
-        if !self.go_pkg_syms.is_empty() {
-            if let Some(pkg_k) = go_pkg_key(&source_files[src_fi]) {
-                if let Some(&tfi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(base_name)) {
-                    if let Some(&si) = self.top_sym_by_file[tfi].get(base_name) {
-                        return Some((tfi, si));
-                    }
-                }
-            }
-        }
-        for targets in self.resolved_imports[src_fi].values() {
-            for &tfi in targets {
-                if let Some(h) = self.resolve_exported_symbol(source_files, tfi, base_name, 0) {
-                    return Some(h);
-                }
-            }
+        if let Some(hit) = self.resolve_bare_in_file(source_files, src_fi, base_name) {
+            return Some(hit);
         }
         let fam = lang_family(&source_files[src_fi].language);
         if let Some(Some((ofi, osi))) = self.unique_stateful_type.get(fam).and_then(|m| m.get(base_name)) {
             if self.is_import_reachable(source_files, src_fi, *ofi) {
                 return Some((*ofi, *osi));
+            }
+        }
+        None
+    }
+
+    /// Resolve a member method `owner_name.member` defined on `owner_fi` (or same Go package).
+    pub fn resolve_member_symbol(
+        &self,
+        source_files: &[ExtractedFileData],
+        owner_fi: usize,
+        owner_name: &str,
+        member: &str,
+    ) -> Option<(usize, usize)> {
+        if self.member_sym_by_file[owner_fi].is_empty() && self.go_pkg_members.is_empty() {
+            return None;
+        }
+        let key = format!("{owner_name}.{member}");
+        if let Some(&si) = self.member_sym_by_file[owner_fi].get(&key) {
+            return Some((owner_fi, si));
+        }
+        if !self.go_pkg_members.is_empty() {
+            if let Some(pkg_k) = go_pkg_key(&source_files[owner_fi]) {
+                if let Some(&sib_fi) = self.go_pkg_members.get(&pkg_k).and_then(|m| m.get(&key)) {
+                    if let Some(&si) = self.member_sym_by_file[sib_fi].get(&key) {
+                        return Some((sib_fi, si));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_callee_symbol(
+        &self,
+        source_files: &[ExtractedFileData],
+        src_fi: usize,
+        qual: &str,
+        callee: &str,
+    ) -> Option<(usize, usize)> {
+        if qual.is_empty() {
+            return self.resolve_bare_in_file(source_files, src_fi, callee);
+        }
+        if let Some((tfi, tsi)) = self.resolve_type_in_file(source_files, src_fi, qual) {
+            let tname = &source_files[tfi].semantics.symbols[tsi].name;
+            if let Some(mhit) = self.resolve_member_symbol(source_files, tfi, tname, callee) {
+                return Some(mhit);
+            }
+        }
+        if let Some(hit) = self.resolve_qualified_type(source_files, src_fi, qual, callee) {
+            return Some(hit);
+        }
+        if source_files[src_fi].language == "rust" {
+            let suffix = format!("::{qual}");
+            for (raw_t, targets) in &self.resolved_imports[src_fi] {
+                if raw_t == qual || raw_t.ends_with(&suffix) || raw_t.starts_with(qual) {
+                    for &tfi in targets {
+                        if let Some(hit) = self.resolve_exported_symbol(source_files, tfi, callee, 0) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a call-assigned local's receiver type in one hop (`q = get_queue()`, `svc.getQueue()`).
+    pub fn resolve_call_return_type(
+        &self,
+        source_files: &[ExtractedFileData],
+        src_fi: usize,
+        call_expr: &str,
+    ) -> Option<(usize, usize)> {
+        let expr = call_expr.strip_prefix(crate::ast_helpers::CALL_TYPE_PREFIX).unwrap_or(call_expr);
+        if expr.is_empty() {
+            return None;
+        }
+        let (qual, callee) = if let Some((q, c)) = expr.rsplit_once("::") {
+            (q, c)
+        } else if let Some((q, c)) = expr.rsplit_once('.') {
+            (q, c)
+        } else {
+            ("", expr)
+        };
+        if let Some((callee_fi, callee_si)) = self.resolve_callee_symbol(source_files, src_fi, qual, callee) {
+            let ret = &source_files[callee_fi].semantics.symbols[callee_si].return_type;
+            if !ret.is_empty() {
+                if let Some(hit) = self.resolve_type_in_file(source_files, callee_fi, ret) {
+                    return Some(hit);
+                }
+            }
+        }
+        // Fallback for unannotated Rust constructors (`Type::new()`) and Go `NewType()` conventions.
+        if !qual.is_empty() && matches!(callee, "new" | "default" | "with_capacity" | "from") {
+            if let Some(hit) = self.resolve_type_in_file(source_files, src_fi, qual) {
+                return Some(hit);
+            }
+        }
+        if source_files[src_fi].language == "go" {
+            if let Some(stem) = callee.strip_prefix("New") {
+                if stem.starts_with(|c: char| c.is_uppercase()) {
+                    let cand = if qual.is_empty() {
+                        stem.to_string()
+                    } else {
+                        format!("{qual}.{stem}")
+                    };
+                    return self.resolve_type_in_file(source_files, src_fi, &cand);
+                }
             }
         }
         None

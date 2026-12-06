@@ -20,6 +20,7 @@ pub mod extract_go;
 pub mod extract_go_syntax;
 pub mod extract_polyglot;
 pub mod extract_python;
+pub mod extract_python_decls;
 pub mod extract_python_syntax;
 pub mod extract_rust;
 pub mod extract_rust_syntax;

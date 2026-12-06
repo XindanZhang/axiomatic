@@ -5,12 +5,12 @@ use std::collections::HashSet;
 use tree_sitter::Node;
 
 use crate::ast_helpers::{
-    finalize_file_semantics, is_mutating_method, is_readonly_method, node_text, parse_tree,
-    unwrap_type_name, RefDeduper, TreeLang, TypeEnv,
+    finalize_file_semantics, node_text, parse_tree, unwrap_type_name, unwrap_type_name_with_self,
+    RefDeduper, TreeLang, TypeEnv,
 };
 use crate::extract_rust_syntax::{
-    check_rust_pass_through, expand_rust_use, extract_rust_params, is_rust_pub, parse_rust_attrs,
-    rust_field_chain, RustAttrFlags,
+    check_rust_pass_through, expand_rust_use, extract_rust_params, infer_rust_rhs_type, is_rust_pub,
+    parse_rust_attrs, rust_body_has_interior_mut, rust_field_chain, RustAttrFlags, RustSelfKind,
 };
 use crate::extract_types::{
     check_god_file_smell, is_test_path, CodeSmellData, ExtractedFileData, RawImportData,
@@ -130,7 +130,7 @@ impl<'a> RustExtractor<'a> {
                 continue;
             }
             if ch.kind() == "let_declaration" {
-                self.collect_let_type(ch);
+                self.collect_let_type(ch, env.owner);
             }
             let child_env = RsWalkEnv {
                 depth: env.depth + 1,
@@ -233,15 +233,23 @@ impl<'a> RustExtractor<'a> {
         self.conc_s += 1;
         let name = node.child_by_field_name("name").map(|n| self.text(n).to_string()).unwrap_or_default();
         let mut fields = Vec::new();
+        let mut field_types = Vec::new();
         if let Some(body) = node.child_by_field_name("body") {
             let mut cur = body.walk();
             for ch in body.named_children(&mut cur) {
                 if ch.kind() == "field_declaration" {
-                    if let Some(fnm) = ch.child_by_field_name("name") {
-                        fields.push(self.text(fnm).to_string());
+                    let fname = ch.child_by_field_name("name").map(|n| self.text(n).to_string());
+                    if let Some(ref fnm) = fname {
+                        fields.push(fnm.clone());
                     }
                     if let Some(fty) = ch.child_by_field_name("type") {
                         self.collect_type_refs(fty, &name, env.depth + 1);
+                        if let Some(fnm) = fname {
+                            let ty = unwrap_type_name(self.text(fty));
+                            if !ty.is_empty() {
+                                field_types.push((fnm, ty));
+                            }
+                        }
                     }
                 }
             }
@@ -253,6 +261,7 @@ impl<'a> RustExtractor<'a> {
                 is_public: is_pub,
                 is_dto: true,
                 fields,
+                field_types,
                 line: self.line_of(node),
                 complexity: 1,
                 body_lines: node.end_position().row.saturating_sub(node.start_position().row) + 1,
@@ -349,7 +358,8 @@ impl<'a> RustExtractor<'a> {
             .child_by_field_name("name")
             .map(|n| self.text(n).to_string())
             .unwrap_or_else(|| "<anon>".to_string());
-        let (params, has_self) = extract_rust_params(node, self.src);
+        let (params, self_kind) = extract_rust_params(node, self.src);
+        let has_self = self_kind != RustSelfKind::None;
         if in_impl && !env.in_trait_impl && has_self {
             self.stateful_types.insert(env.owner.to_string());
         }
@@ -386,10 +396,15 @@ impl<'a> RustExtractor<'a> {
                 self.record_ref(&full_caller, q, c, "type_ref", line);
             }
         }
-        if let Some(ret) = node.child_by_field_name("return_type") {
-            self.collect_type_refs(ret, &full_caller, env.depth + 1);
-        }
-        if let Some(body) = node.child_by_field_name("body") {
+        let return_type = node
+            .child_by_field_name("return_type")
+            .map(|ret| {
+                self.collect_type_refs(ret, &full_caller, env.depth + 1);
+                unwrap_type_name_with_self(self.text(ret), env.owner)
+            })
+            .unwrap_or_default();
+        let body_node = node.child_by_field_name("body");
+        if let Some(body) = body_node {
             let body_env = RsWalkEnv {
                 scope: new_scope,
                 caller: &full_caller,
@@ -412,6 +427,17 @@ impl<'a> RustExtractor<'a> {
         } else {
             None
         };
+        let mutates_self = if in_impl && has_self {
+            match self_kind {
+                RustSelfKind::Mutable => Some(true),
+                RustSelfKind::SharedRef | RustSelfKind::Owned => {
+                    body_node.map(|b| rust_body_has_interior_mut(b, self.src))
+                }
+                RustSelfKind::None => None,
+            }
+        } else {
+            None
+        };
         self.sem.symbols.push(SymbolDef {
             name: fn_name,
             kind: if in_impl { "method" } else { "fn" }.to_string(),
@@ -419,6 +445,8 @@ impl<'a> RustExtractor<'a> {
             is_public: is_pub && !env.in_trait_impl,
             is_pass_through: pt.is_some(),
             delegate_target: pt.unwrap_or_default(),
+            return_type,
+            mutates_self,
             param_count: pcount,
             line,
             complexity: own_cc,
@@ -455,7 +483,7 @@ impl<'a> RustExtractor<'a> {
         }
     }
 
-    fn collect_let_type(&mut self, node: Node<'_>) {
+    fn collect_let_type(&mut self, node: Node<'_>, owner: &str) {
         let Some(pat) = node.child_by_field_name("pattern") else {
             return;
         };
@@ -472,25 +500,8 @@ impl<'a> RustExtractor<'a> {
             }
         }
         if let Some(val) = node.child_by_field_name("value") {
-            if val.kind() == "struct_expression" {
-                if let Some(nm) = val.child_by_field_name("name") {
-                    let t = unwrap_type_name(self.text(nm));
-                    if !t.is_empty() {
-                        self.types.insert(var.to_string(), t);
-                    }
-                }
-            } else if val.kind() == "call_expression" {
-                if let Some(func) = val.child_by_field_name("function") {
-                    if func.kind() == "scoped_identifier" {
-                        let ftxt = self.text(func);
-                        if let Some((prefix, _)) = ftxt.rsplit_once("::") {
-                            let t = unwrap_type_name(prefix);
-                            if t.rsplit("::").next().is_some_and(|s| s.starts_with(|c: char| c.is_uppercase())) {
-                                self.types.insert(var.to_string(), t);
-                            }
-                        }
-                    }
-                }
+            if let Some(t) = infer_rust_rhs_type(val, self.src, owner, &self.types) {
+                self.types.insert(var.to_string(), t);
             }
         }
     }
@@ -588,26 +599,16 @@ impl<'a> RustExtractor<'a> {
                         self.record_ref(env.caller, &qual, &parts[0], "call", line);
                     } else if parts.len() >= 2 && root != "self" {
                         if let Some(rty) = self.types.get(&root) {
-                            let method = parts.last().map(String::as_str).unwrap_or("");
-                            let ak = if is_mutating_method("rust", method) {
-                                Some("mutate_call")
-                            } else if parts.len() >= 3 && !is_readonly_method(method) {
-                                Some("deep_chain")
-                            } else {
-                                None
-                            };
-                            if let Some(kind) = ak {
-                                self.sem.field_accesses.push(FieldAccessSite {
-                                    receiver: root,
-                                    receiver_type: rty.to_string(),
-                                    field: parts[0].clone(),
-                                    chain: parts.join("."),
-                                    access_kind: kind.to_string(),
-                                    caller_symbol: env.caller.to_string(),
-                                    caller_owner: env.owner.to_string(),
-                                    line,
-                                });
-                            }
+                            self.sem.field_accesses.push(FieldAccessSite {
+                                receiver: root,
+                                receiver_type: rty.to_string(),
+                                field: parts[0].clone(),
+                                chain: parts.join("."),
+                                access_kind: "field_call".to_string(),
+                                caller_symbol: env.caller.to_string(),
+                                caller_owner: env.owner.to_string(),
+                                line,
+                            });
                         }
                     }
                 }

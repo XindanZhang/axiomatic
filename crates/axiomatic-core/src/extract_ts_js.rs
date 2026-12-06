@@ -3,11 +3,10 @@
 use tree_sitter::Node;
 
 use crate::ast_helpers::{
-    finalize_file_semantics, is_mutating_method, is_readonly_method, node_text, parse_tree,
-    unwrap_type_name, RefDeduper, TreeLang, TypeEnv,
+    finalize_file_semantics, node_text, parse_tree, unwrap_type_name, RefDeduper, TreeLang, TypeEnv,
 };
 use crate::extract_ts_decls::{collect_ts_top_level, TsTopLevelOut};
-use crate::extract_ts_syntax::{extract_param_info, member_chain, strip_quotes};
+use crate::extract_ts_syntax::{extract_param_info, infer_ts_rhs_type, member_chain, strip_quotes};
 use crate::extract_types::{
     check_god_file_smell, is_test_path, CodeSmellData, ExtractedFileData, RawImportData,
 };
@@ -103,7 +102,7 @@ impl<'a> TsBodyWalker<'a> {
                 let mark = self.types.mark();
                 let mut cur = node.walk();
                 for ch in node.named_children(&mut cur) {
-                    self.collect_var_types(ch);
+                    self.collect_var_types(ch, env.owner);
                     let stmt_caller = self.top_stmt_caller(ch, env.caller, env.owner);
                     let child_env = WalkEnv {
                         scope: env.scope,
@@ -226,7 +225,7 @@ impl<'a> TsBodyWalker<'a> {
         owner.to_string()
     }
 
-    fn collect_var_types(&mut self, stmt: Node<'_>) {
+    fn collect_var_types(&mut self, stmt: Node<'_>, owner: &str) {
         let decl = if stmt.kind() == "export_statement" {
             stmt.child_by_field_name("declaration").unwrap_or(stmt)
         } else {
@@ -251,12 +250,9 @@ impl<'a> TsBodyWalker<'a> {
                     continue;
                 }
             }
-            if let Some(val) = ch.child_by_field_name("value").filter(|v| v.kind() == "new_expression") {
-                if let Some(ctor) = val.child_by_field_name("constructor") {
-                    let t = unwrap_type_name(self.text(ctor));
-                    if !t.is_empty() {
-                        self.types.insert(var_name, t);
-                    }
+            if let Some(val) = ch.child_by_field_name("value") {
+                if let Some(t) = infer_ts_rhs_type(val, self.src, owner, &self.types) {
+                    self.types.insert(var_name, t);
                 }
             }
         }
@@ -361,26 +357,16 @@ impl<'a> TsBodyWalker<'a> {
                     self.record_ref(env.caller, &qual, &parts[0], "call", line);
                 } else if parts.len() >= 2 && root != "this" {
                     if let Some(rty) = self.types.get(&root) {
-                        let method = parts.last().map(String::as_str).unwrap_or("");
-                        let ak = if is_mutating_method("typescript", method) {
-                            Some("mutate_call")
-                        } else if parts.len() >= 3 && !is_readonly_method(method) {
-                            Some("deep_chain")
-                        } else {
-                            None
-                        };
-                        if let Some(kind) = ak {
-                            self.top.sem.field_accesses.push(FieldAccessSite {
-                                receiver: root,
-                                receiver_type: rty.to_string(),
-                                field: parts[0].clone(),
-                                chain: parts.join("."),
-                                access_kind: kind.to_string(),
-                                caller_symbol: env.caller.to_string(),
-                                caller_owner: env.owner.to_string(),
-                                line,
-                            });
-                        }
+                        self.top.sem.field_accesses.push(FieldAccessSite {
+                            receiver: root,
+                            receiver_type: rty.to_string(),
+                            field: parts[0].clone(),
+                            chain: parts.join("."),
+                            access_kind: "field_call".to_string(),
+                            caller_symbol: env.caller.to_string(),
+                            caller_owner: env.owner.to_string(),
+                            line,
+                        });
                     }
                 }
             }

@@ -5,11 +5,11 @@ use std::collections::HashSet;
 use tree_sitter::Node;
 
 use crate::ast_helpers::{
-    finalize_file_semantics, is_mutating_method, is_readonly_method, node_text, parse_tree,
-    unwrap_type_name, RefDeduper, TreeLang, TypeEnv,
+    finalize_file_semantics, node_text, parse_tree, unwrap_type_name, RefDeduper, TreeLang, TypeEnv,
 };
 use crate::extract_go_syntax::{
-    check_go_pass_through, extract_go_params, go_selector_chain, infer_go_expr_type, strip_go_quotes,
+    check_go_pass_through, collect_go_import_specs, extract_go_params, extract_go_return_type,
+    go_method_mutates_recv, go_selector_chain, infer_go_expr_type, is_go_pointer_receiver,
 };
 use crate::extract_types::{
     check_god_file_smell, is_test_path, CodeSmellData, ExtractedFileData, RawImportData,
@@ -124,63 +124,42 @@ impl<'a> GoExtractor<'a> {
     }
 
     fn extract_import_decl(&mut self, node: Node<'_>) {
-        let mut stack = vec![node];
-        while let Some(cur) = stack.pop() {
-            if cur.kind() == "import_spec" {
-                let path = cur
-                    .child_by_field_name("path")
-                    .map(|p| strip_go_quotes(self.text(p)).to_string())
-                    .unwrap_or_default();
-                if path.is_empty() {
-                    continue;
-                }
-                let alias = cur
-                    .child_by_field_name("name")
-                    .map(|n| self.text(n).trim().to_string())
-                    .unwrap_or_default();
-                let line = self.line_of(cur);
-                let is_wild = alias == ".";
-                self.imports.push(RawImportData {
+        for (path, alias, line) in collect_go_import_specs(node, self.src) {
+            let is_wild = alias == ".";
+            self.imports.push(RawImportData {
+                raw_target: path.clone(),
+                line,
+                kind: "import".to_string(),
+                is_wildcard: is_wild,
+                imported_names: Vec::new(),
+            });
+            if alias != "_" {
+                let local = if is_wild {
+                    "*".to_string()
+                } else if !alias.is_empty() {
+                    alias
+                } else {
+                    path.rsplit('/').next().unwrap_or(&path).to_string()
+                };
+                self.sem.import_bindings.push(ImportBinding {
                     raw_target: path.clone(),
-                    line,
-                    kind: "import".to_string(),
+                    orig_name: "*".to_string(),
+                    local_name: local,
+                    is_namespace: !is_wild,
+                    is_type_only: false,
                     is_wildcard: is_wild,
-                    imported_names: Vec::new(),
+                    line,
                 });
-                if alias != "_" {
-                    let local = if is_wild {
-                        "*".to_string()
-                    } else if !alias.is_empty() {
-                        alias
-                    } else {
-                        path.rsplit('/').next().unwrap_or(&path).to_string()
-                    };
-                    self.sem.import_bindings.push(ImportBinding {
-                        raw_target: path.clone(),
-                        orig_name: "*".to_string(),
-                        local_name: local,
-                        is_namespace: !is_wild,
-                        is_type_only: false,
-                        is_wildcard: is_wild,
-                        line,
-                    });
-                }
-                if is_wild {
-                    self.smells.push(CodeSmellData {
-                        kind: "wildcard-import".to_string(),
-                        file: self.rel_path.to_string(),
-                        line,
-                        symbol: path.clone(),
-                        detail: format!("Dot import `. \"{path}\"` leaks package namespace."),
-                        connascence_level: "static".to_string(),
-                    });
-                }
-                continue;
             }
-            let mut c = cur.walk();
-            let children: Vec<_> = cur.named_children(&mut c).collect();
-            for ch in children.into_iter().rev() {
-                stack.push(ch);
+            if is_wild {
+                self.smells.push(CodeSmellData {
+                    kind: "wildcard-import".to_string(),
+                    file: self.rel_path.to_string(),
+                    line,
+                    symbol: path.clone(),
+                    detail: format!("Dot import `. \"{path}\"` leaks package namespace."),
+                    connascence_level: "static".to_string(),
+                });
             }
         }
     }
@@ -218,8 +197,9 @@ impl<'a> GoExtractor<'a> {
                 "struct_type" => {
                     self.conc_s += 1;
                     let mut fields = Vec::new();
+                    let mut field_types = Vec::new();
                     if let Some(st) = ty_node {
-                        self.collect_struct_fields(st, &name, &mut fields);
+                        self.collect_struct_fields(st, &name, &mut fields, &mut field_types);
                     }
                     self.sem.symbols.push(SymbolDef {
                         name,
@@ -227,6 +207,7 @@ impl<'a> GoExtractor<'a> {
                         is_public: is_pub,
                         is_dto: true,
                         fields,
+                        field_types,
                         line,
                         complexity: 1,
                         body_lines: ch.end_position().row.saturating_sub(ch.start_position().row) + 1,
@@ -252,7 +233,13 @@ impl<'a> GoExtractor<'a> {
         }
     }
 
-    fn collect_struct_fields(&mut self, st: Node<'_>, owner: &str, fields: &mut Vec<String>) {
+    fn collect_struct_fields(
+        &mut self,
+        st: Node<'_>,
+        owner: &str,
+        fields: &mut Vec<String>,
+        field_types: &mut Vec<(String, String)>,
+    ) {
         let mut cur = st.walk();
         for ch in st.named_children(&mut cur) {
             if ch.kind() == "field_declaration_list" {
@@ -261,12 +248,21 @@ impl<'a> GoExtractor<'a> {
                     if fd.kind() != "field_declaration" {
                         continue;
                     }
+                    let mut fnames = Vec::new();
                     let mut ncur = fd.walk();
                     for nm in fd.children_by_field_name("name", &mut ncur) {
-                        fields.push(self.text(nm).to_string());
+                        let s = self.text(nm).to_string();
+                        fields.push(s.clone());
+                        fnames.push(s);
                     }
                     if let Some(fty) = fd.child_by_field_name("type") {
                         self.collect_go_type_refs(fty, owner, 0);
+                        let ty = unwrap_type_name(self.text(fty));
+                        if !ty.is_empty() {
+                            for fnm in fnames {
+                                field_types.push((fnm, ty.clone()));
+                            }
+                        }
                     }
                 }
             }
@@ -311,9 +307,11 @@ impl<'a> GoExtractor<'a> {
 
         let mut owner = String::new();
         let mut recv_var = String::new();
+        let mut is_ptr_recv = false;
         let mark = self.types.mark();
         if is_method {
             if let Some(recv) = node.child_by_field_name("receiver") {
+                is_ptr_recv = is_go_pointer_receiver(recv, self.src);
                 let rparams = extract_go_params(recv, self.src);
                 if let Some((rn, rt)) = rparams.into_iter().next() {
                     if !rt.is_empty() {
@@ -369,10 +367,12 @@ impl<'a> GoExtractor<'a> {
         if let Some(res) = node.child_by_field_name("result") {
             self.collect_go_type_refs(res, &full_caller, 0);
         }
+        let return_type = extract_go_return_type(node, self.src);
 
         let new_scope = self.fn_scope_cc.len() as i32;
         self.fn_scope_cc.push(1);
-        if let Some(body) = node.child_by_field_name("body") {
+        let body_node = node.child_by_field_name("body");
+        if let Some(body) = body_node {
             let env = GoWalkEnv {
                 scope: new_scope,
                 caller: &full_caller,
@@ -390,7 +390,7 @@ impl<'a> GoExtractor<'a> {
             && !matches!(name.as_str(), "main" | "init" | "String" | "Error")
             && !name.starts_with("New")
         {
-            node.child_by_field_name("body").and_then(|b| {
+            body_node.and_then(|b| {
                 check_go_pass_through(
                     b,
                     self.src,
@@ -401,6 +401,15 @@ impl<'a> GoExtractor<'a> {
         } else {
             None
         };
+        let mutates_self = if is_method {
+            if !is_ptr_recv {
+                Some(false)
+            } else {
+                body_node.map(|b| go_method_mutates_recv(b, self.src, &recv_var))
+            }
+        } else {
+            None
+        };
         self.sem.symbols.push(SymbolDef {
             name,
             kind: if is_method { "method" } else { "fn" }.to_string(),
@@ -408,6 +417,8 @@ impl<'a> GoExtractor<'a> {
             is_public: is_pub,
             is_pass_through: pt.is_some(),
             delegate_target: pt.unwrap_or_default(),
+            return_type,
+            mutates_self,
             param_count: pcount,
             line,
             complexity: own_cc,
@@ -449,7 +460,7 @@ impl<'a> GoExtractor<'a> {
         let mark = self.types.mark();
         let mut cur = block.walk();
         for ch in block.named_children(&mut cur) {
-            self.collect_local_go_types(ch);
+            self.collect_local_go_types(ch, env.owner, env.recv_var);
             let child_env = GoWalkEnv {
                 depth: env.depth + 1,
                 ..*env
@@ -459,7 +470,7 @@ impl<'a> GoExtractor<'a> {
         self.types.rollback(mark);
     }
 
-    fn collect_local_go_types(&mut self, stmt: Node<'_>) {
+    fn collect_local_go_types(&mut self, stmt: Node<'_>, owner: &str, recv_var: &str) {
         match stmt.kind() {
             "var_declaration" => {
                 let mut cur = stmt.walk();
@@ -468,9 +479,11 @@ impl<'a> GoExtractor<'a> {
                         let ty = ch
                             .child_by_field_name("type")
                             .map(|t| unwrap_type_name(self.text(t)))
+                            .filter(|t| !t.is_empty())
                             .or_else(|| {
-                                ch.child_by_field_name("value")
-                                    .and_then(|v| infer_go_expr_type(v, self.src))
+                                ch.child_by_field_name("value").and_then(|v| {
+                                    infer_go_expr_type(v, self.src, &self.types, owner, recv_var)
+                                })
                             })
                             .unwrap_or_default();
                         if !ty.is_empty() {
@@ -496,7 +509,7 @@ impl<'a> GoExtractor<'a> {
                 };
                 for (l, r) in lhs.into_iter().zip(rhs) {
                     if l.kind() == "identifier" {
-                        if let Some(ty) = infer_go_expr_type(r, self.src) {
+                        if let Some(ty) = infer_go_expr_type(r, self.src, &self.types, owner, recv_var) {
                             self.types.insert(self.text(l).to_string(), ty);
                         }
                     }
@@ -609,26 +622,16 @@ impl<'a> GoExtractor<'a> {
                         self.record_ref(env.caller, &qual, &parts[0], "call", line);
                     } else if parts.len() >= 2 && root != env.recv_var {
                         if let Some(rty) = self.types.get(&root) {
-                            let method = parts.last().map(String::as_str).unwrap_or("");
-                            let ak = if is_mutating_method("go", method) {
-                                Some("mutate_call")
-                            } else if parts.len() >= 3 && !is_readonly_method(method) {
-                                Some("deep_chain")
-                            } else {
-                                None
-                            };
-                            if let Some(kind) = ak {
-                                self.sem.field_accesses.push(FieldAccessSite {
-                                    receiver: root,
-                                    receiver_type: rty.to_string(),
-                                    field: parts[0].clone(),
-                                    chain: parts.join("."),
-                                    access_kind: kind.to_string(),
-                                    caller_symbol: env.caller.to_string(),
-                                    caller_owner: env.owner.to_string(),
-                                    line,
-                                });
-                            }
+                            self.sem.field_accesses.push(FieldAccessSite {
+                                receiver: root,
+                                receiver_type: rty.to_string(),
+                                field: parts[0].clone(),
+                                chain: parts.join("."),
+                                access_kind: "field_call".to_string(),
+                                caller_symbol: env.caller.to_string(),
+                                caller_owner: env.owner.to_string(),
+                                line,
+                            });
                         }
                     }
                 }

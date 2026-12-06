@@ -13,7 +13,7 @@ use crate::semantic_types::{
 };
 
 const CACHE_MAGIC: &[u8; 4] = b"AXMC";
-const CACHE_SCHEMA_VERSION: u32 = 5;
+const CACHE_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Clone, Debug)]
 struct CacheEntry {
@@ -120,6 +120,19 @@ fn decode_sem_symbols(r: &mut Reader<'_>) -> Option<Vec<SymbolDef>> {
         for _ in 0..fld_n {
             fields.push(r.read_str()?);
         }
+        let return_type = r.read_str()?;
+        let ft_n = r.read_u32()? as usize;
+        let mut field_types = Vec::with_capacity(ft_n.min(512));
+        for _ in 0..ft_n {
+            let fk = r.read_str()?;
+            let fv = r.read_str()?;
+            field_types.push((fk, fv));
+        }
+        let mutates_self = if (flags & 32) != 0 {
+            Some((flags & 64) != 0)
+        } else {
+            None
+        };
         symbols.push(SymbolDef {
             name,
             kind,
@@ -131,6 +144,9 @@ fn decode_sem_symbols(r: &mut Reader<'_>) -> Option<Vec<SymbolDef>> {
             is_pass_through: (flags & 16) != 0,
             delegate_target,
             fields,
+            return_type,
+            mutates_self,
+            field_types,
             param_count: r.read_u32()? as usize,
             line: r.read_u32()? as usize,
             complexity: r.read_u32()? as usize,
@@ -247,16 +263,28 @@ fn encode_semantics(out: &mut Vec<u8>, sem: &FileSemantics) {
         write_str(out, &s.name);
         write_str(out, &s.kind);
         write_str(out, &s.owner);
+        let mut_bits = match s.mutates_self {
+            None => 0u8,
+            Some(false) => 32u8,
+            Some(true) => 96u8,
+        };
         let flags = u8::from(s.is_public)
             | (u8::from(s.is_abstract) << 1)
             | (u8::from(s.is_dto) << 2)
             | (u8::from(s.is_stateful) << 3)
-            | (u8::from(s.is_pass_through) << 4);
+            | (u8::from(s.is_pass_through) << 4)
+            | mut_bits;
         out.push(flags);
         write_str(out, &s.delegate_target);
         write_u32(out, s.fields.len() as u32);
         for f in &s.fields {
             write_str(out, f);
+        }
+        write_str(out, &s.return_type);
+        write_u32(out, s.field_types.len() as u32);
+        for (fk, fv) in &s.field_types {
+            write_str(out, fk);
+            write_str(out, fv);
         }
         write_u32(out, s.param_count as u32);
         write_u32(out, s.line as u32);
@@ -556,8 +584,9 @@ impl ExtractionCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_cache, encode_cache, CacheEntry};
+    use super::{decode_cache, encode_cache, CacheEntry, CACHE_SCHEMA_VERSION};
     use crate::extract_types::{CodeSmellData, ExtractedFileData, RawImportData};
+    use crate::semantic_types::{FileSemantics, SymbolDef};
     use std::collections::HashMap;
 
     #[test]
@@ -598,7 +627,38 @@ mod tests {
                         connascence_level: "dynamic".to_string(),
                     }],
                     is_test: false,
-                    semantics: crate::semantic_types::FileSemantics::default(),
+                    semantics: FileSemantics {
+                        has_ast_semantics: true,
+                        symbols: vec![
+                            SymbolDef {
+                                name: "Queue".to_string(),
+                                kind: "class".to_string(),
+                                is_public: true,
+                                is_stateful: true,
+                                fields: vec!["buf".to_string()],
+                                field_types: vec![("buf".to_string(), "RingBuf".to_string())],
+                                ..SymbolDef::default()
+                            },
+                            SymbolDef {
+                                name: "commit".to_string(),
+                                kind: "method".to_string(),
+                                owner: "Queue".to_string(),
+                                is_public: true,
+                                return_type: "Queue".to_string(),
+                                mutates_self: Some(true),
+                                ..SymbolDef::default()
+                            },
+                            SymbolDef {
+                                name: "peek".to_string(),
+                                kind: "method".to_string(),
+                                owner: "Queue".to_string(),
+                                is_public: true,
+                                mutates_self: Some(false),
+                                ..SymbolDef::default()
+                            },
+                        ],
+                        ..FileSemantics::default()
+                    },
                 },
             },
         );
@@ -607,6 +667,12 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded["a.py|0"].sf.loc, 10);
         assert_eq!(decoded["a.py|0"].sf.imports[0].imported_names, vec!["x"]);
+        let syms = &decoded["a.py|0"].sf.semantics.symbols;
+        assert_eq!(syms[0].field_types, vec![("buf".to_string(), "RingBuf".to_string())]);
+        assert_eq!(syms[0].mutates_self, None);
+        assert_eq!(syms[1].return_type, "Queue");
+        assert_eq!(syms[1].mutates_self, Some(true));
+        assert_eq!(syms[2].mutates_self, Some(false));
 
         // Truncated or bogus buffers must cleanly return None without panicking.
         for cut in [0, 1, 4, 8, 12, bytes.len() / 2, bytes.len() - 1] {
@@ -614,7 +680,7 @@ mod tests {
         }
         assert!(decode_cache(b"BAD!garbage").is_none());
         let mut huge_count = b"AXMC".to_vec();
-        huge_count.extend_from_slice(&5u32.to_le_bytes());
+        huge_count.extend_from_slice(&CACHE_SCHEMA_VERSION.to_le_bytes());
         huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_cache(&huge_count).is_none());
     }
