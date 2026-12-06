@@ -247,6 +247,10 @@ fn cmd_init_agents(append: Option<&Path>) -> u8 {
         } else {
             String::new()
         };
+        if existing.contains("## Architecture Quality Gate (`axiomatic`)") {
+            println!("Axiomatic guidelines already present in {}", path.display());
+            return 0;
+        }
         let sep = if !existing.is_empty() && !existing.ends_with("\n\n") {
             "\n\n"
         } else {

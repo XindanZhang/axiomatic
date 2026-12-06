@@ -524,7 +524,7 @@ impl<'a> GoExtractor<'a> {
             return;
         }
         match node.kind() {
-            "block" => {
+            "block" | "statement_list" => {
                 self.walk_block(node, env);
                 return;
             }

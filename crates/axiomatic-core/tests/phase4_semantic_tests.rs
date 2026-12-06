@@ -1,4 +1,8 @@
-//! Rust integration tests for Phase 4 tree-sitter AST extraction and cross-module semantic analysis.
+//! Rust integration tests for Phase 4 & Phase 5 tree-sitter AST extraction and cross-module semantic analysis:
+//! - Single-hop return-type inference across Python, TypeScript, Rust, and Go
+//! - Real AST `mutates_self` mutation analysis (custom mutators flagged, read-only `update()` exempt)
+//! - Binary cache v6 warm-scan preservation of `return_type`, `mutates_self`, and `field_types`
+//! - `field-leak`, `pass-through-wrapper`, `symbol-tangle`, semantic edge strength, and module depth.
 
 use std::fs;
 use std::path::Path;
@@ -13,7 +17,7 @@ fn make_temp_dir(tag: &str) -> std::path::PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("axiomatic-p4-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("axiomatic-sem-{tag}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -188,4 +192,474 @@ fn malformed_deeply_nested_inputs_never_panic_across_all_grammars() {
         let sf = extract_single_text(rel, &body, "m", lang, false);
         assert!(sf.cyclomatic_complexity >= 1);
     }
+}
+
+#[test]
+fn symbol_tangle_distinguishes_false_file_cycle_true_cycle_and_intra_hairball() {
+    // 1. False file-level cycle (a.f1 -> b.g1, b.g2 -> a.f2: NO symbol cycle!)
+    let root = make_temp_dir("sym-tangle");
+    write_file(&root, "a.py", "from b import g1\ndef f1(): return g1()\ndef f2(): return 1\n");
+    write_file(&root, "b.py", "from a import f2\ndef g1(): return 2\ndef g2(): return f2()\n");
+    let res = run_full_scan(&root, &default_file_cfg()).expect("scan");
+    assert_eq!(res.summary.scc_count, 1);
+    assert!(
+        res.smells.iter().all(|s| s.kind != "symbol-tangle"),
+        "file-only false cycle must not emit symbol-tangle: {:?}",
+        res.smells
+    );
+
+    // 2. True cross-file symbol cycle (a.f1 <-> b.g1)
+    write_file(&root, "b.py", "from a import f1\ndef g1(): return f1()\n");
+    let res2 = run_full_scan(&root, &default_file_cfg()).expect("scan2");
+    assert!(
+        res2.smells.iter().any(|s| s.kind == "symbol-tangle"),
+        "true cross-file symbol cycle must emit symbol-tangle: {:?}",
+        res2.smells
+    );
+
+    // 3. Small 2-fn intra-module mutual recursion is NOT flagged; 8-fn hairball IS flagged
+    let root3 = make_temp_dir("intra-tangle");
+    write_file(&root3, "small.py", "def ping(n): return pong(n-1) if n > 0 else 0\ndef pong(n): return ping(n-1) if n > 0 else 1\n");
+    let mut hairball = String::new();
+    for i in 0..8 {
+        hairball.push_str(&format!("def h{i}(n): return h{}(n-1) if n > 0 else {i}\n", (i + 1) % 8));
+    }
+    write_file(&root3, "hairball.py", &hairball);
+    let res3 = run_full_scan(&root3, &default_file_cfg()).expect("scan3");
+    assert!(res3.smells.iter().any(|s| s.kind == "symbol-tangle" && s.file == "hairball.py"));
+    assert!(!res3.smells.iter().any(|s| s.kind == "symbol-tangle" && s.file == "small.py"));
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root3);
+}
+
+#[test]
+fn semantic_edge_strength_contract_vs_model_vs_intrusive_and_dto_depth() {
+    let root = make_temp_dir("strength-depth");
+    write_file(
+        &root,
+        "contracts.py",
+        concat!(
+            "from dataclasses import dataclass\nfrom typing import Protocol\n",
+            "class Store(Protocol):\n    def get(self, k: str) -> str: ...\n",
+            "@dataclass(frozen=True)\nclass Event:\n    id: int\n    kind: str\n",
+            "@dataclass(frozen=True)\nclass Item:\n    name: str\n",
+            "@dataclass(frozen=True)\nclass Meta:\n    tag: str\n",
+            "@dataclass(frozen=True)\nclass Page:\n    n: int\n",
+            "@dataclass(frozen=True)\nclass Row:\n    v: int\n",
+            "@dataclass(frozen=True)\nclass Col:\n    v: int\n",
+            "@dataclass(frozen=True)\nclass Key:\n    v: int\n",
+            "@dataclass(frozen=True)\nclass Val:\n    v: int\n",
+        ),
+    );
+    write_file(
+        &root,
+        "engine.py",
+        "class Engine:\n    def __init__(self):\n        self.state = []\n    def step(self, x):\n        self.state.append(x)\n",
+    );
+    write_file(
+        &root,
+        "clean_client.py",
+        "from contracts import Store, Event\ndef handle(s: Store, e: Event): return s.get(e.kind)\n",
+    );
+    write_file(
+        &root,
+        "leaky_client.py",
+        "from engine import Engine\ndef break_it(e: Engine):\n    e.state.append(99)\n",
+    );
+    write_file(
+        &root,
+        "dto_writer.py",
+        "from contracts import Event\ndef touch(e: Event):\n    return e.id\n",
+    );
+
+    let res = run_full_scan(&root, &default_file_cfg()).expect("scan");
+    // Pure schema/DTO file with 9 public types must NOT be flagged shallow!
+    assert_eq!(res.summary.shallow_modules, 0, "schema module falsely flagged shallow");
+    let e_contract = res.edges.iter().find(|e| e.source == "clean_client" && e.target == "contracts").unwrap();
+    assert_eq!(e_contract.strength, "contract");
+    let e_intrusive = res.edges.iter().find(|e| e.source == "leaky_client" && e.target == "engine").unwrap();
+    assert_eq!(e_intrusive.strength, "intrusive");
+    assert!(res.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.state"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase5_single_hop_return_type_field_leak_across_python_ts_rust_and_go() {
+    // 1. Python: bare factory + method factory returning Optional[TaskQueue]
+    let py = make_temp_dir("p5-ret-py");
+    write_file(
+        &py,
+        "models.py",
+        "class TaskQueue:\n    def __init__(self):\n        self.items = []\n    def enqueue(self, x):\n        self.items.append(x)\n",
+    );
+    write_file(
+        &py,
+        "factory.py",
+        concat!(
+            "from typing import Optional\nfrom models import TaskQueue\n",
+            "def get_queue() -> Optional[TaskQueue]:\n    return TaskQueue()\n",
+            "class QueueService:\n",
+            "    def get_queue(self) -> TaskQueue | None:\n        return TaskQueue()\n",
+        ),
+    );
+    write_file(
+        &py,
+        "caller.py",
+        concat!(
+            "from factory import get_queue, QueueService\n",
+            "def leak_bare():\n    q = get_queue()\n    q.items.append(1)\n",
+            "def leak_method(svc: QueueService):\n    q2 = svc.get_queue()\n    q2.items.append(2)\n",
+        ),
+    );
+    let r_py = run_full_scan(&py, &default_file_cfg()).expect("py scan");
+    let py_leaks: Vec<_> = r_py.smells.iter().filter(|s| s.kind == "field-leak" && s.symbol == "TaskQueue.items").collect();
+    assert_eq!(py_leaks.len(), 2, "expected 2 single-hop Python field-leaks: {:?}", r_py.smells);
+    let _ = fs::remove_dir_all(&py);
+
+    // 2. TypeScript: bare factory + async method factory returning Promise<TaskQueue | null>
+    let ts = make_temp_dir("p5-ret-ts");
+    write_file(
+        &ts,
+        "queue.ts",
+        "export class TaskQueue {\n  items: number[] = [];\n  enqueue(x: number) { this.items.push(x); }\n}\n",
+    );
+    write_file(
+        &ts,
+        "factory.ts",
+        concat!(
+            "import { TaskQueue } from './queue';\n",
+            "export function getQueue(): TaskQueue | undefined { return new TaskQueue(); }\n",
+            "export class Service {\n",
+            "  async getQueue(): Promise<TaskQueue | null> { return new TaskQueue(); }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        &ts,
+        "app.ts",
+        concat!(
+            "import { getQueue, Service } from './factory';\n",
+            "export async function run(svc: Service) {\n",
+            "  const q1 = getQueue();\n  q1.items.push(1);\n",
+            "  const q2 = await svc.getQueue();\n  q2.items.push(2);\n",
+            "}\n",
+        ),
+    );
+    let r_ts = run_full_scan(&ts, &default_file_cfg()).expect("ts scan");
+    let ts_leaks: Vec<_> = r_ts.smells.iter().filter(|s| s.kind == "field-leak" && s.symbol == "TaskQueue.items").collect();
+    assert_eq!(ts_leaks.len(), 2, "expected 2 single-hop TS field-leaks: {:?}", r_ts.smells);
+    let _ = fs::remove_dir_all(&ts);
+
+    // 3. Rust: bare factory Result<TaskQueue, String> + method factory Option<Box<TaskQueue>>
+    let rs = make_temp_dir("p5-ret-rs");
+    write_file(&rs, "Cargo.toml", "[package]\nname = \"p5demo\"\nversion = \"0.1.0\"\n");
+    write_file(&rs, "src/lib.rs", "pub mod queue;\npub mod factory;\npub mod caller;\n");
+    write_file(
+        &rs,
+        "src/queue.rs",
+        "pub struct TaskQueue { pub items: Vec<i32> }\nimpl TaskQueue { pub fn len(&self) -> usize { self.items.len() } }\n",
+    );
+    write_file(
+        &rs,
+        "src/factory.rs",
+        concat!(
+            "use crate::queue::TaskQueue;\n",
+            "pub fn make_queue() -> Result<TaskQueue, String> { Ok(TaskQueue { items: Vec::new() }) }\n",
+            "pub struct Service;\n",
+            "impl Service { pub fn fetch(&self) -> Option<Box<TaskQueue>> { None } }\n",
+        ),
+    );
+    write_file(
+        &rs,
+        "src/caller.rs",
+        concat!(
+            "use crate::factory::{make_queue, Service};\n",
+            "pub fn hijack(svc: &Service) -> Result<(), String> {\n",
+            "    let mut q1 = make_queue()?;\n    q1.items.push(1);\n",
+            "    let mut q2 = svc.fetch().unwrap();\n    q2.items.push(2);\n",
+            "    Ok(())\n}\n",
+        ),
+    );
+    let r_rs = run_full_scan(&rs, &default_file_cfg()).expect("rs scan");
+    let rs_leaks: Vec<_> = r_rs.smells.iter().filter(|s| s.kind == "field-leak" && s.symbol == "TaskQueue.items").collect();
+    assert_eq!(rs_leaks.len(), 2, "expected 2 single-hop Rust field-leaks: {:?}", r_rs.smells);
+    let _ = fs::remove_dir_all(&rs);
+
+    // 4. Go: multi-return (*store.Pool, error) + method factory returning *store.Pool
+    let go = make_temp_dir("p5-ret-go");
+    write_file(&go, "go.mod", "module example.com/p5go\n\ngo 1.22\n");
+    write_file(
+        &go,
+        "store/pool.go",
+        "package store\ntype Pool struct { Items []int }\nfunc (p *Pool) Add(x int) { p.Items = append(p.Items, x) }\n",
+    );
+    write_file(
+        &go,
+        "factory/f.go",
+        concat!(
+            "package factory\nimport \"example.com/p5go/store\"\n",
+            "func GetPool() (*store.Pool, error) { return &store.Pool{}, nil }\n",
+            "type Svc struct{}\n",
+            "func (s *Svc) Acquire() *store.Pool { return &store.Pool{} }\n",
+        ),
+    );
+    write_file(
+        &go,
+        "api/handler.go",
+        concat!(
+            "package api\nimport \"example.com/p5go/factory\"\n",
+            "func Leak(svc *factory.Svc) {\n",
+            "    p1, _ := factory.GetPool()\n    p1.Items = nil\n",
+            "    p2 := svc.Acquire()\n    p2.Items = nil\n",
+            "}\n",
+        ),
+    );
+    let r_go = run_full_scan(&go, &default_file_cfg()).expect("go scan");
+    let go_leaks: Vec<_> = r_go.smells.iter().filter(|s| s.kind == "field-leak" && s.symbol == "Pool.Items").collect();
+    assert_eq!(go_leaks.len(), 2, "expected 2 single-hop Go field-leaks: {:?}", r_go.smells);
+    let _ = fs::remove_dir_all(&go);
+}
+
+#[test]
+fn phase5_real_ast_mutation_custom_mutator_flagged_and_readonly_update_exempt() {
+    // 1. Python: custom `commit_batch` mutator FLAGGED; pure read-only `update()` NOT flagged!
+    let py = make_temp_dir("p5-mut-py");
+    write_file(
+        &py,
+        "buf.py",
+        concat!(
+            "class RingBuf:\n",
+            "    def __init__(self):\n        self.data = []\n",
+            "    def commit_batch(self):\n        self.data = []\n",
+            "class PureView:\n",
+            "    def __init__(self, n: int):\n        self.n = n\n",
+            "    def update(self, delta: int) -> int:\n        return self.n + delta\n",
+        ),
+    );
+    write_file(
+        &py,
+        "queue.py",
+        concat!(
+            "from buf import RingBuf, PureView\n",
+            "class Engine:\n",
+            "    def __init__(self, view: PureView):\n",
+            "        self.buf = RingBuf()\n",
+            "        self.view = view\n",
+            "    def tick(self) -> int:\n        return 1\n",
+        ),
+    );
+    write_file(
+        &py,
+        "caller.py",
+        concat!(
+            "from queue import Engine\n",
+            "def drive(e: Engine):\n",
+            "    e.buf.commit_batch()\n",
+            "    return e.view.update(1)\n",
+        ),
+    );
+    let r_py = run_full_scan(&py, &default_file_cfg()).expect("py mut scan");
+    assert!(
+        r_py.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.buf"),
+        "custom Python mutator commit_batch must be flagged: {:?}",
+        r_py.smells
+    );
+    assert!(
+        !r_py.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.view"),
+        "read-only Python method named update() must NOT be flagged: {:?}",
+        r_py.smells
+    );
+    let _ = fs::remove_dir_all(&py);
+
+    // 2. TypeScript: custom `commitBatch` mutator FLAGGED; read-only `update()` NOT flagged!
+    let ts = make_temp_dir("p5-mut-ts");
+    write_file(
+        &ts,
+        "buf.ts",
+        concat!(
+            "export class RingBuf {\n  data: number[] = [];\n  commitBatch() { this.data = []; }\n}\n",
+            "export class PureView {\n  n: number = 0;\n  update(d: number): number { return this.n + d; }\n}\n",
+        ),
+    );
+    write_file(
+        &ts,
+        "engine.ts",
+        concat!(
+            "import { RingBuf, PureView } from './buf';\n",
+            "export class Engine {\n  buf: RingBuf = new RingBuf();\n  view: PureView = new PureView();\n  tick() { return 1; }\n}\n",
+        ),
+    );
+    write_file(
+        &ts,
+        "caller.ts",
+        "import { Engine } from './engine';\nexport function drive(e: Engine) {\n  e.buf.commitBatch();\n  return e.view.update(1);\n}\n",
+    );
+    let r_ts = run_full_scan(&ts, &default_file_cfg()).expect("ts mut scan");
+    assert!(
+        r_ts.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.buf"),
+        "custom TS mutator commitBatch must be flagged: {:?}",
+        r_ts.smells
+    );
+    assert!(
+        !r_ts.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.view"),
+        "read-only TS method named update() must NOT be flagged: {:?}",
+        r_ts.smells
+    );
+    let _ = fs::remove_dir_all(&ts);
+
+    // 3. Rust: `&mut self` custom `commit_batch` AND `&self` interior `borrow_mut` FLAGGED; pure `&self` `update()` NOT flagged!
+    let rs = make_temp_dir("p5-mut-rs");
+    write_file(&rs, "Cargo.toml", "[package]\nname = \"p5mut\"\nversion = \"0.1.0\"\n");
+    write_file(&rs, "src/lib.rs", "pub mod buf;\npub mod engine;\npub mod caller;\n");
+    write_file(
+        &rs,
+        "src/buf.rs",
+        concat!(
+            "use std::cell::RefCell;\n",
+            "pub struct RingBuf { data: Vec<u8> }\n",
+            "impl RingBuf { pub fn commit_batch(&mut self) { self.data.clear(); } }\n",
+            "pub struct CellBox { inner: RefCell<u8> }\n",
+            "impl CellBox { pub fn poke(&self) { *self.inner.borrow_mut() += 1; } }\n",
+            "pub struct PureView { n: usize }\n",
+            "impl PureView { pub fn update(&self, d: usize) -> usize { self.n + d } }\n",
+        ),
+    );
+    write_file(
+        &rs,
+        "src/engine.rs",
+        concat!(
+            "use crate::buf::{CellBox, PureView, RingBuf};\n",
+            "pub struct Engine { pub buf: RingBuf, pub cell: CellBox, pub view: PureView }\n",
+            "impl Engine { pub fn tick(&self) -> usize { 1 } }\n",
+        ),
+    );
+    write_file(
+        &rs,
+        "src/caller.rs",
+        concat!(
+            "use crate::engine::Engine;\n",
+            "pub fn drive(e: &mut Engine) -> usize {\n",
+            "    e.buf.commit_batch();\n",
+            "    e.cell.poke();\n",
+            "    e.view.update(1)\n",
+            "}\n",
+        ),
+    );
+    let r_rs = run_full_scan(&rs, &default_file_cfg()).expect("rs mut scan");
+    assert!(
+        r_rs.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.buf"),
+        "Rust &mut self custom mutator must be flagged: {:?}",
+        r_rs.smells
+    );
+    assert!(
+        r_rs.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.cell"),
+        "Rust &self interior borrow_mut mutator must be flagged: {:?}",
+        r_rs.smells
+    );
+    assert!(
+        !r_rs.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.view"),
+        "Rust pure &self update() must NOT be flagged: {:?}",
+        r_rs.smells
+    );
+    let _ = fs::remove_dir_all(&rs);
+
+    // 4. Go: pointer receiver custom `CommitBatch` FLAGGED; value receiver & read-only pointer `Update()` NOT flagged!
+    let go = make_temp_dir("p5-mut-go");
+    write_file(&go, "go.mod", "module example.com/p5mut\n\ngo 1.22\n");
+    write_file(
+        &go,
+        "buf/buf.go",
+        concat!(
+            "package buf\n",
+            "type RingBuf struct { Data []int }\n",
+            "func (b *RingBuf) CommitBatch() { b.Data = nil }\n",
+            "type ValueView struct { N int }\n",
+            "func (v ValueView) Update(d int) int { return v.N + d }\n",
+            "type ReadPtrView struct { N int }\n",
+            "func (v *ReadPtrView) Update(d int) int { return v.N + d }\n",
+        ),
+    );
+    write_file(
+        &go,
+        "engine/engine.go",
+        concat!(
+            "package engine\nimport \"example.com/p5mut/buf\"\n",
+            "type Engine struct { Buf *buf.RingBuf; Val buf.ValueView; Ptr *buf.ReadPtrView }\n",
+            "func (e *Engine) Tick() int { return 1 }\n",
+        ),
+    );
+    write_file(
+        &go,
+        "caller/caller.go",
+        concat!(
+            "package caller\nimport \"example.com/p5mut/engine\"\n",
+            "func Drive(e *engine.Engine) int {\n",
+            "    e.Buf.CommitBatch()\n",
+            "    return e.Val.Update(1) + e.Ptr.Update(2)\n",
+            "}\n",
+        ),
+    );
+    let r_go = run_full_scan(&go, &default_file_cfg()).expect("go mut scan");
+    assert!(
+        r_go.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.Buf"),
+        "Go custom pointer-receiver mutator CommitBatch must be flagged: {:?}",
+        r_go.smells
+    );
+    assert!(
+        !r_go.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.Val"),
+        "Go value-receiver Update() must NOT be flagged: {:?}",
+        r_go.smells
+    );
+    assert!(
+        !r_go.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.Ptr"),
+        "Go read-only pointer-receiver Update() must NOT be flagged: {:?}",
+        r_go.smells
+    );
+    let _ = fs::remove_dir_all(&go);
+}
+
+#[test]
+fn phase5_cache_v6_preserves_field_leak_v2_on_warm_scan() {
+    let root = make_temp_dir("p5-cache-v6");
+    write_file(
+        &root,
+        "buf.py",
+        concat!(
+            "class RingBuf:\n    def __init__(self):\n        self.data = []\n    def commit_batch(self):\n        self.data = []\n",
+            "class PureView:\n    def __init__(self):\n        self.v = 0\n    def update(self) -> int:\n        return self.v + 1\n",
+        ),
+    );
+    write_file(
+        &root,
+        "factory.py",
+        concat!(
+            "from buf import RingBuf, PureView\n",
+            "class Engine:\n    def __init__(self):\n        self.buf = RingBuf()\n        self.view = PureView()\n    def tick(self) -> int:\n        return 1\n",
+            "def make_engine() -> Engine:\n    return Engine()\n",
+        ),
+    );
+    write_file(
+        &root,
+        "caller.py",
+        "from factory import make_engine\ndef run():\n    e = make_engine()\n    e.buf.commit_batch()\n    return e.view.update()\n",
+    );
+    let mut cfg = default_file_cfg();
+    cfg.use_cache = true;
+
+    let cold = run_full_scan(&root, &cfg).expect("cold scan");
+    let warm = run_full_scan(&root, &cfg).expect("warm scan");
+    for (label, res) in [("cold", &cold), ("warm", &warm)] {
+        assert!(
+            res.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.buf"),
+            "{label} scan missed field-leak on Engine.buf: {:?}",
+            res.smells
+        );
+        assert!(
+            !res.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.view"),
+            "{label} scan falsely flagged read-only Engine.view.update(): {:?}",
+            res.smells
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
 }
