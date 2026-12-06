@@ -630,6 +630,13 @@ impl<'a> GoExtractor<'a> {
                     } else if parts.len() >= 2 && !env.recv_var.is_empty() && root == env.recv_var {
                         if is_mutating_method("go", parts.last().map(String::as_str).unwrap_or("")) {
                             self.cur_method_mutates = true;
+                        } else if !env.owner.is_empty() && !env.caller.is_empty() {
+                            self.sem.field_accesses.push(FieldAccessSite {
+                                receiver: root, receiver_type: env.owner.to_string(),
+                                field: parts[0].clone(), chain: parts.join("."),
+                                access_kind: "self_field_call".to_string(),
+                                caller_symbol: env.caller.to_string(), caller_owner: env.owner.to_string(), line,
+                            });
                         }
                     } else if parts.len() >= 2 {
                         if let Some(rty) = self.types.get(&root) {

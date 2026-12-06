@@ -276,12 +276,8 @@ pub fn infer_py_value_type(
     }
     if let Some((root, parts)) = py_attr_chain(&call.func) {
         if parts.len() == 1 {
-            let qual = if matches!(root.as_str(), "self" | "cls") && !owner.is_empty() {
-                owner
-            } else {
-                types.get_concrete(&root).unwrap_or(&root)
-            };
-            return Some(format!("{CALL_TYPE_PREFIX}{qual}.{}", parts[0]));
+            let own_ov = matches!(root.as_str(), "self" | "cls").then_some(owner);
+            return crate::ast_helpers::format_method_call_type(types, &root, own_ov, (".", &parts[0]));
         }
     }
     Some(format!("{CALL_TYPE_PREFIX}{dotted}"))

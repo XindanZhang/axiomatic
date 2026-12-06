@@ -91,6 +91,9 @@ fn check_single_field_access(
     src_fi: usize,
     site: &FieldAccessSite,
 ) -> Option<(usize, String, CodeSmellData)> {
+    if site.access_kind == "self_field_call" {
+        return None;
+    }
     let (owner_fi, sym_idx) = if let Some(call_expr) = site.receiver_type.strip_prefix(CALL_TYPE_PREFIX) {
         index.resolve_call_return_type(source_files, src_fi, call_expr)?
     } else {
@@ -133,12 +136,99 @@ fn check_single_field_access(
     Some((owner_fi, owner_sf.module_id.clone(), smell))
 }
 
+/// Propagate `mutates_self = Some(true)` across receiver-field calls (`self.<f>.<m>()`) in a bounded fixpoint.
+fn propagate_self_field_mutations(source_files: &mut [ExtractedFileData], index: &SemanticIndex) {
+    let mut sites: Vec<(usize, usize, usize, usize, String)> = Vec::new();
+    for (fi, sf) in source_files.iter().enumerate() {
+        if !sf.semantics.has_ast_semantics || sf.semantics.field_accesses.is_empty() {
+            continue;
+        }
+        for site in &sf.semantics.field_accesses {
+            if site.access_kind != "self_field_call" || site.caller_owner.is_empty() {
+                continue;
+            }
+            let Some((_, meth_name)) = site.caller_symbol.rsplit_once('.') else { continue };
+            let Some((owner_fi, owner_si)) =
+                index.resolve_type_in_file(source_files, fi, &site.caller_owner)
+            else {
+                continue;
+            };
+            let Some((mfi, msi)) =
+                index.resolve_member_symbol(source_files, owner_fi, &site.caller_owner, meth_name)
+            else {
+                continue;
+            };
+            if source_files[mfi].semantics.symbols[msi].mutates_self != Some(true) {
+                sites.push((mfi, msi, owner_fi, owner_si, site.chain.clone()));
+            }
+        }
+    }
+    if sites.is_empty() {
+        return;
+    }
+    for _ in 0..6 {
+        let mut updates: Vec<(usize, usize)> = Vec::new();
+        for &(mfi, msi, owner_fi, owner_si, ref chain) in &sites {
+            if source_files[mfi].semantics.symbols[msi].mutates_self == Some(true) {
+                continue;
+            }
+            let parts: Vec<&str> = chain.split('.').collect();
+            if resolve_field_call_mutation(source_files, index, (owner_fi, owner_si), &parts)
+                == Some(true)
+            {
+                updates.push((mfi, msi));
+            }
+        }
+        if updates.is_empty() {
+            break;
+        }
+        for (mfi, msi) in updates {
+            source_files[mfi].semantics.symbols[msi].mutates_self = Some(true);
+        }
+    }
+}
+
+/// Return true if a method's `delegate_target` encapsulates a call onto a typed owned field
+/// whose target method resolves in-repo (`self.<field>.<method>()`).
+fn is_owned_field_encapsulation(
+    source_files: &[ExtractedFileData],
+    index: &SemanticIndex,
+    fi: usize,
+    owner_name: &str,
+    delegate_target: &str,
+) -> bool {
+    if owner_name.is_empty() || delegate_target.is_empty() {
+        return false;
+    }
+    let rest = delegate_target
+        .strip_prefix("self.")
+        .or_else(|| delegate_target.strip_prefix("this."))
+        .or_else(|| {
+            if source_files[fi].language == "go" && delegate_target.split('.').count() >= 3 {
+                delegate_target.split_once('.').map(|(_, tail)| tail)
+            } else {
+                None
+            }
+        });
+    let Some(chain) = rest else { return false };
+    let parts: Vec<&str> = chain.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let Some((owner_fi, owner_si)) = index.resolve_type_in_file(source_files, fi, owner_name) else {
+        return false;
+    };
+    resolve_field_call_mutation(source_files, index, (owner_fi, owner_si), &parts).is_some()
+}
+
 /// Detect cross-module `field-leak` smells and confirm `pass-through-wrapper` smells across all files.
 pub fn run_field_leak_and_wrapper_checks(
     source_files: &mut [ExtractedFileData],
     index: &SemanticIndex,
     report: &mut SemanticReport,
 ) {
+    propagate_self_field_mutations(source_files, index);
+
     let mut new_smells: Vec<(usize, CodeSmellData)> = Vec::new();
     let mut seen_leaks: HashSet<(usize, usize, String)> = HashSet::new();
 
@@ -181,7 +271,9 @@ pub fn run_field_leak_and_wrapper_checks(
                         "class" | "struct" | "enum"
                     )
                 });
-            if is_ctor_call {
+            if is_ctor_call
+                || is_owned_field_encapsulation(source_files, index, fi, &sym.owner, target)
+            {
                 clear_pt.push((fi, si));
                 continue;
             }
@@ -206,9 +298,14 @@ pub fn run_field_leak_and_wrapper_checks(
         }
     }
 
+    let mut cleared_files: HashSet<usize> = HashSet::new();
     for (fi, si) in clear_pt {
         source_files[fi].semantics.symbols[si].is_pass_through = false;
         source_files[fi].semantics.symbols[si].delegate_target.clear();
+        cleared_files.insert(fi);
+    }
+    for fi in cleared_files {
+        crate::ast_helpers::finalize_file_semantics(&mut source_files[fi].semantics);
     }
     for (fi, smell) in new_smells {
         source_files[fi].smells.push(smell);

@@ -13,9 +13,6 @@ from typing import List
 
 def _find_local_binary(here: Path) -> Path | None:
     candidates: List[Path] = []
-    env_bin = os.environ.get("AXIOMATIC_BIN")
-    if env_bin:
-        candidates.append(Path(env_bin))
     exe_name = "axiomatic.exe" if os.name == "nt" else "axiomatic"
     for parent in here.parents:
         candidates.append(parent / "target" / "release" / exe_name)
@@ -27,12 +24,19 @@ def _find_local_binary(here: Path) -> Path | None:
 
 
 def main() -> int:
-    # 1. Prefer globally installed `axiomatic` binary (from PyPI wheel, Homebrew, or cargo install)
+    # 1. Respect explicit AXIOMATIC_BIN override first
+    env_bin = os.environ.get("AXIOMATIC_BIN")
+    if env_bin:
+        cand = Path(env_bin)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return subprocess.call([str(cand), *sys.argv[1:]])
+
+    # 2. Prefer globally installed `axiomatic` binary (from PyPI wheel, Homebrew, or cargo install)
     exe = shutil.which("axiomatic")
     if exe:
         return subprocess.call([exe, *sys.argv[1:]])
 
-    # 2. Fallback to AXIOMATIC_BIN or a built binary in an ancestor checkout
+    # 3. Fallback to a built binary in an ancestor checkout
     here = Path(__file__).resolve()
     local_bin = _find_local_binary(here)
     if local_bin is not None:

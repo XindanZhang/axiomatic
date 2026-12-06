@@ -146,6 +146,7 @@ fn fr_dp_uncoupled_decoupled_coupled_hall_and_redundant_invariance() {
     assert_eq!(ma.classification, "DECOUPLED");
     assert!(!ma.is_diagonal);
     assert!(ma.is_lower_triangular);
+    assert!(ma.reangularity.unwrap() < 1.0);
     assert!(ma.upper_triangle_entries.is_empty());
     assert_eq!(ma.implementation_order.len(), 3);
     // FR2 depends only on DP2 so it must come first
@@ -173,31 +174,42 @@ fn fr_dp_uncoupled_decoupled_coupled_hall_and_redundant_invariance() {
     assert_eq!(ma.classification, "UNDER_DETERMINED");
     assert!(!ma.hall_deficiency.is_empty());
 
-    // 5. Redundant design (more DPs than FRs) is invariant to DP relabeling
-    let red_a = make_spec(
-        &["FR1", "FR2"],
-        &[("DP1", &[]), ("DP2", &[]), ("DP3", &[])],
-        &[("FR1", "DP1"), ("FR1", "DP3"), ("FR2", "DP2")],
+    // 5. Redundant design (more DPs than FRs) — including exact 3x4 rectangular counterexample
+    //    where dropping DP1 yields strictly lower-triangular 3x3 regardless of DP labels
+    let red_3x4_a = make_spec(
+        &["FR0", "FR1", "FR2"],
+        &[("DP0", &[]), ("DP1", &[]), ("DP2", &[]), ("DP3", &[])],
+        &[
+            ("FR0", "DP0"), ("FR0", "DP1"),
+            ("FR1", "DP0"), ("FR1", "DP1"), ("FR1", "DP3"),
+            ("FR2", "DP0"), ("FR2", "DP2"), ("FR2", "DP3"),
+        ],
     );
-    let red_b = make_spec(
-        &["FR1", "FR2"],
-        &[("DP_Z", &[]), ("DP_A", &[]), ("DP_M", &[])],
-        &[("FR1", "DP_Z"), ("FR1", "DP_M"), ("FR2", "DP_A")],
+    let red_3x4_b = make_spec(
+        &["FR0", "FR1", "FR2"],
+        &[("DP_Z", &[]), ("DP_A", &[]), ("DP_M", &[]), ("DP_B", &[])],
+        &[
+            ("FR0", "DP_Z"), ("FR0", "DP_A"),
+            ("FR1", "DP_Z"), ("FR1", "DP_A"), ("FR1", "DP_B"),
+            ("FR2", "DP_Z"), ("FR2", "DP_M"), ("FR2", "DP_B"),
+        ],
     );
-    let ma_a = verify_axiomatic_design(&red_a, None).conceptual;
-    let ma_b = verify_axiomatic_design(&red_b, None).conceptual;
+    let ma_a = verify_axiomatic_design(&red_3x4_a, None).conceptual;
+    let ma_b = verify_axiomatic_design(&red_3x4_b, None).conceptual;
     assert_eq!(ma_a.classification, "REDUNDANT");
     assert_eq!(ma_b.classification, "REDUNDANT");
+    assert!(ma_a.coupled_subblocks.is_empty());
+    assert!(ma_b.coupled_subblocks.is_empty());
     assert_eq!(ma_a.is_lower_triangular, ma_b.is_lower_triangular);
 }
 
 #[test]
 fn load_fr_dp_spec_dense_and_sparse_and_code_penetration_exposes_hidden_coupling() {
     let dir = temp_dir("frdp-pen");
-    // Real repo with a hidden cycle between auth and billing
+    // Real repo with a hidden cycle between auth and billing + shared god module
     write_f(&dir, "auth.py", "import billing\ndef auth(): return billing.charge()\n");
     write_f(&dir, "billing.py", "import auth\ndef charge(): return auth.auth()\n");
-    write_f(&dir, "shared.py", "def fmt(): return 'ok'\n");
+    write_f(&dir, "god.py", "def auth_and_bill(): return 'ok'\n");
 
     let cfg = ScanConfig {
         level: "file".to_string(),
@@ -231,6 +243,18 @@ fn load_fr_dp_spec_dense_and_sparse_and_code_penetration_exposes_hidden_coupling
     let eff = verdict.effective.as_ref().expect("effective matrix");
     assert_eq!(eff.classification, "COUPLED");
     assert!(verdict.hidden_couplings.len() >= 2);
+
+    // Shared God-module penetration: two DPs mapping to the same `god` module => COUPLED via `shared:god`
+    let shared_spec = make_spec(
+        &["FR1", "FR2"],
+        &[("DP1", &["god"]), ("DP2", &["god"])],
+        &[("FR1", "DP1"), ("FR2", "DP2")],
+    );
+    let shared_verdict = verify_axiomatic_design(&shared_spec, Some(&scan));
+    assert_eq!(shared_verdict.conceptual.classification, "UNCOUPLED");
+    assert_eq!(shared_verdict.effective.as_ref().unwrap().classification, "COUPLED");
+    assert_eq!(shared_verdict.hidden_couplings.len(), 2);
+    assert_eq!(shared_verdict.hidden_couplings[0].code_path, vec!["shared:god"]);
 
     // Dense matrix JSON also loads cleanly
     let dense_path = dir.join("dense.json");

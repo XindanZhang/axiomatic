@@ -553,3 +553,24 @@ pub fn finalize_file_semantics(sem: &mut FileSemantics) {
     sem.is_schema_file =
         (op_pub == 0 && schema_count > 0) || (pub_fn == 0 && stateful_count == 0 && schema_count > 0);
 }
+
+/// Format a `@call:` sentinel for a qualified/method call (`root.method` / `root::method`),
+/// preserving concrete receiver types and allowing one-hop `@call:` receiver chaining via `>`.
+pub fn format_method_call_type(
+    types: &TypeEnv,
+    root: &str,
+    owner_override: Option<&str>,
+    call: (&str, &str),
+) -> Option<String> {
+    let (sep, method) = call;
+    if let Some(own) = owner_override.filter(|o| !o.is_empty()) {
+        return Some(format!("{CALL_TYPE_PREFIX}{own}>{method}"));
+    }
+    if let Some(rty) = types.get(root) {
+        if let Some(inner) = rty.strip_prefix(CALL_TYPE_PREFIX) {
+            return (!inner.contains('>')).then(|| format!("{CALL_TYPE_PREFIX}{inner}>{method}"));
+        }
+        return Some(format!("{CALL_TYPE_PREFIX}{rty}>{method}"));
+    }
+    Some(format!("{CALL_TYPE_PREFIX}{root}{sep}{method}"))
+}

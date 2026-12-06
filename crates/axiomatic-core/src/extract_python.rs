@@ -167,6 +167,13 @@ impl<'w> PyWalker<'w> {
                     } else if parts.len() >= 2 && root == "self" {
                         if is_mutating_method("python", parts.last().map(String::as_str).unwrap_or("")) {
                             self.cur_method_mutates = true;
+                        } else if !owner.is_empty() && !caller.is_empty() {
+                            self.sem.field_accesses.push(FieldAccessSite {
+                                receiver: root, receiver_type: owner.to_string(),
+                                field: parts[0].clone(), chain: parts.join("."),
+                                access_kind: "self_field_call".to_string(),
+                                caller_symbol: caller.to_string(), caller_owner: owner.to_string(), line,
+                            });
                         }
                     } else if parts.len() >= 2 && root != "cls" {
                         if let Some(rty) = self.types.get(&root) {

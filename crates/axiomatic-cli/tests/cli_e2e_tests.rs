@@ -284,3 +284,48 @@ fn cli_deslop_bridge_drains_large_pipe_output_without_deadlock() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_corrupt_and_truncated_cache_file_recovers_cleanly() {
+    let dir = temp_dir("cache-corrupt");
+    let repo = dir.join("repo");
+    let cache_dir = dir.join("cache");
+    write_f(&repo, "a.py", "import b\ndef fa(): return b.fb()\n");
+    write_f(&repo, "b.py", "def fb(): return 1\n");
+
+    let run_cached = || {
+        Command::new(bin_path())
+            .args(["scan", repo.to_str().unwrap(), "--level", "file", "--with-deslop", "off"])
+            .env("AXIOMATIC_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("run cached scan")
+    };
+
+    // 1. Initial scan creates exactly one real .bin cache file in AXIOMATIC_CACHE_DIR
+    let r1 = run_cached();
+    assert_eq!(r1.status.code(), Some(0));
+    let bins: Vec<PathBuf> = fs::read_dir(&cache_dir)
+        .expect("cache dir exists")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+        .collect();
+    assert_eq!(bins.len(), 1, "expected 1 cache .bin file in {}: {bins:?}", cache_dir.display());
+    let cache_file = &bins[0];
+    assert!(fs::read(cache_file).unwrap().starts_with(b"AXMC"));
+
+    // 2. Overwrite cache file with garbage bytes -> must recover cleanly and rewrite valid AXMC cache
+    fs::write(cache_file, b"CORRUPT_GARBAGE_BYTES").unwrap();
+    let r2 = run_cached();
+    assert_eq!(r2.status.code(), Some(0));
+    assert!(fs::read(cache_file).unwrap().starts_with(b"AXMC"));
+
+    // 3. Truncate cache file to 12 bytes -> must recover cleanly without panicking
+    let full = fs::read(cache_file).unwrap();
+    fs::write(cache_file, &full[..12.min(full.len())]).unwrap();
+    let r3 = run_cached();
+    assert_eq!(r3.status.code(), Some(0));
+    assert!(fs::read(cache_file).unwrap().starts_with(b"AXMC"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

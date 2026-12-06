@@ -663,3 +663,239 @@ fn phase5_cache_v6_preserves_field_leak_v2_on_warm_scan() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase5_transitive_self_field_mutation_and_parnas_encapsulation_exempt_from_pass_through() {
+    // 1. Python: InnerRing.rotate_ring -> OuterBuf.flush_outer -> TaskQueue.buf (field-leak)
+    //    AND OuterBuf.flush_outer + TaskQueue.commit must NOT be flagged pass-through-wrapper!
+    let py = make_temp_dir("p5-prop-py");
+    write_file(
+        &py,
+        "inner.py",
+        "class InnerRing:\n    def __init__(self):\n        self.pos = 0\n    def rotate_ring(self):\n        self.pos += 1\n",
+    );
+    write_file(
+        &py,
+        "outer.py",
+        concat!(
+            "from inner import InnerRing\n",
+            "class OuterBuf:\n",
+            "    def __init__(self):\n        self.inner = InnerRing()\n",
+            "    def flush_outer(self):\n        self.inner.rotate_ring()\n",
+        ),
+    );
+    write_file(
+        &py,
+        "queue.py",
+        concat!(
+            "from outer import OuterBuf\n",
+            "class TaskQueue:\n",
+            "    def __init__(self):\n        self.buf = OuterBuf()\n",
+            "    def commit(self):\n        self.buf.flush_outer()\n",
+        ),
+    );
+    write_file(
+        &py,
+        "app.py",
+        "from queue import TaskQueue\ndef leak(q: TaskQueue):\n    q.buf.flush_outer()\n",
+    );
+    let r_py = run_full_scan(&py, &default_file_cfg()).expect("py prop scan");
+    assert!(
+        r_py.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "TaskQueue.buf"),
+        "transitive self-field mutator OuterBuf.flush_outer must trigger field-leak: {:?}",
+        r_py.smells
+    );
+    assert!(
+        r_py.smells.iter().all(|s| s.kind != "pass-through-wrapper"),
+        "Parnas encapsulation methods must NOT be flagged pass-through-wrapper: {:?}",
+        r_py.smells
+    );
+    let _ = fs::remove_dir_all(&py);
+
+    // 2. TypeScript: same 3-layer chain
+    let ts = make_temp_dir("p5-prop-ts");
+    write_file(&ts, "inner.ts", "export class InnerRing { pos = 0; rotateRing() { this.pos += 1; } }\n");
+    write_file(
+        &ts,
+        "outer.ts",
+        "import { InnerRing } from './inner';\nexport class OuterBuf { inner = new InnerRing(); flushOuter() { this.inner.rotateRing(); } }\n",
+    );
+    write_file(
+        &ts,
+        "queue.ts",
+        "import { OuterBuf } from './outer';\nexport class TaskQueue { buf = new OuterBuf(); commit() { this.buf.flushOuter(); } }\n",
+    );
+    write_file(
+        &ts,
+        "app.ts",
+        "import { TaskQueue } from './queue';\nexport function leak(q: TaskQueue) { q.buf.flushOuter(); }\n",
+    );
+    let r_ts = run_full_scan(&ts, &default_file_cfg()).expect("ts prop scan");
+    assert!(
+        r_ts.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "TaskQueue.buf"),
+        "TS transitive self-field mutator must trigger field-leak: {:?}",
+        r_ts.smells
+    );
+    assert!(
+        r_ts.smells.iter().all(|s| s.kind != "pass-through-wrapper"),
+        "TS Parnas encapsulation must NOT trigger pass-through: {:?}",
+        r_ts.smells
+    );
+    let _ = fs::remove_dir_all(&ts);
+
+    // 3. Go: same 3-layer chain
+    let go = make_temp_dir("p5-prop-go");
+    write_file(&go, "go.mod", "module example.com/propgo\n\ngo 1.22\n");
+    write_file(&go, "inner/ring.go", "package inner\ntype InnerRing struct { Pos int }\nfunc (r *InnerRing) RotateRing() { r.Pos++ }\n");
+    write_file(
+        &go,
+        "outer/buf.go",
+        "package outer\nimport \"example.com/propgo/inner\"\ntype OuterBuf struct { inner *inner.InnerRing }\nfunc (o *OuterBuf) FlushOuter() { o.inner.RotateRing() }\n",
+    );
+    write_file(
+        &go,
+        "queue/q.go",
+        "package queue\nimport \"example.com/propgo/outer\"\ntype TaskQueue struct { Buf *outer.OuterBuf }\nfunc (q *TaskQueue) Commit() { q.Buf.FlushOuter() }\n",
+    );
+    write_file(
+        &go,
+        "app/app.go",
+        "package app\nimport \"example.com/propgo/queue\"\nfunc Leak(q *queue.TaskQueue) { q.Buf.FlushOuter() }\n",
+    );
+    let r_go = run_full_scan(&go, &default_file_cfg()).expect("go prop scan");
+    assert!(
+        r_go.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "TaskQueue.Buf"),
+        "Go transitive self-field mutator must trigger field-leak: {:?}",
+        r_go.smells
+    );
+    assert!(
+        r_go.smells.iter().all(|s| s.kind != "pass-through-wrapper"),
+        "Go Parnas encapsulation must NOT trigger pass-through: {:?}",
+        r_go.smells
+    );
+    let _ = fs::remove_dir_all(&go);
+}
+
+#[test]
+fn phase5_constructor_and_factory_initialized_receiver_getters_rust_go_py_ts() {
+    // 1. Rust: let s = Service::new(); let mut q = s.fetch().unwrap(); q.items.push(3);
+    let rs = make_temp_dir("p5-ctor-rs");
+    write_file(&rs, "Cargo.toml", "[package]\nname = \"ctorrs\"\nversion = \"0.1.0\"\n");
+    write_file(&rs, "src/lib.rs", "pub mod queue;\npub mod factory;\npub mod caller;\n");
+    write_file(
+        &rs,
+        "src/queue.rs",
+        "pub struct TaskQueue { pub items: Vec<i32> }\nimpl TaskQueue { pub fn len(&self) -> usize { self.items.len() } }\n",
+    );
+    write_file(
+        &rs,
+        "src/factory.rs",
+        concat!(
+            "use crate::queue::TaskQueue;\n",
+            "pub struct Service;\n",
+            "impl Service {\n",
+            "    pub fn new() -> Self { Service }\n",
+            "    pub fn fetch(&self) -> Option<TaskQueue> { None }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        &rs,
+        "src/caller.rs",
+        concat!(
+            "use crate::factory::Service;\n",
+            "pub fn hijack() {\n",
+            "    let s = Service::new();\n",
+            "    let mut q = s.fetch().unwrap();\n",
+            "    q.items.push(3);\n",
+            "}\n",
+        ),
+    );
+    let r_rs = run_full_scan(&rs, &default_file_cfg()).expect("rs ctor scan");
+    assert!(
+        r_rs.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "TaskQueue.items"),
+        "Rust Service::new() -> s.fetch() must trigger field-leak: {:?}",
+        r_rs.smells
+    );
+    let _ = fs::remove_dir_all(&rs);
+
+    // 2. Go: s := factory.NewSvc(); p := s.Acquire(); p.Items = append(p.Items, 1)
+    let go = make_temp_dir("p5-ctor-go");
+    write_file(&go, "go.mod", "module example.com/ctorgo\n\ngo 1.22\n");
+    write_file(
+        &go,
+        "store/pool.go",
+        "package store\ntype Pool struct { Items []int }\nfunc (p *Pool) Add(x int) { p.Items = append(p.Items, x) }\n",
+    );
+    write_file(
+        &go,
+        "factory/f.go",
+        concat!(
+            "package factory\nimport \"example.com/ctorgo/store\"\n",
+            "type Svc struct{}\n",
+            "func NewSvc() *Svc { return &Svc{} }\n",
+            "func (s *Svc) Acquire() *store.Pool { return &store.Pool{} }\n",
+        ),
+    );
+    write_file(
+        &go,
+        "api/handler.go",
+        concat!(
+            "package api\nimport \"example.com/ctorgo/factory\"\n",
+            "func Leak() {\n",
+            "    s := factory.NewSvc()\n",
+            "    p := s.Acquire()\n",
+            "    p.Items = append(p.Items, 1)\n",
+            "}\n",
+        ),
+    );
+    let r_go = run_full_scan(&go, &default_file_cfg()).expect("go ctor scan");
+    assert!(
+        r_go.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Pool.Items"),
+        "Go factory.NewSvc() -> s.Acquire() must trigger field-leak: {:?}",
+        r_go.smells
+    );
+    let _ = fs::remove_dir_all(&go);
+
+    // 3. Python: s = get_service(); q = s.get_queue(); q.items.append(1)
+    let py = make_temp_dir("p5-ctor-py");
+    write_file(&py, "models.py", "class TaskQueue:\n    def __init__(self):\n        self.items = []\n    def enqueue(self, x):\n        self.items.append(x)\n");
+    write_file(
+        &py,
+        "factory.py",
+        "from models import TaskQueue\nclass QueueService:\n    def get_queue(self) -> TaskQueue:\n        return TaskQueue()\ndef get_service() -> QueueService:\n    return QueueService()\n",
+    );
+    write_file(
+        &py,
+        "caller.py",
+        "from factory import get_service\ndef leak():\n    s = get_service()\n    q = s.get_queue()\n    q.items.append(1)\n",
+    );
+    let r_py = run_full_scan(&py, &default_file_cfg()).expect("py factory recv scan");
+    assert!(
+        r_py.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "TaskQueue.items"),
+        "Python get_service() -> s.get_queue() must trigger field-leak: {:?}",
+        r_py.smells
+    );
+    let _ = fs::remove_dir_all(&py);
+
+    // 4. TypeScript: const s = getService(); const q = await s.getQueue(); q.items.push(1)
+    let ts = make_temp_dir("p5-ctor-ts");
+    write_file(&ts, "queue.ts", "export class TaskQueue { items: number[] = []; enqueue(x: number) { this.items.push(x); } }\n");
+    write_file(
+        &ts,
+        "factory.ts",
+        "import { TaskQueue } from './queue';\nexport class Service { async getQueue(): Promise<TaskQueue> { return new TaskQueue(); } }\nexport function getService(): Service { return new Service(); }\n",
+    );
+    write_file(
+        &ts,
+        "caller.ts",
+        "import { getService } from './factory';\nexport async function leak() {\n  const s = getService();\n  const q = await s.getQueue();\n  q.items.push(1);\n}\n",
+    );
+    let r_ts = run_full_scan(&ts, &default_file_cfg()).expect("ts factory recv scan");
+    assert!(
+        r_ts.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "TaskQueue.items"),
+        "TS getService() -> s.getQueue() must trigger field-leak: {:?}",
+        r_ts.smells
+    );
+    let _ = fs::remove_dir_all(&ts);
+}

@@ -605,6 +605,13 @@ impl<'a> RustExtractor<'a> {
                     } else if parts.len() >= 2 && root == "self" {
                         if is_rust_interior_mut_method(parts.last().map(String::as_str).unwrap_or("")) {
                             self.cur_fn_interior_mut = true;
+                        } else if !env.owner.is_empty() && !env.caller.is_empty() {
+                            self.sem.field_accesses.push(FieldAccessSite {
+                                receiver: root, receiver_type: env.owner.to_string(),
+                                field: parts[0].clone(), chain: parts.join("."),
+                                access_kind: "self_field_call".to_string(),
+                                caller_symbol: env.caller.to_string(), caller_owner: env.owner.to_string(), line,
+                            });
                         }
                     } else if parts.len() >= 2 {
                         if let Some(rty) = self.types.get(&root) {

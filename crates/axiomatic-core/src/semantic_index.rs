@@ -451,7 +451,7 @@ impl SemanticIndex {
         None
     }
 
-    /// Resolve a call-assigned local's receiver type in one hop (`q = get_queue()`, `svc.getQueue()`).
+    /// Resolve a call-assigned local's receiver type in one hop (`q = get_queue()`, `svc.getQueue()`, `Service::new()>fetch`).
     pub fn resolve_call_return_type(
         &self,
         source_files: &[ExtractedFileData],
@@ -462,40 +462,42 @@ impl SemanticIndex {
         if expr.is_empty() {
             return None;
         }
-        let (qual, callee) = if let Some((q, c)) = expr.rsplit_once("::") {
-            (q, c)
-        } else if let Some((q, c)) = expr.rsplit_once('.') {
-            (q, c)
-        } else {
-            ("", expr)
-        };
-        if let Some((callee_fi, callee_si)) = self.resolve_callee_symbol(source_files, src_fi, qual, callee) {
-            let ret = &source_files[callee_fi].semantics.symbols[callee_si].return_type;
-            if !ret.is_empty() {
-                if let Some(hit) = self.resolve_type_in_file(source_files, callee_fi, ret) {
-                    return Some(hit);
-                }
-            }
+        if let Some((recv, method)) = expr.split_once('>') {
+            let (rfi, rsi) = self
+                .resolve_type_in_file(source_files, src_fi, recv)
+                .filter(|&(fi, si)| {
+                    !matches!(source_files[fi].semantics.symbols[si].kind.as_str(), "fn" | "method")
+                })
+                .or_else(|| self.resolve_call_return_type(source_files, src_fi, recv))?;
+            let rname = &source_files[rfi].semantics.symbols[rsi].name;
+            let (mfi, msi) = self.resolve_member_symbol(source_files, rfi, rname, method)?;
+            let ret = &source_files[mfi].semantics.symbols[msi].return_type;
+            return (!ret.is_empty())
+                .then(|| self.resolve_type_in_file(source_files, mfi, ret))
+                .flatten();
         }
-        // Fallback for unannotated Rust constructors (`Type::new()`) and Go `NewType()` conventions.
-        if !qual.is_empty() && matches!(callee, "new" | "default" | "with_capacity" | "from") {
-            if let Some(hit) = self.resolve_type_in_file(source_files, src_fi, qual) {
+        let (qual, callee) = expr
+            .rsplit_once("::")
+            .or_else(|| expr.rsplit_once('.'))
+            .unwrap_or(("", expr));
+        if let Some((cfi, csi)) = self.resolve_callee_symbol(source_files, src_fi, qual, callee) {
+            let ret = &source_files[cfi].semantics.symbols[csi].return_type;
+            if let Some(hit) = (!ret.is_empty())
+                .then(|| self.resolve_type_in_file(source_files, cfi, ret))
+                .flatten()
+            {
                 return Some(hit);
             }
         }
-        if source_files[src_fi].language == "go" {
-            if let Some(stem) = callee.strip_prefix("New") {
-                if stem.starts_with(|c: char| c.is_uppercase()) {
-                    let cand = if qual.is_empty() {
-                        stem.to_string()
-                    } else {
-                        format!("{qual}.{stem}")
-                    };
-                    return self.resolve_type_in_file(source_files, src_fi, &cand);
-                }
-            }
+        if !qual.is_empty() && matches!(callee, "new" | "default" | "with_capacity" | "from") {
+            return self.resolve_type_in_file(source_files, src_fi, qual);
         }
-        None
+        let stem = (source_files[src_fi].language == "go")
+            .then(|| callee.strip_prefix("New"))
+            .flatten()
+            .filter(|s| s.starts_with(|c: char| c.is_uppercase()))?;
+        let cand = if qual.is_empty() { stem.to_string() } else { format!("{qual}.{stem}") };
+        self.resolve_type_in_file(source_files, src_fi, &cand)
     }
 }
 

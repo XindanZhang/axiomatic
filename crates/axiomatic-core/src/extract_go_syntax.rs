@@ -162,12 +162,8 @@ pub fn infer_go_expr_type(
                 "selector_expression" => {
                     let (root, parts) = go_selector_chain(func, src)?;
                     if parts.len() == 1 {
-                        let qual = if !recv_var.is_empty() && root == recv_var && !owner.is_empty() {
-                            owner
-                        } else {
-                            types.get_concrete(&root).unwrap_or(&root)
-                        };
-                        Some(format!("{}{qual}.{}", crate::ast_helpers::CALL_TYPE_PREFIX, parts[0]))
+                        let own_ov = (!recv_var.is_empty() && root == recv_var).then_some(owner);
+                        crate::ast_helpers::format_method_call_type(types, &root, own_ov, (".", &parts[0]))
                     } else {
                         None
                     }

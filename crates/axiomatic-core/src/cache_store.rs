@@ -13,7 +13,7 @@ use crate::semantic_types::{
 };
 
 const CACHE_MAGIC: &[u8; 4] = b"AXMC";
-const CACHE_SCHEMA_VERSION: u32 = 6;
+const CACHE_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Clone, Debug)]
 struct CacheEntry {
