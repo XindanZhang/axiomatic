@@ -548,7 +548,11 @@ impl<'a> RustExtractor<'a> {
     }
 
     fn record_field_access_parts(&mut self, root: String, parts: Vec<String>, env: &RsWalkEnv<'_>, kind: &str, line: usize) {
-        if parts.is_empty() || root == "self" { return; }
+        if parts.is_empty() { return; }
+        if root == "self" {
+            if kind == "write" { self.cur_fn_interior_mut = true; }
+            return;
+        }
         if let Some(rty) = self.types.get(&root) {
             self.sem.field_accesses.push(FieldAccessSite {
                 receiver: root, receiver_type: rty.to_string(),

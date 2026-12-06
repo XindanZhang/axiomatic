@@ -612,10 +612,26 @@ pub fn parse_go_local_bindings(
 
 /// Locate the `{ open, close }` block of an anonymous Go `func(...) { ... }` literal starting after `func`.
 pub fn find_go_func_lit_body(toks: &[GoTok], mut j: usize, end: usize) -> Option<(usize, usize)> {
+    if j >= end || toks[j].kind != GoTokKind::LParen {
+        return None;
+    }
+    let pc = toks[j].close as usize;
+    if pc >= end { return None; }
+    j = pc + 1;
     while j < end && toks[j].kind != GoTokKind::LBrace {
+        if toks[j].nl_before
+            || matches!(
+                toks[j].kind,
+                GoTokKind::RParen | GoTokKind::RBracket | GoTokKind::RBrace
+                    | GoTokKind::Semi | GoTokKind::Comma | GoTokKind::Eq | GoTokKind::ColonEq
+                    | GoTokKind::EqEq | GoTokKind::Ne | GoTokKind::AndAnd | GoTokKind::OrOr
+            )
+        {
+            return None;
+        }
         if matches!(toks[j].kind, GoTokKind::LParen | GoTokKind::LBracket) {
             let c = toks[j].close as usize;
-            j = if c < end { c + 1 } else { end };
+            j = if c < end { c + 1 } else { return None };
         } else {
             j += 1;
         }

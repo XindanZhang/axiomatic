@@ -1062,3 +1062,72 @@ fn phase7_pure_rust_and_go_edge_cases() {
     assert_eq!(go_mod.cyclomatic_complexity, 4, "Go CC mismatch: {go_mod:?}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase7_rust_deref_self_or_pattern_and_go_func_type_parity() {
+    let root = make_temp_dir("p7-r1-parity");
+    write_file(
+        &root,
+        "Cargo.toml",
+        "[package]\nname = \"p7r1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &root,
+        "src/ptrbox.rs",
+        concat!(
+            "pub struct PtrBox { pub ptr: *mut i32 }\n",
+            "impl PtrBox {\n",
+            "    pub fn write_deref(&self) { unsafe { *self.ptr = 1; } }\n",
+            "}\n",
+            "pub struct Engine { pub box_ptr: PtrBox }\n",
+            "impl Engine { pub fn tick(&mut self) { self.box_ptr.write_deref(); } }\n",
+        ),
+    );
+    write_file(
+        &root,
+        "src/caller.rs",
+        concat!(
+            "use crate::ptrbox::Engine;\n",
+            "pub enum Opt { A, B, C }\n",
+            "pub fn leak_and_or(e: &Engine, x: Opt, flag: bool) -> i32 {\n",
+            "    e.box_ptr.write_deref();\n",
+            "    if let | Opt::A | Opt::B = x {\n",
+            "        if flag { return 1; }\n",
+            "    }\n",
+            "    if let (| Opt::A | Opt::B) = x {\n",
+            "        if !flag { return 2; }\n",
+            "    }\n",
+            "    0\n",
+            "}\n",
+        ),
+    );
+    write_file(&root, "go.mod", "module example.com/p7r1\n\ngo 1.22\n");
+    write_file(
+        &root,
+        "pkg/dispatch.go",
+        concat!(
+            "package pkg\n",
+            "func isOk(fn func(int) error) bool { return fn != nil }\n",
+            "func Dispatch(v any, x int) int {\n",
+            "    if x > 0 { x++ }\n",
+            "    if isOk(v.(func(int) error)) {\n",
+            "        if x == 1 { return 1 }\n",
+            "        if x == 2 { return 2 }\n",
+            "        if x == 3 { return 3 }\n",
+            "    }\n",
+            "    return x\n",
+            "}\n",
+        ),
+    );
+    let res = run_full_scan(&root, &default_file_cfg()).expect("p7 r1 parity scan");
+    assert!(
+        res.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Engine.box_ptr"),
+        "Rust &self *self.ptr = 1 must mark write_deref mutating and flag Engine.box_ptr field-leak: {:?}",
+        res.smells
+    );
+    // leak_and_or: base 1 + 4 `if`s = 5 (neither `if let | Opt::A | Opt::B` nor `if let (| Opt::A | Opt::B)` splits scope!)
+    assert_eq!(res.modules["src/caller"].max_function_complexity, 5);
+    // Dispatch: base 1 + 5 `if`s = 6 (func(int) error type assertion must NOT steal if body!)
+    assert_eq!(res.modules["pkg/dispatch"].max_function_complexity, 6);
+    let _ = fs::remove_dir_all(&root);
+}

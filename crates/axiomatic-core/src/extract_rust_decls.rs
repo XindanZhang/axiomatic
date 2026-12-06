@@ -342,19 +342,23 @@ pub fn is_expr_value_before(toks: &[RsTok], src: &str, i: usize, start: usize) -
         TokKind::Literal | TokKind::RParen | TokKind::RBracket | TokKind::RBrace | TokKind::Question => true,
         TokKind::Ident => !matches!(
             prev.text(src),
-            "if" | "else" | "while" | "for" | "in" | "match" | "return" | "break" | "move" | "let" | "ref" | "mut"
+            "if" | "else" | "while" | "for" | "in" | "match" | "return" | "break" | "move" | "ref" | "mut"
         ),
         _ => false,
     }
 }
 
-/// Find the closing `|` of a Rust closure parameter list (allows `&&` ref patterns like `|&&c|`).
+/// Find the closing `|` of a Rust closure parameter list (allows `&&` ref patterns like `|&&c|`, rejects OR-patterns like `| Opt::A |`).
 pub fn find_closure_pipe_end(toks: &[RsTok], pipe_i: usize, end: usize) -> Option<usize> {
     let mut j = pipe_i + 1;
     let limit = (pipe_i + 48).min(end);
+    let mut saw_colon = false;
     while j < limit {
         match toks[j].kind {
             TokKind::Pipe => return Some(j),
+            TokKind::Colon => { saw_colon = true; j += 1; }
+            TokKind::Comma => { saw_colon = false; j += 1; }
+            TokKind::ColonColon if !saw_colon => return None,
             TokKind::Semi | TokKind::LBrace | TokKind::RBrace | TokKind::FatArrow | TokKind::OrOr => {
                 return None;
             }
