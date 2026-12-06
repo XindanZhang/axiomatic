@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from axiomatic.graph_math import IndexedDigraph, compute_scc_reachability_bitmasks
+from axiomatic.graph_math import (
+    DsmGraphAnalysis,
+    IndexedDigraph,
+    compute_scc_reachability_bitmasks,
+    get_native_module,
+    popcount,
+)
 from axiomatic.models import (
     BitRowMatrix,
     CoupledBlock,
@@ -25,6 +31,7 @@ COGNITIVE_INTERFACE_LIMIT = 7
 __all__ = [
     "COGNITIVE_INTERFACE_LIMIT",
     "DsmEvaluation",
+    "DsmGraphAnalysis",
     "ModuleGraph",
     "aggregate_edges",
     "build_module_graph",
@@ -32,6 +39,8 @@ __all__ = [
     "compute_propagation_cost_fast",
     "compute_visibility_matrix",
     "evaluate_dsm",
+    "get_native_module",
+    "popcount",
 ]
 
 
@@ -158,6 +167,7 @@ class DsmEvaluation:
     edges: Tuple[DependencyEdge, ...]
     coupled_blocks: Tuple[CoupledBlock, ...]
     summary: DsmSummary
+    graph_state: Optional[Tuple[ModuleGraph, DsmGraphAnalysis]] = field(default=None, repr=False, compare=False)
 
 
 def _annotate_edges(
@@ -260,14 +270,41 @@ def _compute_single_module_metric(
     cycle_sccs: Sequence[List[str]],
     layer: int,
 ) -> Tuple[ModuleMetrics, bool, bool]:
-    loc = sum(f.loc for f in files)
-    pub = sum(f.public_symbols for f in files)
-    priv = sum(f.private_symbols for f in files)
-    abst = sum(f.abstract_symbols for f in files)
-    conc = sum(f.concrete_symbols for f in files)
-    cc = sum(f.cyclomatic_complexity for f in files)
-    max_fn_cc = max((f.max_function_complexity for f in files), default=1)
-    smells_n = sum(len(f.smells) for f in files)
+    n_files = len(files)
+    if n_files == 1:
+        f0 = files[0]
+        loc = f0.loc
+        pub = f0.public_symbols
+        priv = f0.private_symbols
+        abst = f0.abstract_symbols
+        conc = f0.concrete_symbols
+        cc = f0.cyclomatic_complexity
+        max_fn_cc = f0.max_function_complexity
+        smells_n = len(f0.smells)
+        file_paths: Tuple[str, ...] = (f0.rel_path,)
+        langs: Tuple[str, ...] = (f0.language,)
+    elif n_files == 0:
+        loc = pub = priv = abst = conc = cc = smells_n = 0
+        max_fn_cc = 1
+        file_paths = ()
+        langs = ()
+    else:
+        loc = pub = priv = abst = conc = cc = smells_n = 0
+        max_fn_cc = files[0].max_function_complexity
+        lang_set: Set[str] = set()
+        for f in files:
+            loc += f.loc
+            pub += f.public_symbols
+            priv += f.private_symbols
+            abst += f.abstract_symbols
+            conc += f.concrete_symbols
+            cc += f.cyclomatic_complexity
+            if f.max_function_complexity > max_fn_cc:
+                max_fn_cc = f.max_function_complexity
+            smells_n += len(f.smells)
+            lang_set.add(f.language)
+        file_paths = tuple(sorted(f.rel_path for f in files))
+        langs = tuple(sorted(lang_set))
 
     abst_ratio = round((abst / (abst + conc)) if (abst + conc) > 0 else 0.0, 4)
     dist = round(abs(abst_ratio + instab - 1.0), 4) if (abst + conc > 0 or ca + ce > 0) else 0.0
@@ -288,10 +325,10 @@ def _compute_single_module_metric(
 
     mm = ModuleMetrics(
         module_id=mod_id,
-        files=tuple(sorted(f.rel_path for f in files)),
-        languages=tuple(sorted({f.language for f in files})),
+        files=file_paths,
+        languages=langs,
         loc=loc,
-        file_count=len(files),
+        file_count=n_files,
         scc_id=scc_id,
         layer=layer,
         role=_classify_module_role(scc_id, largest_scc_id, cycle_sccs, ca, ce),
@@ -342,24 +379,6 @@ def _score_and_grade(
     return health, "F"
 
 
-def _compute_fan_metrics(
-    ordered_modules: Sequence[str],
-    dedup_edges: Sequence[DependencyEdge],
-    order_idx: Dict[str, int],
-) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, float]]:
-    fan_in: Dict[str, int] = {m: 0 for m in ordered_modules}
-    fan_out: Dict[str, int] = {m: 0 for m in ordered_modules}
-    for e in dedup_edges:
-        if e.source in order_idx and e.target in order_idx and e.source != e.target:
-            fan_out[e.source] += 1
-            fan_in[e.target] += 1
-    instability_map = {
-        m: (fan_out[m] / (fan_in[m] + fan_out[m])) if (fan_in[m] + fan_out[m]) > 0 else 0.0
-        for m in ordered_modules
-    }
-    return fan_in, fan_out, instability_map
-
-
 def _build_coupled_blocks(
     cycle_sccs: Sequence[List[str]],
     modules_metrics: Dict[str, ModuleMetrics],
@@ -384,40 +403,44 @@ def _build_coupled_blocks(
 
 
 def _collect_all_module_metrics(
-    ordered_modules: Sequence[str],
+    graph: ModuleGraph,
+    analysis: DsmGraphAnalysis,
     mod_files: Dict[str, List[SourceFile]],
     *,
-    node_to_cid: Dict[str, int],
-    dep_masks: Sequence[int],
-    rdep_masks: Sequence[int],
-    fan_in: Dict[str, int],
-    fan_out: Dict[str, int],
+    fan_in_idx: Sequence[int],
+    fan_out_idx: Sequence[int],
     instability_map: Dict[str, float],
     mod_to_scc: Dict[str, int],
     largest_scc_id: Optional[int],
     cycle_sccs: Sequence[List[str]],
-    mod_to_layer: Dict[str, int],
 ) -> Tuple[Dict[str, ModuleMetrics], int, int, int, int, int, List[float]]:
-    n_mods = len(ordered_modules)
+    names = graph.names
+    n_mods = len(names)
+    comp_of = analysis.comp_of
+    node_layer = analysis.node_layer
+    dep_counts = [max(0, popcount(m) - 1) for m in analysis.dep_masks]
+    rdep_counts = [max(0, popcount(m) - 1) for m in analysis.rdep_masks]
+
     modules_metrics: Dict[str, ModuleMetrics] = {}
     zone_pain = zone_useless = shallow_count = god_count = total_smells = 0
     main_seq_distances: List[float] = []
 
-    for m in ordered_modules:
-        cid = node_to_cid[m]
+    for u in analysis.order:
+        m = names[u]
+        cid = comp_of[u]
         mm, is_sh, is_gd = _compute_single_module_metric(
             m,
             mod_files[m],
-            trans_dependents=max(0, bin(rdep_masks[cid]).count("1") - 1),
-            trans_deps=max(0, bin(dep_masks[cid]).count("1") - 1),
+            trans_dependents=rdep_counts[cid],
+            trans_deps=dep_counts[cid],
             n_mods=n_mods,
-            ca=fan_in[m],
-            ce=fan_out[m],
+            ca=fan_in_idx[u],
+            ce=fan_out_idx[u],
             instab=instability_map[m],
             scc_id=mod_to_scc.get(m),
             largest_scc_id=largest_scc_id,
             cycle_sccs=cycle_sccs,
-            layer=mod_to_layer.get(m, 0),
+            layer=node_layer[u],
         )
         modules_metrics[m] = mm
         total_smells += mm.smell_count
@@ -430,6 +453,25 @@ def _collect_all_module_metrics(
     return modules_metrics, zone_pain, zone_useless, shallow_count, god_count, total_smells, main_seq_distances
 
 
+def _fan_metrics_from_graph(
+    graph: ModuleGraph,
+) -> Tuple[List[int], List[int], Dict[str, int], Dict[str, int], Dict[str, float]]:
+    names = graph.names
+    n_mods = len(names)
+    fan_out_idx = [len(vs) for vs in graph.succ]
+    fan_in_idx = [0] * n_mods
+    for vs in graph.succ:
+        for v in vs:
+            fan_in_idx[v] += 1
+    fan_in = {names[u]: fan_in_idx[u] for u in range(n_mods)}
+    fan_out = {names[u]: fan_out_idx[u] for u in range(n_mods)}
+    instability_map = {
+        names[u]: (fan_out_idx[u] / (fan_in_idx[u] + fan_out_idx[u])) if (fan_in_idx[u] + fan_out_idx[u]) > 0 else 0.0
+        for u in range(n_mods)
+    }
+    return fan_in_idx, fan_out_idx, fan_in, fan_out, instability_map
+
+
 def evaluate_dsm(
     source_files: Sequence[SourceFile],
     raw_edges: Sequence[DependencyEdge],
@@ -438,23 +480,33 @@ def evaluate_dsm(
     """Compute complete deterministic 4-axis DSM, Martin SDP, Ousterhout depth, and health score."""
     mod_files: Dict[str, List[SourceFile]] = defaultdict(list)
     lang_counts: Dict[str, int] = defaultdict(int)
+    total_loc = 0
     for sf in source_files:
         mod_files[sf.module_id].append(sf)
         lang_counts[sf.language] += 1
+        total_loc += sf.loc
 
     dedup_edges = aggregate_edges(raw_edges)
-    ordered_modules, cycle_sccs, mod_to_layer = compute_lower_triangular_ordering(
-        sorted(mod_files.keys()), dedup_edges
-    )
-    order_idx = {m: i for i, m in enumerate(ordered_modules)}
+    graph = build_module_graph(list(mod_files.keys()), dedup_edges)
+    analysis = graph.analyze_dsm()
+    names = graph.names
+    n_mods = len(names)
+    order = analysis.order
+    pos = analysis.pos
+
+    ordered_modules = [names[u] for u in order]
+    cycle_sccs = [[names[u] for u in comp] for comp in analysis.cycles]
+    order_idx = {names[u]: pos[u] for u in range(n_mods)}
     mod_to_scc = {m: cid for cid, comp in enumerate(cycle_sccs) for m in comp}
+    propagation_cost = analysis.propagation_cost
 
-    adj = _module_adjacency(ordered_modules, dedup_edges)
-    all_sccs, _, _, dep_masks, rdep_masks, propagation_cost = compute_scc_reachability_bitmasks(ordered_modules, adj)
-    node_to_cid = {u: cid for cid, comp in enumerate(all_sccs) for u in comp}
-    direct_mat, vis_mat = _lazy_matrices(ordered_modules, dedup_edges, all_sccs, dep_masks)
+    direct_rows = [{pos[v]: w for v, w in graph.wsucc[u]} for u in order]
+    vis_masks = [analysis.dep_masks[analysis.comp_of[u]] for u in order]
+    direct_mat = SparseWeightMatrix(n_mods, direct_rows)
+    vis_mat = BitRowMatrix(n_mods, vis_masks)
 
-    fan_in, fan_out, instability_map = _compute_fan_metrics(ordered_modules, dedup_edges, order_idx)
+    fan_in_idx, fan_out_idx, fan_in, fan_out, instability_map = _fan_metrics_from_graph(graph)
+
     annotated_edges, upper_by_scc, internal_by_scc, sdp_count, upper_count = _annotate_edges(
         dedup_edges,
         order_idx=order_idx,
@@ -467,21 +519,17 @@ def evaluate_dsm(
         max(range(len(cycle_sccs)), key=lambda i: len(cycle_sccs[i])) if cycle_sccs else None
     )
 
-    n_mods = len(ordered_modules)
     modules_metrics, zone_pain, zone_useless, shallow_count, god_count, total_smells, main_seq_distances = (
         _collect_all_module_metrics(
-            ordered_modules,
+            graph,
+            analysis,
             mod_files,
-            node_to_cid=node_to_cid,
-            dep_masks=dep_masks,
-            rdep_masks=rdep_masks,
-            fan_in=fan_in,
-            fan_out=fan_out,
+            fan_in_idx=fan_in_idx,
+            fan_out_idx=fan_out_idx,
             instability_map=instability_map,
             mod_to_scc=mod_to_scc,
             largest_scc_id=largest_scc_id,
             cycle_sccs=cycle_sccs,
-            mod_to_layer=mod_to_layer,
         )
     )
 
@@ -510,7 +558,7 @@ def evaluate_dsm(
     summary = DsmSummary(
         total_files=len(source_files),
         total_modules=n_mods,
-        total_loc=sum(f.loc for f in source_files),
+        total_loc=total_loc,
         total_edges=total_edges,
         languages=dict(sorted(lang_counts.items())),
         granularity=granularity,
@@ -542,4 +590,5 @@ def evaluate_dsm(
         edges=tuple(annotated_edges),
         coupled_blocks=tuple(coupled_blocks),
         summary=summary,
+        graph_state=(graph, analysis),
     )

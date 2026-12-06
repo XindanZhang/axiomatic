@@ -76,6 +76,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", help="Run 4-Axis deterministic static codebase scan (DSM + SDP + Playbook)")
     _add_scan_args(p_scan)
     p_scan.add_argument("--no-matrix", action="store_true", help="Hide ASCII DSM matrix")
+    p_scan.add_argument(
+        "--no-matrices",
+        action="store_true",
+        help="Omit dense NxN matrix and visibility_matrix arrays from --json-out",
+    )
     p_scan.add_argument("--json-out", type=Path, default=None, help="Write full scan JSON to path")
     p_scan.add_argument("--html-out", type=Path, default=None, help="Write interactive HTML dashboard to path")
     p_scan.add_argument(
@@ -263,7 +268,7 @@ def _cmd_scan_family(args: argparse.Namespace, use_color: bool) -> int:
     if args.json_out is not None:
         _write_text_safe(
             args.json_out,
-            itertools.chain(result.iter_json(indent=2), ("\n",)),
+            itertools.chain(result.iter_json(indent=2, include_matrices=not args.no_matrices), ("\n",)),
         )
     if args.html_out is not None:
         _write_text_safe(args.html_out, render_html_dashboard(result))

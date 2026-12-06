@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import importlib
+import multiprocessing
 import os
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from axiomatic.extractors.cache import ExtractionCache
 from axiomatic.extractors.common import (
@@ -49,7 +51,7 @@ from axiomatic.extractors.ts_js_lang import (
     make_candidate_resolver,
     resolve_ts_js_import,
 )
-from axiomatic.models import DependencyEdge, DependencyEvidence, RawImport, SourceFile, tree_distance
+from axiomatic.models import CodeSmell, DependencyEdge, DependencyEvidence, RawImport, SourceFile, tree_distance
 
 _MANIFEST_NAMES: Dict[str, str] = {
     "tsconfig.json": "tsconfig",
@@ -320,13 +322,85 @@ def _available_cpus() -> int:
     return os.cpu_count() or 1
 
 
-def _run_extraction(
+_NATIVE_EXTRACTOR_LOADED = False
+_NATIVE_EXTRACTOR_MOD: Optional[Any] = None
+_RAYON_ACTIVE = False
+
+
+def _load_native_extractor() -> Optional[Any]:
+    global _NATIVE_EXTRACTOR_LOADED, _NATIVE_EXTRACTOR_MOD
+    if os.environ.get("AXIOMATIC_DISABLE_NATIVE", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    if not _NATIVE_EXTRACTOR_LOADED:
+        _NATIVE_EXTRACTOR_LOADED = True
+        try:
+            _NATIVE_EXTRACTOR_MOD = importlib.import_module("axiomatic._native")
+        except Exception:
+            _NATIVE_EXTRACTOR_MOD = None
+    return _NATIVE_EXTRACTOR_MOD
+
+
+def _extract_native_batch(
+    nat: Any,
+    root_str: str,
+    include_tests: bool,
+    tasks: List[_Task],
+) -> List[_Extracted]:
+    global _RAYON_ACTIVE
+    if len(tasks) >= 16:
+        _RAYON_ACTIVE = True
+    raw_items = nat.extract_files_batch(root_str, include_tests, tasks)
+    out: List[_Extracted] = []
+    for rel, mtime_ns, size, f_tup in raw_items:
+        f_rel, lang, mod_id, metrics, raw_imports, raw_smells, is_test = f_tup
+        loc, blank, comment, pub_s, priv_s, abst_s, conc_s, cc, max_fn_cc, max_params = metrics
+        imports = (
+            tuple(
+                RawImport(raw_target=rt, line=ln, kind=kd, is_wildcard=iw, imported_names=tuple(nms))
+                for rt, ln, kd, iw, nms in raw_imports
+            )
+            if raw_imports
+            else ()
+        )
+        smells = (
+            tuple(
+                CodeSmell(kind=kd, file=fl, line=ln, symbol=sym, detail=det, connascence_level=lvl)
+                for kd, fl, ln, sym, det, lvl in raw_smells
+            )
+            if raw_smells
+            else ()
+        )
+        sf = SourceFile(
+            rel_path=f_rel,
+            language=lang,
+            module_id=mod_id,
+            loc=loc,
+            blank_lines=blank,
+            comment_lines=comment,
+            public_symbols=pub_s,
+            private_symbols=priv_s,
+            abstract_symbols=abst_s,
+            concrete_symbols=conc_s,
+            cyclomatic_complexity=cc,
+            max_function_complexity=max_fn_cc,
+            max_param_count=max_params,
+            imports=imports,
+            smells=smells,
+            is_test=is_test,
+        )
+        out.append((rel, mtime_ns, size, sf))
+    return out
+
+
+def _run_python_extraction(
     root_str: str,
     include_tests: bool,
     tasks: List[_Task],
     sizes: Optional[List[int]],
 ) -> List[_Extracted]:
     """Extract tasks serially or on a process pool, depending on the estimated amount of work."""
+    if not tasks:
+        return []
     workers = min(_available_cpus(), _MAX_WORKERS)
     go_parallel = workers > 1 and len(tasks) >= _PARALLEL_ALWAYS_FILES
     if workers > 1 and 1 < len(tasks) < _PARALLEL_ALWAYS_FILES:
@@ -336,8 +410,9 @@ def _run_extraction(
         go_parallel = work >= _PARALLEL_MIN_WORK
     if go_parallel:
         batches = _plan_batches(tasks, sizes, workers)
+        mp_ctx = multiprocessing.get_context("spawn") if _RAYON_ACTIVE else None
         try:
-            with ProcessPoolExecutor(max_workers=min(workers, len(batches))) as pool:
+            with ProcessPoolExecutor(max_workers=min(workers, len(batches)), mp_context=mp_ctx) as pool:
                 out: List[_Extracted] = []
                 for batch_res in pool.map(_extract_batch_worker, [(root_str, include_tests, b) for b in batches]):
                     out.extend(batch_res)
@@ -345,6 +420,36 @@ def _run_extraction(
         except (OSError, NotImplementedError, BrokenProcessPool):
             pass  # no usable multiprocessing here (sandbox, no sem_open, killed worker): run serially
     return _extract_batch_worker((root_str, include_tests, tasks))
+
+
+def _run_extraction(
+    root_str: str,
+    include_tests: bool,
+    tasks: List[_Task],
+    sizes: Optional[List[int]],
+) -> List[_Extracted]:
+    """Extract tasks using native Rayon workers for non-Python files and stdlib AST for Python."""
+    if not tasks:
+        return []
+    nat = _load_native_extractor()
+    if nat is None:
+        return _run_python_extraction(root_str, include_tests, tasks, sizes)
+    py_tasks: List[_Task] = []
+    py_sizes: Optional[List[int]] = [] if sizes is not None else None
+    native_tasks: List[_Task] = []
+    for i, task in enumerate(tasks):
+        if task[1] == "python":
+            py_tasks.append(task)
+            if py_sizes is not None and sizes is not None:
+                py_sizes.append(sizes[i])
+        else:
+            native_tasks.append(task)
+    out: List[_Extracted] = []
+    if native_tasks:
+        out.extend(_extract_native_batch(nat, root_str, include_tests, native_tasks))
+    if py_tasks:
+        out.extend(_run_python_extraction(root_str, include_tests, py_tasks, py_sizes))
+    return out
 
 
 def _extract_source_files(
@@ -434,29 +539,38 @@ def _build_resolution_indexes(
     )
 
 
-def _resolve_file_import(sf: SourceFile, imp_idx: int, idx: _ResolutionIndexes) -> List[str]:
-    imp = sf.imports[imp_idx]
-    if sf.language == "python":
-        return resolve_python_import(sf.rel_path, imp, idx.py_index)
-    if sf.language in ("typescript", "javascript"):
-        return resolve_ts_js_import(
-            sf.rel_path,
-            imp,
-            idx.ts_candidate_resolver,
-            tsconfig_configs=idx.ts_configs,
-            workspace_packages=idx.js_workspaces,
-        )
-    if sf.language == "go":
-        return resolve_go_import(sf.rel_path, imp, idx.go_modules, idx.go_dir_index)
-    if sf.language == "rust":
-        return resolve_rust_import(sf.rel_path, imp, idx.rs_mod_index, idx.rs_file_to_crate, idx.rs_file_mod_keys)
-    return resolve_polyglot_import(sf.rel_path, sf.language, imp, idx.all_files_set, idx.poly_index)
+def _make_file_import_resolver(sf: SourceFile, idx: _ResolutionIndexes) -> Callable[[RawImport], List[str]]:
+    rel = sf.rel_path
+    lang = sf.language
+    if lang == "python":
+        py_index = idx.py_index
+        return lambda imp: resolve_python_import(rel, imp, py_index)
+    if lang in ("typescript", "javascript"):
+        ts_res = idx.ts_candidate_resolver
+        ts_cfg = idx.ts_configs
+        js_ws = idx.js_workspaces
+        return lambda imp: resolve_ts_js_import(rel, imp, ts_res, tsconfig_configs=ts_cfg, workspace_packages=js_ws)
+    if lang == "go":
+        go_mods = idx.go_modules
+        go_dirs = idx.go_dir_index
+        return lambda imp: resolve_go_import(rel, imp, go_mods, go_dirs)
+    if lang == "rust":
+        rs_mod = idx.rs_mod_index
+        rs_crate = idx.rs_file_to_crate
+        rs_keys = idx.rs_file_mod_keys
+        return lambda imp: resolve_rust_import(rel, imp, rs_mod, rs_crate, rs_keys)
+    all_files = idx.all_files_set
+    poly = idx.poly_index
+    return lambda imp: resolve_polyglot_import(rel, lang, imp, all_files, poly)
 
 
 def _is_intrusive_import(imp: RawImport) -> bool:
-    return imp.is_wildcard or any(
-        nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__")) for nm in imp.imported_names
-    )
+    if imp.is_wildcard:
+        return True
+    for nm in imp.imported_names:
+        if nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__")):
+            return True
+    return False
 
 
 def _resolve_module_edges(
@@ -472,30 +586,44 @@ def _resolve_module_edges(
     edge_type_only: Dict[Tuple[str, str], bool] = {}
 
     for sf in source_files:
+        if not sf.imports:
+            continue
         src_mod = sf.module_id
-        for i, imp in enumerate(sf.imports):
-            targets = _resolve_file_import(sf, i, idx)
+        src_rel = sf.rel_path
+        resolve_imp = _make_file_import_resolver(sf, idx)
+        for imp in sf.imports:
+            targets = resolve_imp(imp)
             if not targets:
                 continue
             is_intrusive = _is_intrusive_import(imp)
             is_type = imp.kind == "type_import"
+            imp_line = imp.line
+            imp_raw = imp.raw_target
+            imp_kind = imp.kind
             for tgt_rel in targets:
                 tgt_mod = file_to_module.get(tgt_rel)
                 if not tgt_mod or tgt_mod == src_mod:
                     continue
                 pair = (src_mod, tgt_mod)
-                edge_sites[pair][(sf.rel_path, tgt_rel, imp.line, imp.raw_target)] = imp.kind
+                edge_sites[pair][(src_rel, tgt_rel, imp_line, imp_raw)] = imp_kind
                 if is_intrusive:
                     edge_intrusive.add(pair)
                 edge_type_only[pair] = edge_type_only.get(pair, True) and is_type
 
     edges: List[DependencyEdge] = []
     for pair in sorted(edge_sites):
-        sites = sorted(edge_sites[pair].items(), key=lambda site: (site[0][0], site[0][2], site[0][1]))
-        evidences = tuple(
-            DependencyEvidence(source_file=src_rel, target_file=tgt_rel, line=line, raw_import=raw, kind=kind)
-            for (src_rel, tgt_rel, line, raw), kind in sites
-        )
+        site_map = edge_sites[pair]
+        if len(site_map) == 1:
+            (src_rel, tgt_rel, line, raw), kind = next(iter(site_map.items()))
+            evidences: Tuple[DependencyEvidence, ...] = (
+                DependencyEvidence(source_file=src_rel, target_file=tgt_rel, line=line, raw_import=raw, kind=kind),
+            )
+        else:
+            sites = sorted(site_map.items(), key=lambda site: (site[0][0], site[0][2], site[0][1]))
+            evidences = tuple(
+                DependencyEvidence(source_file=src_rel, target_file=tgt_rel, line=line, raw_import=raw, kind=kind)
+                for (src_rel, tgt_rel, line, raw), kind in sites
+            )
         strength = (
             "intrusive"
             if pair in edge_intrusive
