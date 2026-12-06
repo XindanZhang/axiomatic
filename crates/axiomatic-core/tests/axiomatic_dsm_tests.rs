@@ -352,3 +352,25 @@ fn dsm_sdp_zone_of_pain_dedup_optimizer_allowlist_and_diff() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn what_if_handles_scc_over_35_edges_cap() {
+    // 10-node strongly connected graph with 45 cycle edges (> 35 candidate cap)
+    let mut files = Vec::new();
+    let mut edges = Vec::new();
+    for i in 0..10 {
+        files.push(stub_file(&format!("m{i}"), 40, 5, 0, 1));
+    }
+    for i in 0..10 {
+        for step in 1..=5 {
+            let j = (i + step) % 10;
+            edges.push(stub_edge(&format!("m{i}"), &format!("m{j}"), 1 + (i % 3)));
+        }
+    }
+    let eval = evaluate_dsm(&files, edges, "file");
+    assert_eq!(eval.summary.scc_count, 1);
+    assert!(eval.edges.len() > 35);
+    let cuts = simulate_what_if_cuts(&eval, 5);
+    assert!(!cuts.is_empty());
+    assert!(cuts.len() <= 5);
+}

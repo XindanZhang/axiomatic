@@ -7,7 +7,7 @@ use tree_sitter::Node;
 use crate::ast_helpers::{node_text, unwrap_type_name};
 use crate::extract_ts_syntax::{
     check_ts_pass_through, extract_param_info, extract_ts_return_type, has_keyword_child,
-    member_chain, strip_quotes, ts_method_mutates_this,
+    member_chain, strip_quotes,
 };
 use crate::extract_types::{CodeSmellData, RawImportData};
 use crate::semantic_types::{FileSemantics, ImportBinding, ReExportSpec, SymbolDef};
@@ -514,7 +514,7 @@ impl<'a> DeclCollector<'a> {
                         } else {
                             None
                         };
-                        let mutates_self = body_node.map(|b| ts_method_mutates_this(b, self.src));
+                        let mutates_self = body_node.map(|_| false);
                         methods.push(SymbolDef {
                             name: mname,
                             kind: "method".to_string(),

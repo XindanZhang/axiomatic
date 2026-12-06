@@ -245,64 +245,27 @@ pub fn extract_rust_params(fn_node: Node<'_>, src: &[u8]) -> (Vec<(String, Strin
     (params, self_kind)
 }
 
-/// Return true if a Rust `&self` / `self` method body mutates interior state (`borrow_mut`, `lock`, `self.x = ...`).
-pub fn rust_body_has_interior_mut(body: Node<'_>, src: &[u8]) -> bool {
-    let mut stack = vec![body];
-    let mut steps = 0usize;
-    while let Some(n) = stack.pop() {
-        steps += 1;
-        if steps > 4096 {
-            break;
-        }
-        match n.kind() {
-            "assignment_expression" | "compound_assignment_expr" => {
-                if let Some(left) = n.child_by_field_name("left") {
-                    if let Some((root, parts)) = rust_field_chain(left, src) {
-                        if root == "self" && !parts.is_empty() {
-                            return true;
-                        }
-                    }
-                }
-            }
-            "call_expression" => {
-                if let Some(func) = n.child_by_field_name("function") {
-                    if let Some((root, parts)) = rust_field_chain(func, src) {
-                        if root == "self" && parts.len() >= 2 {
-                            let m = parts.last().map(String::as_str).unwrap_or("");
-                            if matches!(
-                                m,
-                                "borrow_mut"
-                                    | "try_borrow_mut"
-                                    | "lock"
-                                    | "try_lock"
-                                    | "write"
-                                    | "try_write"
-                                    | "store"
-                                    | "swap"
-                                    | "fetch_add"
-                                    | "fetch_sub"
-                                    | "fetch_or"
-                                    | "fetch_and"
-                                    | "set"
-                                    | "replace"
-                                    | "take"
-                                    | "get_mut"
-                            ) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            "function_item" | "impl_item" => continue,
-            _ => {}
-        }
-        let mut cur = n.walk();
-        for ch in n.named_children(&mut cur) {
-            stack.push(ch);
-        }
-    }
-    false
+/// Return true if a Rust method name mutates interior state through a `&self` receiver.
+pub fn is_rust_interior_mut_method(method: &str) -> bool {
+    matches!(
+        method,
+        "borrow_mut"
+            | "try_borrow_mut"
+            | "lock"
+            | "try_lock"
+            | "write"
+            | "try_write"
+            | "store"
+            | "swap"
+            | "fetch_add"
+            | "fetch_sub"
+            | "fetch_or"
+            | "fetch_and"
+            | "set"
+            | "replace"
+            | "take"
+            | "get_mut"
+    )
 }
 
 /// Infer a Rust `let` initializer's concrete struct type or `@call:<target>` sentinel.

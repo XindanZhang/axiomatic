@@ -5,11 +5,12 @@ use std::collections::HashSet;
 use tree_sitter::Node;
 
 use crate::ast_helpers::{
-    finalize_file_semantics, node_text, parse_tree, unwrap_type_name, RefDeduper, TreeLang, TypeEnv,
+    finalize_file_semantics, is_mutating_method, node_text, parse_tree, unwrap_type_name,
+    RefDeduper, TreeLang, TypeEnv,
 };
 use crate::extract_go_syntax::{
     check_go_pass_through, collect_go_import_specs, extract_go_params, extract_go_return_type,
-    go_method_mutates_recv, go_selector_chain, infer_go_expr_type, is_go_pointer_receiver,
+    go_selector_chain, infer_go_expr_type, is_go_pointer_receiver,
 };
 use crate::extract_types::{
     check_god_file_smell, is_test_path, CodeSmellData, ExtractedFileData, RawImportData,
@@ -48,6 +49,7 @@ struct GoExtractor<'a> {
     total_cc: usize,
     fn_scope_cc: Vec<usize>,
     max_params: usize,
+    cur_method_mutates: bool,
 }
 
 impl<'a> GoExtractor<'a> {
@@ -71,6 +73,7 @@ impl<'a> GoExtractor<'a> {
             total_cc: 1,
             fn_scope_cc: Vec::new(),
             max_params: 0,
+            cur_method_mutates: false,
         }
     }
 
@@ -369,6 +372,8 @@ impl<'a> GoExtractor<'a> {
         }
         let return_type = extract_go_return_type(node, self.src);
 
+        let prev_mut = self.cur_method_mutates;
+        self.cur_method_mutates = false;
         let new_scope = self.fn_scope_cc.len() as i32;
         self.fn_scope_cc.push(1);
         let body_node = node.child_by_field_name("body");
@@ -382,6 +387,8 @@ impl<'a> GoExtractor<'a> {
             };
             self.walk_block(body, &env);
         }
+        let did_mut = self.cur_method_mutates;
+        self.cur_method_mutates = prev_mut;
         self.types.rollback(mark);
         let own_cc = self.fn_scope_cc[new_scope as usize];
         let pnames: HashSet<String> = params.into_iter().map(|(n, _)| n).filter(|n| !n.is_empty()).collect();
@@ -405,7 +412,7 @@ impl<'a> GoExtractor<'a> {
             if !is_ptr_recv {
                 Some(false)
             } else {
-                body_node.map(|b| go_method_mutates_recv(b, self.src, &recv_var))
+                body_node.map(|_| did_mut)
             }
         } else {
             None
@@ -620,7 +627,11 @@ impl<'a> GoExtractor<'a> {
                     if parts.len() == 1 {
                         let qual = self.types.get_concrete(&root).unwrap_or(&root).to_string();
                         self.record_ref(env.caller, &qual, &parts[0], "call", line);
-                    } else if parts.len() >= 2 && root != env.recv_var {
+                    } else if parts.len() >= 2 && !env.recv_var.is_empty() && root == env.recv_var {
+                        if is_mutating_method("go", parts.last().map(String::as_str).unwrap_or("")) {
+                            self.cur_method_mutates = true;
+                        }
+                    } else if parts.len() >= 2 {
                         if let Some(rty) = self.types.get(&root) {
                             self.sem.field_accesses.push(FieldAccessSite {
                                 receiver: root,
@@ -641,10 +652,18 @@ impl<'a> GoExtractor<'a> {
     }
 
     fn record_go_write(&mut self, target: Node<'_>, env: &GoWalkEnv<'_>, line: usize) {
-        let Some((root, parts)) = go_selector_chain(target, self.src) else {
+        if !env.recv_var.is_empty()
+            && target.kind() == "unary_expression"
+            && self.text(target).trim_start().starts_with('*')
+            && target.child_by_field_name("operand").is_some_and(|op| self.text(op).trim() == env.recv_var)
+        {
+            self.cur_method_mutates = true;
             return;
-        };
-        if parts.is_empty() || root == env.recv_var {
+        }
+        let Some((root, parts)) = go_selector_chain(target, self.src) else { return };
+        if parts.is_empty() { return; }
+        if !env.recv_var.is_empty() && root == env.recv_var {
+            self.cur_method_mutates = true;
             return;
         }
         if let Some(rty) = self.types.get(&root) {
@@ -674,23 +693,12 @@ pub fn extract_go_file(rel_path: &str, text: &str, module_id: &str) -> Extracted
     let (loc, blank, comment) = count_lines(text, "//");
     let Some(tree) = parse_tree(TreeLang::Go, text) else {
         return ExtractedFileData {
-            rel_path: rel_path.to_string(),
-            language: "go".to_string(),
-            module_id: module_id.to_string(),
-            loc,
-            blank_lines: blank,
-            comment_lines: comment,
-            public_symbols: 0,
-            private_symbols: 0,
-            abstract_symbols: 0,
-            concrete_symbols: 0,
-            cyclomatic_complexity: 1,
-            max_function_complexity: 1,
-            max_param_count: 0,
-            imports: Vec::new(),
-            smells: check_god_file_smell(rel_path, loc, 1, None),
-            is_test: is_test_path(rel_path),
-            semantics: FileSemantics::default(),
+            rel_path: rel_path.to_string(), language: "go".to_string(), module_id: module_id.to_string(),
+            loc, blank_lines: blank, comment_lines: comment,
+            public_symbols: 0, private_symbols: 0, abstract_symbols: 0, concrete_symbols: 0,
+            cyclomatic_complexity: 1, max_function_complexity: 1, max_param_count: 0,
+            imports: Vec::new(), smells: check_god_file_smell(rel_path, loc, 1, None),
+            is_test: is_test_path(rel_path), semantics: FileSemantics::default(),
         };
     };
 
@@ -702,29 +710,17 @@ pub fn extract_go_file(rel_path: &str, text: &str, module_id: &str) -> Extracted
             sym.is_dto = false;
         }
     }
-
     let max_fn_cc = ex.fn_scope_cc.into_iter().max().unwrap_or(1).min(ex.total_cc);
-    ex.smells
-        .extend(check_god_file_smell(rel_path, loc, ex.total_cc, Some(max_fn_cc)));
+    ex.smells.extend(check_god_file_smell(rel_path, loc, ex.total_cc, Some(max_fn_cc)));
     finalize_file_semantics(&mut ex.sem);
 
     ExtractedFileData {
-        rel_path: rel_path.to_string(),
-        language: "go".to_string(),
-        module_id: module_id.to_string(),
-        loc,
-        blank_lines: blank,
-        comment_lines: comment,
-        public_symbols: ex.pub_s,
-        private_symbols: ex.priv_s,
-        abstract_symbols: ex.abst_s,
-        concrete_symbols: ex.conc_s,
-        cyclomatic_complexity: ex.total_cc,
-        max_function_complexity: max_fn_cc,
-        max_param_count: ex.max_params,
-        imports: ex.imports,
-        smells: ex.smells,
-        is_test: is_test_path(rel_path),
-        semantics: ex.sem,
+        rel_path: rel_path.to_string(), language: "go".to_string(), module_id: module_id.to_string(),
+        loc, blank_lines: blank, comment_lines: comment,
+        public_symbols: ex.pub_s, private_symbols: ex.priv_s,
+        abstract_symbols: ex.abst_s, concrete_symbols: ex.conc_s,
+        cyclomatic_complexity: ex.total_cc, max_function_complexity: max_fn_cc,
+        max_param_count: ex.max_params, imports: ex.imports, smells: ex.smells,
+        is_test: is_test_path(rel_path), semantics: ex.sem,
     }
 }

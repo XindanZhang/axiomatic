@@ -263,3 +263,34 @@ fn gitignore_granularity_and_incremental_cache_invalidation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn non_utf8_bytes_and_corrupt_cache_file_recover_cleanly() {
+    let dir = temp_dir("non-utf8-corrupt");
+    fs::write(dir.join("bin_py.py"), b"# \xff\xfe bad bytes\ndef ok(x):\n    return 1 if x else 0\n").unwrap();
+    fs::write(dir.join("bin_rs.rs"), b"// \xff\xfe\npub fn ok(x: bool) -> i32 { if x { 1 } else { 0 } }\n").unwrap();
+
+    // Cold scan populates cache cleanly without panicking on invalid UTF-8 bytes
+    let res1 = run_full_scan(&dir, &scan_cfg("file", true, false)).expect("scan with non-utf8");
+    assert_eq!(res1.summary.total_files, 2);
+
+    // Corrupt any cache file written for this repo and verify recovery
+    let cache_dir = std::env::temp_dir().join("axiomatic-cache-v1");
+    if let Ok(entries) = fs::read_dir(&cache_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("bin") {
+                if let Ok(meta) = ent.metadata() {
+                    if meta.len() < 4096 {
+                        let _ = fs::write(&p, b"CORRUPT_GARBAGE_BYTES");
+                    }
+                }
+            }
+        }
+    }
+    let res2 = run_full_scan(&dir, &scan_cfg("file", true, false)).expect("recover from corrupt cache");
+    assert_eq!(res2.summary.total_files, 2);
+    assert_eq!(res2.summary.health_score, res1.summary.health_score);
+
+    let _ = fs::remove_dir_all(&dir);
+}

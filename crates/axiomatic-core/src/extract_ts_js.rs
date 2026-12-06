@@ -3,7 +3,8 @@
 use tree_sitter::Node;
 
 use crate::ast_helpers::{
-    finalize_file_semantics, node_text, parse_tree, unwrap_type_name, RefDeduper, TreeLang, TypeEnv,
+    finalize_file_semantics, is_mutating_method, node_text, parse_tree, unwrap_type_name,
+    RefDeduper, TreeLang, TypeEnv,
 };
 use crate::extract_ts_decls::{collect_ts_top_level, TsTopLevelOut};
 use crate::extract_ts_syntax::{extract_param_info, infer_ts_rhs_type, member_chain, strip_quotes};
@@ -32,6 +33,7 @@ struct TsBodyWalker<'a> {
     total_cc: usize,
     fn_scope_cc: Vec<usize>,
     max_params: usize,
+    cur_method_mutates: bool,
 }
 
 impl<'a> TsBodyWalker<'a> {
@@ -300,6 +302,11 @@ impl<'a> TsBodyWalker<'a> {
         } else {
             fn_name.clone()
         };
+        let save_this = node.kind() != "arrow_function";
+        let prev_mut = self.cur_method_mutates;
+        if save_this {
+            self.cur_method_mutates = false;
+        }
         let next_env = WalkEnv {
             scope: new_scope,
             caller: &full_caller,
@@ -310,12 +317,20 @@ impl<'a> TsBodyWalker<'a> {
         for ch in node.named_children(&mut cur) {
             self.walk(ch, &next_env);
         }
+        let did_mut = self.cur_method_mutates;
+        if save_this {
+            self.cur_method_mutates = prev_mut;
+        }
         self.types.rollback(mark);
         let own_cc = self.fn_scope_cc[new_scope as usize];
         let fn_line = self.line_of(node);
+        let is_method_def = node.kind() == "method_definition";
         for sym in self.top.sem.symbols.iter_mut().rev() {
             if sym.line == fn_line && sym.name == fn_name {
                 sym.complexity = own_cc;
+                if is_method_def && sym.mutates_self.is_some() {
+                    sym.mutates_self = Some(did_mut);
+                }
                 if own_cc > 1 {
                     sym.is_pass_through = false;
                     sym.delegate_target.clear();
@@ -355,7 +370,11 @@ impl<'a> TsBodyWalker<'a> {
                 if parts.len() == 1 {
                     let qual = self.types.get_concrete(&root).unwrap_or(&root).to_string();
                     self.record_ref(env.caller, &qual, &parts[0], "call", line);
-                } else if parts.len() >= 2 && root != "this" {
+                } else if parts.len() >= 2 && root == "this" {
+                    if is_mutating_method("typescript", parts.last().map(String::as_str).unwrap_or("")) {
+                        self.cur_method_mutates = true;
+                    }
+                } else if parts.len() >= 2 {
                     if let Some(rty) = self.types.get(&root) {
                         self.top.sem.field_accesses.push(FieldAccessSite {
                             receiver: root,
@@ -377,7 +396,11 @@ impl<'a> TsBodyWalker<'a> {
         let Some((root, parts)) = member_chain(target, self.src) else {
             return;
         };
-        if parts.is_empty() || root == "this" {
+        if parts.is_empty() {
+            return;
+        }
+        if root == "this" {
+            self.cur_method_mutates = true;
             return;
         }
         if let Some(rty) = self.types.get(&root) {
@@ -452,6 +475,7 @@ pub fn extract_ts_js_file(
         total_cc: 1,
         fn_scope_cc: Vec::new(),
         max_params: 0,
+        cur_method_mutates: false,
     };
     let env = WalkEnv {
         scope: -1,
