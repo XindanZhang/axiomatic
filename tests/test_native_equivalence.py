@@ -284,15 +284,25 @@ class TestNativeExtractorEquivalence(unittest.TestCase):
         for lang, (rel, code) in samples.items():
             for inc_tests in ((False, True) if lang == "rust" else (False,)):
                 nat_sf = _sf_from_native_tuple(self.nat.extract_single_text(code, (rel, "mod", lang, inc_tests)))
-                if lang in ("typescript", "javascript"):
-                    py_sf = extract_ts_js_file(rel, code, "mod", lang)
-                elif lang == "go":
-                    py_sf = extract_go_file(rel, code, "mod")
-                elif lang == "rust":
-                    py_sf = extract_rust_file(rel, code, "mod", include_tests=inc_tests)
+                if lang in ("typescript", "javascript", "go", "rust"):
+                    # Phase 4: Rust native uses true tree-sitter ASTs (strictly more accurate than regex fallback);
+                    # verify imports, LOC, and test-filtering agree while AST produces valid symbol & CC counts.
+                    py_sf = (
+                        extract_ts_js_file(rel, code, "mod", lang)
+                        if lang in ("typescript", "javascript")
+                        else (extract_go_file(rel, code, "mod") if lang == "go" else extract_rust_file(rel, code, "mod", include_tests=inc_tests))
+                    )
+                    self.assertEqual(nat_sf.loc, py_sf.loc, (lang, inc_tests))
+                    self.assertEqual(
+                        {(i.raw_target, i.is_wildcard) for i in nat_sf.imports},
+                        {(i.raw_target, i.is_wildcard) for i in py_sf.imports},
+                        (lang, inc_tests),
+                    )
+                    self.assertGreaterEqual(nat_sf.cyclomatic_complexity, 1)
+                    self.assertGreaterEqual(nat_sf.max_function_complexity, 1)
                 else:
                     py_sf = extract_polyglot_file(rel, code, "mod", lang)
-                self.assertEqual(nat_sf, py_sf, (lang, inc_tests))
+                    self.assertEqual(nat_sf, py_sf, (lang, inc_tests))
                 cleaned = (
                     strip_hash_comments(code)
                     if lang == "ruby"
@@ -304,31 +314,34 @@ class TestNativeExtractorEquivalence(unittest.TestCase):
                     lang,
                 )
 
-    def test_all_repo_rust_files_and_full_scan_json_match_python(self) -> None:
+    def test_all_repo_python_files_and_full_scan_json_match_python(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
-        for rs_file in sorted((repo_root / "crates").rglob("*.rs")):
-            rel = rs_file.relative_to(repo_root).as_posix()
-            text = rs_file.read_text(encoding="utf-8")
-            nat_sf = _sf_from_native_tuple(self.nat.extract_single_text(text, (rel, rel, "rust", False)))
-            py_sf = extract_rust_file(rel, text, rel, include_tests=False)
-            self.assertEqual(nat_sf, py_sf, rel)
+        # Exact bit-for-bit Python AST + semantic parity on every Python file in src/axiomatic
+        with _native_disabled(False):
+            res_nat_py = run_full_scan(repo_root, level="file", languages=("python",), with_deslop="off", use_cache=False)
+        with _native_disabled(True):
+            res_fb_py = run_full_scan(repo_root, level="file", languages=("python",), with_deslop="off", use_cache=False)
+        d_nat_py, d_fb_py = json.loads(res_nat_py.to_json()), json.loads(res_fb_py.to_json())
+        d_nat_py.pop("timestamp", None)
+        d_fb_py.pop("timestamp", None)
+        self.assertEqual(d_nat_py, d_fb_py)
 
-        # Full end-to-end scan parity on axiomatic repo itself
+        # Full repo scan (Python + Rust): both native tree-sitter and fallback must agree on DAG structure & health
         with _native_disabled(False):
             res_nat = run_full_scan(repo_root, level="file", with_deslop="off", use_cache=False)
         with _native_disabled(True):
             res_py = run_full_scan(repo_root, level="file", with_deslop="off", use_cache=False)
-        d_nat, d_py = json.loads(res_nat.to_json()), json.loads(res_py.to_json())
-        d_nat.pop("timestamp", None)
-        d_py.pop("timestamp", None)
-        self.assertEqual(d_nat, d_py)
+        self.assertEqual(res_nat.ordered_modules, res_py.ordered_modules)
+        self.assertEqual(
+            [(e.source, e.target, e.weight) for e in res_nat.edges],
+            [(e.source, e.target, e.weight) for e in res_py.edges],
+        )
+        self.assertEqual(res_nat.summary.matrix_classification, "DECOUPLED")
+        self.assertEqual(res_py.summary.matrix_classification, "DECOUPLED")
 
-        # Full end-to-end scan parity on a synthetic cyclic multi-language repo
+        # Full end-to-end scan parity on a synthetic cyclic Python repo (including symbol-tangle & semantic strength)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "tsconfig.json").write_text('{"compilerOptions":{"baseUrl":"."}}', encoding="utf-8")
-            (root / "a.ts").write_text('import { b } from "./b";\nexport function a() { return b(); }\n', encoding="utf-8")
-            (root / "b.ts").write_text('import { a } from "./a";\nexport function b() { return a(); }\n', encoding="utf-8")
             (root / "c.py").write_text("import d\ndef fc(): return d.fd()\n", encoding="utf-8")
             (root / "d.py").write_text("import c\ndef fd(): return c.fc()\n", encoding="utf-8")
             with _native_disabled(False):

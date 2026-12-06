@@ -155,6 +155,34 @@ pub fn strip_c_style_comments(code: &str, rust_lifetimes: bool) -> String {
     }
 }
 
+fn try_skip_c_comment(code: &str, i: usize, copy_from: &mut usize, out: &mut String) -> Option<usize> {
+    let bytes = code.as_bytes();
+    if bytes[i] != b'/' {
+        return None;
+    }
+    match bytes.get(i + 1) {
+        Some(&b'/') => {
+            out.push_str(&code[*copy_from..i]);
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            *copy_from = j;
+            Some(j)
+        }
+        Some(&b'*') => {
+            let end = find_block_comment_end(bytes, i)?;
+            out.push_str(&code[*copy_from..i]);
+            for _ in 0..bytes[i..end].iter().filter(|&&c| c == b'\n').count() {
+                out.push('\n');
+            }
+            *copy_from = end;
+            Some(end)
+        }
+        _ => None,
+    }
+}
+
 fn strip_plain_c_comments(code: &str) -> String {
     let bytes = code.as_bytes();
     let len = bytes.len();
@@ -165,29 +193,9 @@ fn strip_plain_c_comments(code: &str) -> String {
     while i < len {
         let b = bytes[i];
         if matches!(b, b'"' | b'\'' | b'`') {
-            if let Some(end) = match_c_string(code, i, b, b == b'`') {
-                i = end;
-                continue;
-            }
-            i += 1;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            out.push_str(&code[copy_from..i]);
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            copy_from = i;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            if let Some(end) = find_block_comment_end(bytes, i) {
-                out.push_str(&code[copy_from..i]);
-                for _ in 0..bytes[i..end].iter().filter(|&&c| c == b'\n').count() {
-                    out.push('\n');
-                }
-                i = end;
-                copy_from = i;
-            } else {
-                i += 1;
-            }
+            i = match_c_string(code, i, b, b == b'`').unwrap_or(i + 1);
+        } else if let Some(next_i) = try_skip_c_comment(code, i, &mut copy_from, &mut out) {
+            i = next_i;
         } else {
             i += 1;
         }
@@ -213,27 +221,10 @@ fn strip_rust_comments(code: &str) -> String {
                 continue;
             }
         }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            out.push_str(&code[copy_from..i]);
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            copy_from = i;
+        if let Some(next_i) = try_skip_c_comment(code, i, &mut copy_from, &mut out) {
+            i = next_i;
             prev_is_word = false;
             continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            if let Some(end) = find_block_comment_end(bytes, i) {
-                out.push_str(&code[copy_from..i]);
-                for _ in 0..bytes[i..end].iter().filter(|&&c| c == b'\n').count() {
-                    out.push('\n');
-                }
-                i = end;
-                copy_from = i;
-                prev_is_word = false;
-                continue;
-            }
         }
         let ch = code[i..].chars().next().unwrap_or('\0');
         prev_is_word = is_py_word_char(ch);

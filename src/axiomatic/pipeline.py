@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from axiomatic.allowlist import filter_actions_with_allowlist, load_allowlist
 from axiomatic.deslop_bridge import run_deslop_bridge
 from axiomatic.dsm import evaluate_dsm
-from axiomatic.extractors import scan_repository
+from axiomatic.extractors import scan_repository_with_semantics
 from axiomatic.models import CodeSmell, ExternalFinding, ScanResult
 from axiomatic.optimizer import (
     build_optimization_playbook,
@@ -33,7 +33,7 @@ def run_full_scan(
     root = repo_root.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Repository path does not exist or is not a directory: {root}")
-    granularity, source_files, raw_edges = scan_repository(
+    granularity, source_files, raw_edges, semantic_report = scan_repository_with_semantics(
         root,
         level=level,
         languages=languages,
@@ -68,6 +68,7 @@ def run_full_scan(
         smells=all_smells,
         what_if_cuts=what_if_cuts,
         external_findings=ext_findings,
+        semantic=semantic_report,
     )
 
     suppressed: tuple[str, ...] = ()

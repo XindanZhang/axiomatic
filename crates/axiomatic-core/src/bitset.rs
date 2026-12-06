@@ -10,21 +10,6 @@ pub fn popcount_slice(words: &[u64]) -> usize {
     total
 }
 
-/// Exact Python `round(total_ones / (n * n), 4)` (IEEE-754 decimal ties-to-even).
-pub fn round_propagation_cost(total_ones: u64, n: usize) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-    let denom = (n as f64) * (n as f64);
-    let val = (total_ones as f64) / denom;
-    let scaled = val * 10_000.0;
-    let frac_from_half = (scaled - scaled.floor() - 0.5).abs();
-    if frac_from_half > 1e-9 {
-        return scaled.round_ties_even() / 10_000.0;
-    }
-    format!("{val:.4}").parse::<f64>().unwrap_or(0.0)
-}
-
 /// Contiguous row-major bitset matrix (`rows x words` of `u64`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitMatrix {
@@ -67,11 +52,22 @@ impl BitMatrix {
             self.data[d_off + w] |= self.data[s_off + w];
         }
     }
+
+    /// Resize backing storage if needed and set active row count.
+    #[inline]
+    pub fn ensure_rows(&mut self, rows: usize) {
+        let need = rows * self.words;
+        if self.data.len() < need {
+            self.data.resize(need, 0);
+        }
+        self.rows = rows;
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{popcount_slice, round_propagation_cost, BitMatrix};
+    use super::{popcount_slice, BitMatrix};
+    use crate::rounding::round_propagation_cost;
 
     #[test]
     fn bit_matrix_ops_and_rounding() {

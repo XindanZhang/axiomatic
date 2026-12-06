@@ -1,4 +1,4 @@
-//! Thin PyO3 bridge exposing `axiomatic-core`'s multi-threaded static extractors.
+//! Thin PyO3 bridge exposing `axiomatic-core`'s multi-threaded static extractors and semantic scanner.
 
 use std::path::PathBuf;
 
@@ -13,6 +13,8 @@ use axiomatic_core::extract_batch::{
 use axiomatic_core::extract_types::ExtractedFileData;
 use axiomatic_core::fn_complexity::estimate_max_function_complexity as core_max_fn_cc;
 use axiomatic_core::line_scan::count_lines as core_count_lines;
+use axiomatic_core::repo_scanner::scan_repository as core_scan_repository;
+use axiomatic_core::scan_types::ScanConfig;
 use pyo3::prelude::{pyfunction, wrap_pyfunction, Bound, PyModule, PyModuleMethods, PyResult, Python};
 
 type RawImportTuple = (String, usize, String, bool, Vec<String>);
@@ -28,8 +30,42 @@ type ExtractedFileTuple = (
     bool,
 );
 type ExtractedBatchTuple = (String, i64, u64, ExtractedFileTuple);
+type FileSemSummaryTuple = (bool, Option<usize>, usize, usize, bool);
+type NativeFileTuple = (ExtractedFileTuple, FileSemSummaryTuple);
+type EvidenceTuple = (String, String, usize, String, String);
+type NativeEdgeTuple = (String, String, usize, Vec<EvidenceTuple>, String, usize);
+type SymbolCycleTuple = (Vec<String>, Vec<String>, Vec<String>);
+type NativeSemanticReportTuple = (
+    Vec<SymbolCycleTuple>,
+    Vec<String>,
+    Vec<(String, String)>,
+    Vec<(String, usize)>,
+);
+type ScanOptsTuple = (String, Option<Vec<String>>, bool, Vec<String>, bool);
+type NativeScanRepoTuple = (
+    String,
+    Vec<NativeFileTuple>,
+    Vec<NativeEdgeTuple>,
+    NativeSemanticReportTuple,
+);
 
-fn file_to_tuple(f: ExtractedFileData) -> ExtractedFileTuple {
+fn file_to_tuple(f: ExtractedFileData) -> (ExtractedFileTuple, FileSemSummaryTuple) {
+    let pub_fn_count = if f.semantics.has_ast_semantics {
+        f.semantics
+            .symbols
+            .iter()
+            .filter(|s| s.is_public && matches!(s.kind.as_str(), "fn" | "method"))
+            .count()
+    } else {
+        0
+    };
+    let sem_summary = (
+        f.semantics.has_ast_semantics,
+        f.semantics.op_public_symbols,
+        pub_fn_count,
+        f.semantics.pass_through_count,
+        f.semantics.is_schema_file,
+    );
     let imports = f
         .imports
         .into_iter()
@@ -52,7 +88,49 @@ fn file_to_tuple(f: ExtractedFileData) -> ExtractedFileTuple {
         f.max_function_complexity,
         f.max_param_count,
     );
-    (f.rel_path, f.language, f.module_id, metrics, imports, smells, f.is_test)
+    (
+        (f.rel_path, f.language, f.module_id, metrics, imports, smells, f.is_test),
+        sem_summary,
+    )
+}
+
+#[pyfunction]
+fn scan_repository_native(
+    py: Python<'_>,
+    root_str: &str,
+    opts: ScanOptsTuple,
+) -> NativeScanRepoTuple {
+    let (level, languages, include_tests, exclude_patterns, use_cache) = opts;
+    let root = PathBuf::from(root_str);
+    let cfg = ScanConfig {
+        level,
+        languages,
+        include_tests,
+        exclude_patterns,
+        with_deslop: "off".to_string(),
+        allowlist_path: None,
+        use_cache,
+    };
+    let (granularity, files, edges, report) = py.detach(|| core_scan_repository(&root, &cfg));
+    let py_files = files.into_iter().map(file_to_tuple).collect();
+    let py_edges = edges
+        .into_iter()
+        .map(|e| {
+            let evs = e
+                .evidences
+                .into_iter()
+                .map(|ev| (ev.source_file, ev.target_file, ev.line, ev.raw_import, ev.kind))
+                .collect();
+            (e.source, e.target, e.weight, evs, e.strength, e.distance)
+        })
+        .collect();
+    let py_report = (
+        report.symbol_cycles,
+        report.covered_modules.into_iter().collect(),
+        report.field_leak_edges.into_iter().collect(),
+        report.module_pass_throughs.into_iter().collect(),
+    );
+    (granularity, py_files, py_edges, py_report)
 }
 
 #[pyfunction]
@@ -66,7 +144,7 @@ fn extract_files_batch(
     let items = py.detach(|| core_extract_files_batch(&root, include_tests, &tasks));
     items
         .into_iter()
-        .map(|item| (item.rel_path, item.mtime_ns, item.size, file_to_tuple(item.file)))
+        .map(|item| (item.rel_path, item.mtime_ns, item.size, file_to_tuple(item.file).0))
         .collect()
 }
 
@@ -78,7 +156,7 @@ fn extract_single_text(
 ) -> ExtractedFileTuple {
     let (rel_path, module_id, language, include_tests) = meta;
     let data = py.detach(|| core_extract_single_text(rel_path, text, module_id, language, include_tests));
-    file_to_tuple(data)
+    file_to_tuple(data).0
 }
 
 #[pyfunction]
@@ -107,6 +185,7 @@ fn estimate_max_function_complexity(py: Python<'_>, cleaned_code: &str, language
 }
 
 pub fn register_extract_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(scan_repository_native, m)?)?;
     m.add_function(wrap_pyfunction!(extract_files_batch, m)?)?;
     m.add_function(wrap_pyfunction!(extract_single_text, m)?)?;
     m.add_function(wrap_pyfunction!(strip_c_style_comments, m)?)?;

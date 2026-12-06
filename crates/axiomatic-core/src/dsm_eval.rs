@@ -11,8 +11,6 @@ use crate::extract_types::ExtractedFileData;
 use crate::rounding::round_py;
 use crate::scc::{analyze_dsm, DsmAnalysis};
 
-const COGNITIVE_INTERFACE_LIMIT: usize = 7;
-
 /// Complete native DSM evaluation retaining `(graph, analysis)` for zero-copy what-if & zero-cycle replay.
 pub struct DsmEvaluation {
     pub ordered_modules: Vec<String>,
@@ -26,6 +24,7 @@ pub struct DsmEvaluation {
     pub graph_index: HashMap<String, u32>,
     pub graph: CsrDigraph,
     pub analysis: DsmAnalysis,
+    pub shallow_modules: BTreeSet<String>,
 }
 
 fn strength_rank(s: &str) -> u8 {
@@ -257,12 +256,10 @@ fn compute_single_module_metric(inp: &ModuleEvalInputs<'_>) -> (ModuleMetrics, b
     } else {
         0.0
     };
-    let loc_per_pub = (loc as f64) / (pub_s.max(1) as f64);
-    let depth_score = round_py(
-        (loc_per_pub * (1.2 - 0.5 * exposure) * 1.5).min(100.0),
-        1,
+    let (depth_score, is_shallow) = crate::semantic_checks::compute_semantic_module_depth(
+        inp.files,
+        (loc, pub_s, priv_s, cc, exposure),
     );
-    let is_shallow = pub_s > COGNITIVE_INTERFACE_LIMIT && pub_s >= priv_s && loc_per_pub < 18.0;
     let is_god = loc >= 1200 || (cc >= 150 && (inp.ca + inp.ce) >= 6);
 
     let cycle_factor = if inp.scc_id.is_some() { 1.5 } else { 0.0 };
@@ -575,6 +572,7 @@ pub fn evaluate_dsm(
         .collect();
 
     let mut modules_metrics: HashMap<String, ModuleMetrics> = HashMap::with_capacity(n_mods);
+    let mut shallow_set: BTreeSet<String> = BTreeSet::new();
     let mut zone_pain = 0usize;
     let mut zone_useless = 0usize;
     let mut shallow_count = 0usize;
@@ -612,6 +610,7 @@ pub fn evaluate_dsm(
         }
         if is_sh {
             shallow_count += 1;
+            shallow_set.insert(mod_name.clone());
         }
         if is_gd {
             god_count += 1;
@@ -713,5 +712,6 @@ pub fn evaluate_dsm(
         graph_index,
         graph,
         analysis,
+        shallow_modules: shallow_set,
     }
 }

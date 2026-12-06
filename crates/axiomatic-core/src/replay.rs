@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 
-use crate::bitset::{popcount_slice, round_propagation_cost, BitMatrix};
+use crate::bitset::{popcount_slice, BitMatrix};
 use crate::csr::CsrDigraph;
 use crate::cut_plan::{plan_scc_cuts, Cut, PlanConfig};
+use crate::rounding::round_propagation_cost;
 use crate::scc::{local_cut_eval, DsmAnalysis, LocalEval};
 
 #[inline]
@@ -48,7 +49,6 @@ struct SccContext {
 
 /// Reusable scratch buffers eliminating per-SCC and per-candidate multi-MB `BitMatrix` allocations.
 struct ReplayScratch {
-    words: usize,
     static_dep: BitMatrix,
     anc_cur: BitMatrix,
     anc_gen: Vec<u32>,
@@ -60,7 +60,6 @@ impl ReplayScratch {
     fn new(n: usize) -> Self {
         let words = n.div_ceil(64);
         Self {
-            words,
             static_dep: BitMatrix::new(0, n),
             anc_cur: BitMatrix::new(0, n),
             anc_gen: Vec::new(),
@@ -70,15 +69,8 @@ impl ReplayScratch {
     }
 
     fn ensure_anc(&mut self, num_anc: usize) {
-        let need = num_anc * self.words;
-        if self.static_dep.data.len() < need {
-            self.static_dep.data.resize(need, 0);
-        }
-        self.static_dep.rows = num_anc;
-        if self.anc_cur.data.len() < need {
-            self.anc_cur.data.resize(need, 0);
-        }
-        self.anc_cur.rows = num_anc;
+        self.static_dep.ensure_rows(num_anc);
+        self.anc_cur.ensure_rows(num_anc);
         if self.anc_gen.len() < num_anc {
             self.anc_gen.resize(num_anc, 0);
         }

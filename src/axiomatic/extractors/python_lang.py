@@ -7,6 +7,8 @@ from collections import deque
 from typing import Deque, Dict, Iterator, List, Set, Tuple, cast
 
 from axiomatic.extractors.common import check_god_file_smell, count_lines, is_test_path
+from axiomatic.extractors.python_sem import extract_python_semantics_from_tree
+from axiomatic.extractors.sem_types import PyFileSemantics
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
 _ABSTRACT_BASES = {"ABC", "ABCMeta", "Protocol", "Generic", "Interface", "TypedDict", "NamedTuple"}
@@ -206,8 +208,8 @@ def _collect_import_from(
             )
 
 
-def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
-    """Parse a Python source file using the stdlib AST."""
+def extract_python_file_with_sem(rel_path: str, text: str, module_id: str) -> Tuple[SourceFile, PyFileSemantics]:
+    """Parse a Python source file using the stdlib AST with semantic inventory."""
     loc, blank, comment = count_lines(text, comment_prefix="#")
     imports: List[RawImport] = []
     smells: List[CodeSmell] = []
@@ -233,11 +235,12 @@ def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
             imports=(),
             smells=tuple(smells),
             is_test=is_test_path(rel_path),
-        )
+        ), PyFileSemantics()
 
     public_symbols, private_symbols, abstract_symbols, concrete_symbols = _collect_top_level_symbols(
         tree, rel_path, smells
     )
+    sem = extract_python_semantics_from_tree(rel_path, tree)
     total_cc = 1
     fn_scope_cc: List[int] = []
     max_params = 0
@@ -271,7 +274,7 @@ def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
     max_fn_cc = max(fn_scope_cc, default=1)
     smells.extend(check_god_file_smell(rel_path, loc, total_cc, max_fn_complexity=max_fn_cc))
 
-    return SourceFile(
+    sf = SourceFile(
         rel_path=rel_path,
         language="python",
         module_id=module_id,
@@ -288,7 +291,19 @@ def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
         imports=tuple(imports),
         smells=tuple(smells),
         is_test=is_test_path(rel_path),
+        has_ast_semantics=sem.has_ast_semantics,
+        op_public_symbols=sem.op_public_symbols,
+        pub_fn_count=sem.pub_fn_count,
+        pass_through_count=sem.pass_through_count,
+        is_schema_file=sem.is_schema_file,
     )
+    return sf, sem
+
+
+def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
+    """Extract Python AST imports, symbols, cyclomatic complexity, and smells."""
+    sf, _ = extract_python_file_with_sem(rel_path, text, module_id)
+    return sf
 
 
 def build_python_index(py_files: List[str]) -> Dict[str, str]:

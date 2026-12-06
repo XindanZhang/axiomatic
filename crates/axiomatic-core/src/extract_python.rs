@@ -9,10 +9,12 @@ use ruff_python_ast::{
 };
 use ruff_python_parser::parse_module;
 
+use crate::extract_python_sem::extract_python_semantics;
 use crate::extract_types::{
     check_god_file_smell, is_test_path, CodeSmellData, ExtractedFileData, RawImportData,
 };
 use crate::line_scan::{count_lines, LineLocator};
+use crate::semantic_types::FileSemantics;
 
 fn is_abstract_base_name(name: &str) -> bool {
     matches!(
@@ -349,57 +351,56 @@ fn count_stmt_expr_branches(stmt: &Stmt) -> usize {
             }
             c.visit_expr(&ta.value);
         }
+        Stmt::Assign(_)
+        | Stmt::AugAssign(_)
+        | Stmt::AnnAssign(_)
+        | Stmt::For(_)
+        | Stmt::While(_)
+        | Stmt::If(_)
+        | Stmt::With(_)
+        | Stmt::Match(_)
+        | Stmt::Raise(_)
+        | Stmt::Assert(_)
+        | Stmt::Expr(_) => visit_non_def_stmt_exprs(&mut c, stmt),
+        Stmt::Try(_) | Stmt::Import(_) | Stmt::ImportFrom(_) | Stmt::Global(_) | Stmt::Nonlocal(_)
+        | Stmt::Pass(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::IpyEscapeCommand(_) => {}
+    }
+    c.count
+}
+
+fn visit_non_def_stmt_exprs(c: &mut ExprBranchCounter, stmt: &Stmt) {
+    match stmt {
         Stmt::Assign(a) => {
-            for t in &a.targets {
-                c.visit_expr(t);
-            }
+            a.targets.iter().for_each(|t| c.visit_expr(t));
             c.visit_expr(&a.value);
         }
-        Stmt::AugAssign(a) => {
-            c.visit_expr(&a.target);
-            c.visit_expr(&a.value);
-        }
+        Stmt::AugAssign(a) => { c.visit_expr(&a.target); c.visit_expr(&a.value); }
         Stmt::AnnAssign(a) => {
             c.visit_expr(&a.target);
             c.visit_expr(&a.annotation);
-            if let Some(v) = &a.value {
-                c.visit_expr(v);
-            }
+            if let Some(v) = &a.value { c.visit_expr(v); }
         }
-        Stmt::For(f) => {
-            c.visit_expr(&f.target);
-            c.visit_expr(&f.iter);
-        }
+        Stmt::For(f) => { c.visit_expr(&f.target); c.visit_expr(&f.iter); }
         Stmt::While(w) => c.visit_expr(&w.test),
         Stmt::If(s) => c.visit_expr(&s.test),
         Stmt::With(w) => {
             for item in &w.items {
                 c.visit_expr(&item.context_expr);
-                if let Some(v) = &item.optional_vars {
-                    c.visit_expr(v);
-                }
+                if let Some(v) = &item.optional_vars { c.visit_expr(v); }
             }
         }
         Stmt::Match(m) => c.visit_expr(&m.subject),
         Stmt::Raise(r) => {
-            if let Some(e) = &r.exc {
-                c.visit_expr(e);
-            }
-            if let Some(cause) = &r.cause {
-                c.visit_expr(cause);
-            }
+            if let Some(e) = &r.exc { c.visit_expr(e); }
+            if let Some(cause) = &r.cause { c.visit_expr(cause); }
         }
         Stmt::Assert(a) => {
             c.visit_expr(&a.test);
-            if let Some(msg) = &a.msg {
-                c.visit_expr(msg);
-            }
+            if let Some(msg) = &a.msg { c.visit_expr(msg); }
         }
         Stmt::Expr(e) => c.visit_expr(&e.value),
-        Stmt::Try(_) | Stmt::Import(_) | Stmt::ImportFrom(_) | Stmt::Global(_) | Stmt::Nonlocal(_)
-        | Stmt::Pass(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::IpyEscapeCommand(_) => {}
+        _ => {}
     }
-    c.count
 }
 
 enum BfsItem<'a> {
@@ -567,6 +568,7 @@ fn empty_fallback_file(
         imports: Vec::new(),
         smells: check_god_file_smell(rel_path, loc, 1, None),
         is_test: is_test_path(rel_path),
+        semantics: FileSemantics::default(),
     }
 }
 
@@ -586,6 +588,7 @@ pub fn extract_python_file(rel_path: &str, text: &str, module_id: &str) -> Extra
     let mut initial_smells = Vec::new();
     let (pub_s, priv_s, abst_s, conc_s) =
         collect_top_level_symbols(body, rel_path, &locator, &mut initial_smells);
+    let semantics = extract_python_semantics(rel_path, text, body, &locator);
 
     let mut state = BfsWalkState {
         total_cc: 1,
@@ -667,6 +670,7 @@ pub fn extract_python_file(rel_path: &str, text: &str, module_id: &str) -> Extra
         imports: state.imports,
         smells: state.smells,
         is_test: is_test_path(rel_path),
+        semantics,
     }
 }
 

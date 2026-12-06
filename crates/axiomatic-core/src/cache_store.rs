@@ -8,9 +8,12 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::extract_types::{CodeSmellData, ExtractedFileData, RawImportData};
+use crate::semantic_types::{
+    FieldAccessSite, FileSemantics, ImportBinding, ReExportSpec, SymbolDef, SymbolRef,
+};
 
 const CACHE_MAGIC: &[u8; 4] = b"AXMC";
-const CACHE_SCHEMA_VERSION: u32 = 4;
+const CACHE_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Clone, Debug)]
 struct CacheEntry {
@@ -68,6 +71,10 @@ impl<'a> Reader<'a> {
         Some(self.read_bytes(1)?[0])
     }
 
+    fn read_bool(&mut self) -> Option<bool> {
+        Some(self.read_u8()? != 0)
+    }
+
     fn read_u32(&mut self) -> Option<u32> {
         let b: [u8; 4] = self.read_bytes(4)?.try_into().ok()?;
         Some(u32::from_le_bytes(b))
@@ -99,12 +106,210 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
+fn decode_sem_symbols(r: &mut Reader<'_>) -> Option<Vec<SymbolDef>> {
+    let sym_n = r.read_u32()? as usize;
+    let mut symbols = Vec::with_capacity(sym_n.min(4096));
+    for _ in 0..sym_n {
+        let name = r.read_str()?;
+        let kind = r.read_str()?;
+        let owner = r.read_str()?;
+        let flags = r.read_u8()?;
+        let delegate_target = r.read_str()?;
+        let fld_n = r.read_u32()? as usize;
+        let mut fields = Vec::with_capacity(fld_n.min(512));
+        for _ in 0..fld_n {
+            fields.push(r.read_str()?);
+        }
+        symbols.push(SymbolDef {
+            name,
+            kind,
+            owner,
+            is_public: (flags & 1) != 0,
+            is_abstract: (flags & 2) != 0,
+            is_dto: (flags & 4) != 0,
+            is_stateful: (flags & 8) != 0,
+            is_pass_through: (flags & 16) != 0,
+            delegate_target,
+            fields,
+            param_count: r.read_u32()? as usize,
+            line: r.read_u32()? as usize,
+            complexity: r.read_u32()? as usize,
+            body_lines: r.read_u32()? as usize,
+        });
+    }
+    Some(symbols)
+}
+
+fn decode_sem_imports(r: &mut Reader<'_>) -> Option<(Vec<ImportBinding>, Vec<ReExportSpec>)> {
+    let ib_n = r.read_u32()? as usize;
+    let mut import_bindings = Vec::with_capacity(ib_n.min(4096));
+    for _ in 0..ib_n {
+        let raw_target = r.read_str()?;
+        let orig_name = r.read_str()?;
+        let local_name = r.read_str()?;
+        let flags = r.read_u8()?;
+        let line = r.read_u32()? as usize;
+        import_bindings.push(ImportBinding {
+            raw_target,
+            orig_name,
+            local_name,
+            is_namespace: (flags & 1) != 0,
+            is_type_only: (flags & 2) != 0,
+            is_wildcard: (flags & 4) != 0,
+            line,
+        });
+    }
+    let re_n = r.read_u32()? as usize;
+    let mut reexports = Vec::with_capacity(re_n.min(4096));
+    for _ in 0..re_n {
+        let raw_target = r.read_str()?;
+        let orig_name = r.read_str()?;
+        let exported_name = r.read_str()?;
+        let flags = r.read_u8()?;
+        let line = r.read_u32()? as usize;
+        reexports.push(ReExportSpec {
+            raw_target,
+            orig_name,
+            exported_name,
+            is_wildcard: (flags & 1) != 0,
+            is_type_only: (flags & 2) != 0,
+            line,
+        });
+    }
+    Some((import_bindings, reexports))
+}
+
+fn decode_sem_sites(r: &mut Reader<'_>) -> Option<(Vec<FieldAccessSite>, Vec<SymbolRef>)> {
+    let fa_n = r.read_u32()? as usize;
+    let mut field_accesses = Vec::with_capacity(fa_n.min(4096));
+    for _ in 0..fa_n {
+        field_accesses.push(FieldAccessSite {
+            receiver: r.read_str()?,
+            receiver_type: r.read_str()?,
+            field: r.read_str()?,
+            chain: r.read_str()?,
+            access_kind: r.read_str()?,
+            caller_symbol: r.read_str()?,
+            caller_owner: r.read_str()?,
+            line: r.read_u32()? as usize,
+        });
+    }
+    let sr_n = r.read_u32()? as usize;
+    let mut symbol_refs = Vec::with_capacity(sr_n.min(8192));
+    for _ in 0..sr_n {
+        symbol_refs.push(SymbolRef {
+            caller: r.read_str()?,
+            qualifier: r.read_str()?,
+            callee: r.read_str()?,
+            ref_kind: r.read_str()?,
+            line: r.read_u32()? as usize,
+        });
+    }
+    Some((field_accesses, symbol_refs))
+}
+
+fn decode_semantics(r: &mut Reader<'_>) -> Option<FileSemantics> {
+    let has_ast_semantics = r.read_bool()?;
+    let package_name = r.read_str()?;
+    let has_op = r.read_bool()?;
+    let op_val = r.read_u32()? as usize;
+    let op_public_symbols = if has_op { Some(op_val) } else { None };
+    let pass_through_count = r.read_u32()? as usize;
+    let is_schema_file = r.read_bool()?;
+    let symbols = decode_sem_symbols(r)?;
+    let (import_bindings, reexports) = decode_sem_imports(r)?;
+    let (field_accesses, symbol_refs) = decode_sem_sites(r)?;
+
+    Some(FileSemantics {
+        package_name,
+        has_ast_semantics,
+        symbols,
+        import_bindings,
+        reexports,
+        field_accesses,
+        symbol_refs,
+        op_public_symbols,
+        pass_through_count,
+        is_schema_file,
+    })
+}
+
+fn encode_semantics(out: &mut Vec<u8>, sem: &FileSemantics) {
+    out.push(u8::from(sem.has_ast_semantics));
+    write_str(out, &sem.package_name);
+    out.push(u8::from(sem.op_public_symbols.is_some()));
+    write_u32(out, sem.op_public_symbols.unwrap_or(0) as u32);
+    write_u32(out, sem.pass_through_count as u32);
+    out.push(u8::from(sem.is_schema_file));
+
+    write_u32(out, sem.symbols.len() as u32);
+    for s in &sem.symbols {
+        write_str(out, &s.name);
+        write_str(out, &s.kind);
+        write_str(out, &s.owner);
+        let flags = u8::from(s.is_public)
+            | (u8::from(s.is_abstract) << 1)
+            | (u8::from(s.is_dto) << 2)
+            | (u8::from(s.is_stateful) << 3)
+            | (u8::from(s.is_pass_through) << 4);
+        out.push(flags);
+        write_str(out, &s.delegate_target);
+        write_u32(out, s.fields.len() as u32);
+        for f in &s.fields {
+            write_str(out, f);
+        }
+        write_u32(out, s.param_count as u32);
+        write_u32(out, s.line as u32);
+        write_u32(out, s.complexity as u32);
+        write_u32(out, s.body_lines as u32);
+    }
+
+    write_u32(out, sem.import_bindings.len() as u32);
+    for ib in &sem.import_bindings {
+        write_str(out, &ib.raw_target);
+        write_str(out, &ib.orig_name);
+        write_str(out, &ib.local_name);
+        let flags = u8::from(ib.is_namespace)
+            | (u8::from(ib.is_type_only) << 1)
+            | (u8::from(ib.is_wildcard) << 2);
+        out.push(flags);
+        write_u32(out, ib.line as u32);
+    }
+
+    write_u32(out, sem.reexports.len() as u32);
+    for re in &sem.reexports {
+        write_str(out, &re.raw_target);
+        write_str(out, &re.orig_name);
+        write_str(out, &re.exported_name);
+        out.push(u8::from(re.is_wildcard) | (u8::from(re.is_type_only) << 1));
+        write_u32(out, re.line as u32);
+    }
+
+    write_u32(out, sem.field_accesses.len() as u32);
+    for fa in &sem.field_accesses {
+        write_str(out, &fa.receiver);
+        write_str(out, &fa.receiver_type);
+        write_str(out, &fa.field);
+        write_str(out, &fa.chain);
+        write_str(out, &fa.access_kind);
+        write_str(out, &fa.caller_symbol);
+        write_str(out, &fa.caller_owner);
+        write_u32(out, fa.line as u32);
+    }
+
+    write_u32(out, sem.symbol_refs.len() as u32);
+    for sr in &sem.symbol_refs {
+        write_str(out, &sr.caller);
+        write_str(out, &sr.qualifier);
+        write_str(out, &sr.callee);
+        write_str(out, &sr.ref_kind);
+        write_u32(out, sr.line as u32);
+    }
+}
+
 fn decode_cache(bytes: &[u8]) -> Option<HashMap<String, CacheEntry>> {
     let mut r = Reader { buf: bytes, pos: 0 };
-    if r.read_bytes(4)? != CACHE_MAGIC {
-        return None;
-    }
-    if r.read_u32()? != CACHE_SCHEMA_VERSION {
+    if r.read_bytes(4)? != CACHE_MAGIC || r.read_u32()? != CACHE_SCHEMA_VERSION {
         return None;
     }
     let count = r.read_u32()? as usize;
@@ -125,7 +330,7 @@ fn decode_cache(bytes: &[u8]) -> Option<HashMap<String, CacheEntry>> {
         let cyclomatic_complexity = r.read_u32()? as usize;
         let max_function_complexity = r.read_u32()? as usize;
         let max_param_count = r.read_u32()? as usize;
-        let is_test = r.read_u8()? != 0;
+        let is_test = r.read_bool()?;
 
         let imp_count = r.read_u32()? as usize;
         let mut imports = Vec::with_capacity(imp_count.min(4096));
@@ -133,7 +338,7 @@ fn decode_cache(bytes: &[u8]) -> Option<HashMap<String, CacheEntry>> {
             let raw_target = r.read_str()?;
             let line = r.read_u32()? as usize;
             let kind = r.read_str()?;
-            let is_wildcard = r.read_u8()? != 0;
+            let is_wildcard = r.read_bool()?;
             let nm_count = r.read_u32()? as usize;
             let mut imported_names = Vec::with_capacity(nm_count.min(1024));
             for _ in 0..nm_count {
@@ -160,6 +365,7 @@ fn decode_cache(bytes: &[u8]) -> Option<HashMap<String, CacheEntry>> {
                 connascence_level: r.read_str()?,
             });
         }
+        let semantics = decode_semantics(&mut r)?;
 
         entries.insert(
             key,
@@ -183,6 +389,7 @@ fn decode_cache(bytes: &[u8]) -> Option<HashMap<String, CacheEntry>> {
                     imports,
                     smells,
                     is_test,
+                    semantics,
                 },
             },
         );
@@ -191,7 +398,7 @@ fn decode_cache(bytes: &[u8]) -> Option<HashMap<String, CacheEntry>> {
 }
 
 fn encode_cache(entries: &HashMap<String, CacheEntry>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(entries.len() * 96 + 16);
+    let mut out = Vec::with_capacity(entries.len() * 192 + 16);
     out.extend_from_slice(CACHE_MAGIC);
     write_u32(&mut out, CACHE_SCHEMA_VERSION);
     write_u32(&mut out, entries.len() as u32);
@@ -212,14 +419,14 @@ fn encode_cache(entries: &HashMap<String, CacheEntry>) -> Vec<u8> {
         write_u32(&mut out, sf.cyclomatic_complexity as u32);
         write_u32(&mut out, sf.max_function_complexity as u32);
         write_u32(&mut out, sf.max_param_count as u32);
-        out.push(if sf.is_test { 1 } else { 0 });
+        out.push(u8::from(sf.is_test));
 
         write_u32(&mut out, sf.imports.len() as u32);
         for imp in &sf.imports {
             write_str(&mut out, &imp.raw_target);
             write_u32(&mut out, imp.line as u32);
             write_str(&mut out, &imp.kind);
-            out.push(if imp.is_wildcard { 1 } else { 0 });
+            out.push(u8::from(imp.is_wildcard));
             write_u32(&mut out, imp.imported_names.len() as u32);
             for nm in &imp.imported_names {
                 write_str(&mut out, nm);
@@ -235,6 +442,7 @@ fn encode_cache(entries: &HashMap<String, CacheEntry>) -> Vec<u8> {
             write_str(&mut out, &sm.detail);
             write_str(&mut out, &sm.connascence_level);
         }
+        encode_semantics(&mut out, &sf.semantics);
     }
     out
 }
@@ -365,6 +573,7 @@ mod tests {
                         connascence_level: "dynamic".to_string(),
                     }],
                     is_test: false,
+                    semantics: crate::semantic_types::FileSemantics::default(),
                 },
             },
         );
@@ -380,7 +589,7 @@ mod tests {
         }
         assert!(decode_cache(b"BAD!garbage").is_none());
         let mut huge_count = b"AXMC".to_vec();
-        huge_count.extend_from_slice(&4u32.to_le_bytes());
+        huge_count.extend_from_slice(&5u32.to_le_bytes());
         huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_cache(&huge_count).is_none());
     }

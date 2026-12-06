@@ -233,6 +233,21 @@ class SourceFile:
     imports: Tuple[RawImport, ...] = ()
     smells: Tuple[CodeSmell, ...] = ()
     is_test: bool = False
+    has_ast_semantics: bool = False
+    op_public_symbols: Optional[int] = None
+    pub_fn_count: int = 0
+    pass_through_count: int = 0
+    is_schema_file: bool = False
+
+
+@dataclass(frozen=True)
+class SemanticReport:
+    """Cross-module semantic analysis summary consumed by DSM depth and optimization advisor."""
+
+    symbol_cycles: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = ()
+    covered_modules: Tuple[str, ...] = ()
+    field_leak_edges: Tuple[Tuple[str, str], ...] = ()
+    module_pass_throughs: Tuple[Tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)

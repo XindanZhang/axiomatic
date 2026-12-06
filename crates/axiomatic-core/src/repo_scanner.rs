@@ -1,10 +1,10 @@
-//! Unified multi-language repository scanner combining walk, binary cache, Rayon extraction, and edge resolution.
+//! Unified multi-language repository scanner combining walk, binary cache, Rayon extraction, and semantic edge resolution.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::cache_store::ExtractionCache;
-use crate::dsm_types::{DependencyEdge, DependencyEvidence};
+use crate::dsm_types::DependencyEdge;
 use crate::extract_batch::extract_files_batch;
 use crate::extract_types::{ExtractedFileData, RawImportData};
 use crate::path_match::{resolve_granularity, walk_repository, RepoWalkResult};
@@ -17,17 +17,11 @@ use crate::resolve_rust_poly::{
     RustResolveIndex,
 };
 use crate::resolve_ts_js::{build_ts_resolve_state, resolve_ts_js_import, TsResolveState};
-use crate::rounding::tree_distance;
 use crate::scan_types::ScanConfig;
-
-fn is_intrusive_import(imp: &RawImportData) -> bool {
-    if imp.is_wildcard {
-        return true;
-    }
-    imp.imported_names
-        .iter()
-        .any(|nm| nm.starts_with('_') && !(nm.starts_with("__") && nm.ends_with("__")))
-}
+use crate::semantic_checks::{build_semantic_module_edges, run_field_leak_and_wrapper_checks};
+use crate::semantic_index::{collect_go_same_package_edges, ResolvedImportMap, SemanticIndex};
+use crate::semantic_types::SemanticReport;
+use crate::symbol_graph::analyze_symbol_tangles;
 
 struct ResolutionIndexes<'a> {
     all_files: &'a HashSet<String>,
@@ -123,116 +117,42 @@ fn resolve_import_for_file(
     }
 }
 
-struct EdgeAccum<'a> {
-    sites: Vec<(&'a str, String, usize, &'a str, &'a str)>,
-    intrusive: bool,
-    type_only: bool,
-}
-
-fn resolve_module_edges(
+fn build_resolved_import_map(
     source_files: &[ExtractedFileData],
-    file_to_module: &HashMap<String, String>,
     idx: &mut ResolutionIndexes<'_>,
-) -> Vec<DependencyEdge> {
-    let mut pairs: HashMap<(&str, &str), EdgeAccum<'_>> =
-        HashMap::with_capacity(source_files.len() * 2);
+) -> ResolvedImportMap {
+    let mut rel_to_fi: HashMap<&str, usize> = HashMap::with_capacity(source_files.len());
+    for (i, sf) in source_files.iter().enumerate() {
+        rel_to_fi.insert(sf.rel_path.as_str(), i);
+    }
 
+    let mut resolved = Vec::with_capacity(source_files.len());
     for sf in source_files {
-        if sf.imports.is_empty() {
-            continue;
-        }
-        let src_mod = sf.module_id.as_str();
-        let src_rel = sf.rel_path.as_str();
+        let mut by_target: HashMap<String, Vec<usize>> = HashMap::new();
         for imp in &sf.imports {
             let targets = resolve_import_for_file(sf, imp, idx);
             if targets.is_empty() {
                 continue;
             }
-            let intrusive = is_intrusive_import(imp);
-            let is_type = imp.kind == "type_import";
-            let raw_t = imp.raw_target.as_str();
-            let kind_s = imp.kind.as_str();
+            let entry = by_target.entry(imp.raw_target.clone()).or_default();
             for tgt_rel in targets {
-                let Some(tgt_mod) = file_to_module.get(&tgt_rel) else {
-                    continue;
-                };
-                if tgt_mod.as_str() == src_mod {
-                    continue;
+                if let Some(&tfi) = rel_to_fi.get(tgt_rel.as_str()) {
+                    if !entry.contains(&tfi) {
+                        entry.push(tfi);
+                    }
                 }
-                let acc = pairs
-                    .entry((src_mod, tgt_mod.as_str()))
-                    .or_insert_with(|| EdgeAccum {
-                        sites: Vec::with_capacity(1),
-                        intrusive: false,
-                        type_only: true,
-                    });
-                if let Some(existing) = acc.sites.iter_mut().find(|s| {
-                    s.0 == src_rel && s.2 == imp.line && s.3 == raw_t && s.1 == tgt_rel
-                }) {
-                    existing.4 = kind_s;
-                } else {
-                    acc.sites.push((src_rel, tgt_rel, imp.line, raw_t, kind_s));
-                }
-                if intrusive {
-                    acc.intrusive = true;
-                }
-                acc.type_only = acc.type_only && is_type;
             }
         }
+        resolved.push(by_target);
     }
-
-    let mut entries: Vec<((&str, &str), EdgeAccum<'_>)> = pairs.into_iter().collect();
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-    let mut edges = Vec::with_capacity(entries.len());
-    for ((src, dst), mut acc) in entries {
-        if acc.sites.len() > 1 {
-            acc.sites.sort_by(|a, b| {
-                a.0.cmp(b.0)
-                    .then_with(|| a.2.cmp(&b.2))
-                    .then_with(|| a.1.cmp(&b.1))
-            });
-        }
-        let evidences: Vec<DependencyEvidence> = acc
-            .sites
-            .into_iter()
-            .map(|(source_file, target_file, line, raw_import, kind)| DependencyEvidence {
-                source_file: source_file.to_string(),
-                target_file,
-                line,
-                raw_import: raw_import.to_string(),
-                kind: kind.to_string(),
-            })
-            .collect();
-        let weight = evidences.len();
-        let strength = if acc.intrusive {
-            "intrusive"
-        } else if acc.type_only || weight < 4 {
-            "contract"
-        } else {
-            "model"
-        };
-        let distance = tree_distance(src, dst);
-        edges.push(DependencyEdge {
-            source: src.to_string(),
-            target: dst.to_string(),
-            weight,
-            evidences,
-            is_upper_triangle: false,
-            is_cycle_edge: false,
-            is_sdp_violation: false,
-            strength: strength.to_string(),
-            distance,
-        });
-    }
-    edges
+    resolved
 }
 
-/// Scan `repo_root` and return `(granularity_label, extracted_source_files, module_edges)`.
+/// Scan `repo_root` and return `(granularity_label, extracted_source_files, module_edges, semantic_report)`.
 pub fn scan_repository(
     repo_root: &Path,
     config: &ScanConfig,
-) -> (String, Vec<ExtractedFileData>, Vec<DependencyEdge>) {
+) -> (String, Vec<ExtractedFileData>, Vec<DependencyEdge>, SemanticReport) {
     let walk = walk_repository(
         repo_root,
         config.languages.as_deref(),
@@ -241,7 +161,7 @@ pub fn scan_repository(
         config.use_cache,
     );
     if walk.source_files.is_empty() {
-        return (config.level.clone(), Vec::new(), Vec::new());
+        return (config.level.clone(), Vec::new(), Vec::new(), SemanticReport::default());
     }
 
     let paths: Vec<String> = walk.source_files.iter().map(|d| d.rel_path.clone()).collect();
@@ -284,13 +204,21 @@ pub fn scan_repository(
     }
     cache.save();
 
-    let source_files: Vec<ExtractedFileData> = walk
+    let mut source_files: Vec<ExtractedFileData> = walk
         .source_files
         .iter()
         .filter_map(|d| by_rel.remove(&d.rel_path))
         .collect();
     let all_files: HashSet<String> = source_files.iter().map(|sf| sf.rel_path.clone()).collect();
     let mut idx = build_resolution_indexes(repo_root, &source_files, &all_files, &walk);
-    let edges = resolve_module_edges(&source_files, &file_to_module, &mut idx);
-    (granularity, source_files, edges)
+    let resolved_map = build_resolved_import_map(&source_files, &mut idx);
+
+    let sem_index = SemanticIndex::build(&mut source_files, resolved_map);
+    let mut report = SemanticReport::default();
+    let go_same_pkg = collect_go_same_package_edges(&source_files, &sem_index);
+    run_field_leak_and_wrapper_checks(&mut source_files, &sem_index, &mut report);
+    analyze_symbol_tangles(&mut source_files, &sem_index, &mut report);
+    let edges = build_semantic_module_edges(&source_files, &sem_index, go_same_pkg, &report);
+
+    (granularity, source_files, edges, report)
 }

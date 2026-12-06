@@ -49,11 +49,6 @@ def with_cut(removed: RemovedEdges, u: int, v: int) -> RemovedEdges:
     return out
 
 
-def cut_stats(graph: ModuleGraph, removed: RemovedEdges, with_pc: bool = False) -> CutStats:
-    """Exact (cyclic SCCs, modules in cycles, upper-triangle edges, propagation cost) after the cuts."""
-    return graph.cut_stats(removed, with_pc=with_pc)
-
-
 def _init_worker(graph: ModuleGraph, with_pc: bool) -> None:
     global _worker_graph, _worker_with_pc
     _worker_graph = graph
@@ -62,7 +57,7 @@ def _init_worker(graph: ModuleGraph, with_pc: bool) -> None:
 
 def _worker_eval(removed: RemovedEdges) -> CutStats:
     assert _worker_graph is not None
-    return cut_stats(_worker_graph, removed, _worker_with_pc)
+    return _worker_graph.cut_stats(removed, with_pc=_worker_with_pc)
 
 
 class CutEvaluator:
@@ -100,7 +95,7 @@ class CutEvaluator:
             except (OSError, PermissionError, BrokenProcessPool):
                 self.close()
                 self._parallel = False  # sandboxed / no fork: fall back to identical serial evaluation
-        return [cut_stats(self.graph, r, self.with_pc) for r in cut_sets]
+        return [self.graph.cut_stats(r, with_pc=self.with_pc) for r in cut_sets]
 
 
 # --------------------------------------------------------------------------------------------------
