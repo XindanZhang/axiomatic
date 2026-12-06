@@ -86,7 +86,18 @@ class TestCliAndDogfood(unittest.TestCase):
             after_data = json.loads(after_json.read_text(encoding="utf-8"))
             self.assertEqual(after_data["summary"]["matrix_classification"], "DECOUPLED")
 
-            # 5. Non-existent repository path MUST fail with exit code 2
+            # 5. --no-matrices omits dense NxN matrices from --json-out while default keeps them
+            self.assertIn("matrix", after_data)
+            self.assertIn("visibility_matrix", after_data)
+            slim_json = Path(tmp) / "slim.json"
+            rc_slim = main(["scan", str(root), "--no-cache", "--with-deslop", "off", "--json-out", str(slim_json), "--no-matrices", "--no-color"])
+            self.assertEqual(rc_slim, 0)
+            slim_data = json.loads(slim_json.read_text(encoding="utf-8"))
+            self.assertNotIn("matrix", slim_data)
+            self.assertNotIn("visibility_matrix", slim_data)
+            self.assertEqual(slim_data["summary"], after_data["summary"])
+
+            # 6. Non-existent repository path MUST fail with exit code 2
             rc_missing = main(["scan", str(Path(tmp) / "does_not_exist"), "--no-cache", "--with-deslop", "off", "--fail-on-coupled"])
             self.assertEqual(rc_missing, 2)
 

@@ -434,29 +434,38 @@ def _build_resolution_indexes(
     )
 
 
-def _resolve_file_import(sf: SourceFile, imp_idx: int, idx: _ResolutionIndexes) -> List[str]:
-    imp = sf.imports[imp_idx]
-    if sf.language == "python":
-        return resolve_python_import(sf.rel_path, imp, idx.py_index)
-    if sf.language in ("typescript", "javascript"):
-        return resolve_ts_js_import(
-            sf.rel_path,
-            imp,
-            idx.ts_candidate_resolver,
-            tsconfig_configs=idx.ts_configs,
-            workspace_packages=idx.js_workspaces,
-        )
-    if sf.language == "go":
-        return resolve_go_import(sf.rel_path, imp, idx.go_modules, idx.go_dir_index)
-    if sf.language == "rust":
-        return resolve_rust_import(sf.rel_path, imp, idx.rs_mod_index, idx.rs_file_to_crate, idx.rs_file_mod_keys)
-    return resolve_polyglot_import(sf.rel_path, sf.language, imp, idx.all_files_set, idx.poly_index)
+def _make_file_import_resolver(sf: SourceFile, idx: _ResolutionIndexes) -> Callable[[RawImport], List[str]]:
+    rel = sf.rel_path
+    lang = sf.language
+    if lang == "python":
+        py_index = idx.py_index
+        return lambda imp: resolve_python_import(rel, imp, py_index)
+    if lang in ("typescript", "javascript"):
+        ts_res = idx.ts_candidate_resolver
+        ts_cfg = idx.ts_configs
+        js_ws = idx.js_workspaces
+        return lambda imp: resolve_ts_js_import(rel, imp, ts_res, tsconfig_configs=ts_cfg, workspace_packages=js_ws)
+    if lang == "go":
+        go_mods = idx.go_modules
+        go_dirs = idx.go_dir_index
+        return lambda imp: resolve_go_import(rel, imp, go_mods, go_dirs)
+    if lang == "rust":
+        rs_mod = idx.rs_mod_index
+        rs_crate = idx.rs_file_to_crate
+        rs_keys = idx.rs_file_mod_keys
+        return lambda imp: resolve_rust_import(rel, imp, rs_mod, rs_crate, rs_keys)
+    all_files = idx.all_files_set
+    poly = idx.poly_index
+    return lambda imp: resolve_polyglot_import(rel, lang, imp, all_files, poly)
 
 
 def _is_intrusive_import(imp: RawImport) -> bool:
-    return imp.is_wildcard or any(
-        nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__")) for nm in imp.imported_names
-    )
+    if imp.is_wildcard:
+        return True
+    for nm in imp.imported_names:
+        if nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__")):
+            return True
+    return False
 
 
 def _resolve_module_edges(
@@ -472,30 +481,44 @@ def _resolve_module_edges(
     edge_type_only: Dict[Tuple[str, str], bool] = {}
 
     for sf in source_files:
+        if not sf.imports:
+            continue
         src_mod = sf.module_id
-        for i, imp in enumerate(sf.imports):
-            targets = _resolve_file_import(sf, i, idx)
+        src_rel = sf.rel_path
+        resolve_imp = _make_file_import_resolver(sf, idx)
+        for imp in sf.imports:
+            targets = resolve_imp(imp)
             if not targets:
                 continue
             is_intrusive = _is_intrusive_import(imp)
             is_type = imp.kind == "type_import"
+            imp_line = imp.line
+            imp_raw = imp.raw_target
+            imp_kind = imp.kind
             for tgt_rel in targets:
                 tgt_mod = file_to_module.get(tgt_rel)
                 if not tgt_mod or tgt_mod == src_mod:
                     continue
                 pair = (src_mod, tgt_mod)
-                edge_sites[pair][(sf.rel_path, tgt_rel, imp.line, imp.raw_target)] = imp.kind
+                edge_sites[pair][(src_rel, tgt_rel, imp_line, imp_raw)] = imp_kind
                 if is_intrusive:
                     edge_intrusive.add(pair)
                 edge_type_only[pair] = edge_type_only.get(pair, True) and is_type
 
     edges: List[DependencyEdge] = []
     for pair in sorted(edge_sites):
-        sites = sorted(edge_sites[pair].items(), key=lambda site: (site[0][0], site[0][2], site[0][1]))
-        evidences = tuple(
-            DependencyEvidence(source_file=src_rel, target_file=tgt_rel, line=line, raw_import=raw, kind=kind)
-            for (src_rel, tgt_rel, line, raw), kind in sites
-        )
+        site_map = edge_sites[pair]
+        if len(site_map) == 1:
+            (src_rel, tgt_rel, line, raw), kind = next(iter(site_map.items()))
+            evidences: Tuple[DependencyEvidence, ...] = (
+                DependencyEvidence(source_file=src_rel, target_file=tgt_rel, line=line, raw_import=raw, kind=kind),
+            )
+        else:
+            sites = sorted(site_map.items(), key=lambda site: (site[0][0], site[0][2], site[0][1]))
+            evidences = tuple(
+                DependencyEvidence(source_file=src_rel, target_file=tgt_rel, line=line, raw_import=raw, kind=kind)
+                for (src_rel, tgt_rel, line, raw), kind in sites
+            )
         strength = (
             "intrusive"
             if pair in edge_intrusive

@@ -14,12 +14,39 @@ from __future__ import annotations
 
 import heapq
 import math
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 # src index -> set of removed dst indices
 RemovedEdges = Dict[int, Set[int]]
 
 _EXACT_ORDER_MAX_NODES = 10
+
+
+def _popcount_fallback(x: int) -> int:
+    return bin(x).count("1")
+
+
+# Python 3.10+ C-level int.bit_count with Python 3.9 fallback.
+popcount: Callable[[int], int] = getattr(int, "bit_count", _popcount_fallback)
+
+
+@dataclass(frozen=True)
+class DsmGraphAnalysis:
+    """Single-pass DSM ordering, SCC condensation, and reachability bitmasks for an IndexedDigraph."""
+
+    order: List[int]
+    pos: List[int]
+    cycles: List[List[int]]
+    node_layer: List[int]
+    sccs: List[List[int]]
+    ordered_cids: List[int]
+    comp_of: List[int]
+    comp_deps: List[Set[int]]
+    comp_rdeps: List[Set[int]]
+    dep_masks: List[int]
+    rdep_masks: List[int]
+    propagation_cost: float
 
 
 # --------------------------------------------------------------------------------------------------
@@ -285,6 +312,7 @@ def _reach_masks_idx(
     comp_deps: Sequence[Set[int]],
     comp_rdeps: Sequence[Set[int]],
     bit_of: Sequence[int],
+    need_rdep: bool = True,
 ) -> Tuple[List[int], List[int], float]:
     """Transitive dependency / dependent bitmasks per SCC plus MacCormack Propagation Cost."""
     own = [0] * len(sccs)
@@ -299,15 +327,49 @@ def _reach_masks_idx(
         for d in comp_deps[cid]:
             m |= dep[d]
         dep[cid] = m
-    rdep = list(own)
-    for cid in reversed(ordered_cids):
-        m = rdep[cid]
-        for d in comp_rdeps[cid]:
-            m |= rdep[d]
-        rdep[cid] = m
-    total_ones = sum(len(sccs[cid]) * bin(dep[cid]).count("1") for cid in range(len(sccs)))
+    rdep: List[int] = []
+    if need_rdep:
+        rdep = list(own)
+        for cid in reversed(ordered_cids):
+            m = rdep[cid]
+            for d in comp_rdeps[cid]:
+                m |= rdep[d]
+            rdep[cid] = m
+    total_ones = sum(len(sccs[cid]) * popcount(dep[cid]) for cid in range(len(sccs)))
     pc = round(total_ones / (num_nodes * num_nodes), 4) if num_nodes else 0.0
     return dep, rdep, pc
+
+
+def _count_cyclic_upper_idx(
+    sccs: Sequence[Sequence[int]],
+    succ: Sequence[Sequence[int]],
+    wsucc: Sequence[Sequence[Tuple[int, int]]],
+    n: int,
+) -> Tuple[int, int, int]:
+    """Count (cyclic_sccs, modules_in_cycles, upper_triangle_edges) using only cyclic SCCs."""
+    cyc_sccs = 0
+    cyc_mods = 0
+    upper = 0
+    sc_pos: Optional[List[int]] = None
+    for comp in sccs:
+        k = len(comp)
+        if k < 2:
+            continue
+        cyc_sccs += 1
+        cyc_mods += k
+        ordered = _order_members_idx(comp, wsucc, n)
+        if sc_pos is None:
+            sc_pos = [-1] * n
+        for idx_u, u in enumerate(ordered):
+            sc_pos[u] = idx_u
+        for u in ordered:
+            pu = sc_pos[u]
+            for v in succ[u]:
+                if sc_pos[v] > pu:
+                    upper += 1
+        for u in ordered:
+            sc_pos[u] = -1
+    return cyc_sccs, cyc_mods, upper
 
 
 class IndexedDigraph:
@@ -350,6 +412,21 @@ class IndexedDigraph:
         self.index = {u: i for i, u in enumerate(self.names)}
         self.succ = [[v for v, _ in pairs] for pairs in self.wsucc]
 
+    def subgraph(self, members: Sequence[int]) -> "IndexedDigraph":
+        """Induced subgraph over ascending node indices (zero string hashing or sorting)."""
+        sub_names = [self.names[u] for u in members]
+        local = {u: i for i, u in enumerate(members)}
+        sub_wsucc: List[List[Tuple[int, int]]] = [
+            [(local[v], wt) for v, wt in self.wsucc[u] if v in local]
+            for u in members
+        ]
+        g = object.__new__(IndexedDigraph)
+        g.names = sub_names
+        g.index = {u: i for i, u in enumerate(sub_names)}
+        g.wsucc = sub_wsucc
+        g.succ = [[v for v, _ in pairs] for pairs in sub_wsucc]
+        return g
+
     def _views(
         self, removed: Optional[RemovedEdges]
     ) -> Tuple[List[List[int]], List[List[Tuple[int, int]]]]:
@@ -387,6 +464,88 @@ class IndexedDigraph:
                 order.append(u)
                 node_layer[u] = lay
         return order, cycles, node_layer
+
+    def analyze_dsm(self, removed: Optional[RemovedEdges] = None) -> DsmGraphAnalysis:
+        """Single-pass DSM ordering, SCC condensation, and transitive reachability bitmasks."""
+        n = len(self.names)
+        if n == 0:
+            return DsmGraphAnalysis([], [], [], [], [], [], [], [], [], [], [], 0.0)
+        succ, wsucc = self._views(removed)
+        sccs = _tarjan_idx(range(n), succ, n)
+        ordered_cids, layer, comp_deps, comp_rdeps = _condense_idx(sccs, enumerate(succ), n)
+        order: List[int] = []
+        cycles: List[List[int]] = []
+        node_layer = [0] * n
+        comp_of = [0] * n
+        for cid, comp in enumerate(sccs):
+            for u in comp:
+                comp_of[u] = cid
+        for cid in ordered_cids:
+            comp = sccs[cid]
+            if len(comp) >= 2:
+                comp = _order_members_idx(comp, wsucc, n)
+                cycles.append(comp)
+            lay = layer[cid]
+            for u in comp:
+                order.append(u)
+                node_layer[u] = lay
+        pos = [0] * n
+        for idx_u, u in enumerate(order):
+            pos[u] = idx_u
+        dep_masks, rdep_masks, pc = _reach_masks_idx(
+            n, sccs, ordered_cids, comp_deps=comp_deps, comp_rdeps=comp_rdeps, bit_of=pos
+        )
+        return DsmGraphAnalysis(
+            order=order,
+            pos=pos,
+            cycles=cycles,
+            node_layer=node_layer,
+            sccs=sccs,
+            ordered_cids=ordered_cids,
+            comp_of=comp_of,
+            comp_deps=comp_deps,
+            comp_rdeps=comp_rdeps,
+            dep_masks=dep_masks,
+            rdep_masks=rdep_masks,
+            propagation_cost=pc,
+        )
+
+    def local_cut_eval(
+        self,
+        removed: Optional[RemovedEdges] = None,
+        *,
+        count_upper: bool = True,
+    ) -> Tuple[List[List[int]], List[int], List[Set[int]], int, int, int]:
+        """Single-pass Tarjan + condensation + local cyclic/upper stats under `removed`."""
+        n = len(self.names)
+        succ, wsucc = self._views(removed)
+        sccs = _tarjan_idx(range(n), succ, n)
+        ordered_cids, _, comp_deps, _ = _condense_idx(sccs, enumerate(succ), n)
+        if count_upper:
+            cyc_sccs, cyc_mods, upper = _count_cyclic_upper_idx(sccs, succ, wsucc, n)
+        else:
+            cyc_sccs = sum(1 for c in sccs if len(c) >= 2)
+            cyc_mods = sum(len(c) for c in sccs if len(c) >= 2)
+            upper = 0
+        return sccs, ordered_cids, comp_deps, cyc_sccs, cyc_mods, upper
+
+    def cut_stats(
+        self,
+        removed: Optional[RemovedEdges] = None,
+        *,
+        with_pc: bool = False,
+    ) -> Tuple[int, int, int, float]:
+        """Single-pass (cyclic_sccs, modules_in_cycles, upper_triangle_edges, propagation_cost or -1.0)."""
+        n = len(self.names)
+        sccs, ordered_cids, comp_deps, cyc_sccs, cyc_mods, upper = self.local_cut_eval(removed, count_upper=True)
+        if not with_pc:
+            return cyc_sccs, cyc_mods, upper, -1.0
+        if n == 0:
+            return cyc_sccs, cyc_mods, upper, 0.0
+        _, _, pc = _reach_masks_idx(
+            n, sccs, ordered_cids, comp_deps=comp_deps, comp_rdeps=(), bit_of=range(n), need_rdep=False
+        )
+        return cyc_sccs, cyc_mods, upper, pc
 
     def components(self, removed: Optional[RemovedEdges] = None) -> List[List[int]]:
         """Strongly connected components (each ascending) under the cuts, in Tarjan completion order."""
@@ -441,8 +600,10 @@ class IndexedDigraph:
             return 0.0
         succ = self.successors(removed)
         sccs = _tarjan_idx(range(n), succ, n)
-        ordered_cids, _, deps, rdeps = _condense_idx(sccs, enumerate(succ), n)
-        _, _, pc = _reach_masks_idx(n, sccs, ordered_cids, comp_deps=deps, comp_rdeps=rdeps, bit_of=range(n))
+        ordered_cids, _, deps, _ = _condense_idx(sccs, enumerate(succ), n)
+        _, _, pc = _reach_masks_idx(
+            n, sccs, ordered_cids, comp_deps=deps, comp_rdeps=(), bit_of=range(n), need_rdep=False
+        )
         return pc
 
 

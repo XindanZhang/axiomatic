@@ -53,27 +53,35 @@ def _source_file_to_dict(sf: SourceFile) -> Dict[str, Any]:
 
 
 def _source_file_from_dict(data: Dict[str, Any], module_id: str) -> SourceFile:
-    imports = tuple(
-        RawImport(
-            raw_target=str(i["raw_target"]),
-            line=int(i["line"]),
-            kind=str(i.get("kind", "import")),
-            is_wildcard=bool(i.get("is_wildcard", False)),
-            imported_names=tuple(map(str, i.get("imported_names", ()))),
+    raw_imports = data.get("imports")
+    if raw_imports:
+        imports = tuple(
+            RawImport(
+                raw_target=str(i["raw_target"]),
+                line=int(i["line"]),
+                kind=str(i.get("kind", "import")),
+                is_wildcard=bool(i.get("is_wildcard", False)),
+                imported_names=tuple(map(str, i["imported_names"])) if i.get("imported_names") else (),
+            )
+            for i in raw_imports
         )
-        for i in data.get("imports", ())
-    )
-    smells = tuple(
-        CodeSmell(
-            kind=str(s["kind"]),
-            file=str(s["file"]),
-            line=int(s["line"]),
-            symbol=str(s["symbol"]),
-            detail=str(s["detail"]),
-            connascence_level=str(s.get("connascence_level", "static")),
+    else:
+        imports = ()
+    raw_smells = data.get("smells")
+    if raw_smells:
+        smells = tuple(
+            CodeSmell(
+                kind=str(s["kind"]),
+                file=str(s["file"]),
+                line=int(s["line"]),
+                symbol=str(s["symbol"]),
+                detail=str(s["detail"]),
+                connascence_level=str(s.get("connascence_level", "static")),
+            )
+            for s in raw_smells
         )
-        for s in data.get("smells", ())
-    )
+    else:
+        smells = ()
     return SourceFile(
         rel_path=str(data["rel_path"]),
         language=str(data["language"]),

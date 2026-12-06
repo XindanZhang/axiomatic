@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass, fields
+from functools import lru_cache
 from typing import (
     Any,
     Dict,
@@ -19,6 +20,10 @@ from typing import (
 )
 
 _BIT_TO_INT = bytes.maketrans(b"01", b"\x00\x01")
+_BYTE_TO_CSV: Tuple[str, ...] = tuple(
+    ",".join("1" if (b >> i) & 1 else "0" for i in range(8)) + "," for b in range(256)
+)
+_TREE_SPLIT_RE = re.compile(r"[/::.]+")
 
 
 class _LazyRows(Sequence[Tuple[int, ...]]):
@@ -84,11 +89,12 @@ class _LazyRows(Sequence[Tuple[int, ...]]):
 class SparseWeightMatrix(_LazyRows):
     """Direct DSM: row r holds {column: summed edge weight}; all other cells are 0."""
 
-    __slots__ = ("_rows",)
+    __slots__ = ("_rows", "_zero_row")
 
     def __init__(self, n: int, rows: Sequence[Mapping[int, int]]) -> None:
         super().__init__(n)
         self._rows = rows
+        self._zero_row: Optional[str] = None
 
     def _build_row(self, r: int) -> Tuple[int, ...]:
         row = [0] * self._n
@@ -97,8 +103,27 @@ class SparseWeightMatrix(_LazyRows):
         return tuple(row)
 
     def row_csv(self, r: int) -> str:
-        cells = ["0"] * self._n
-        for c, w in self._rows[r].items():
+        n = self._n
+        if n == 0:
+            return ""
+        row_map = self._rows[r]
+        if self._zero_row is None:
+            self._zero_row = ("0," * n)[:-1]
+        zero_row = self._zero_row
+        if not row_map:
+            return zero_row
+        if len(row_map) * 4 < n:
+            parts: List[str] = []
+            pos = 0
+            for c, w in sorted(row_map.items()):
+                off = c * 2
+                parts.append(zero_row[pos:off])
+                parts.append(str(w))
+                pos = off + 1
+            parts.append(zero_row[pos:])
+            return "".join(parts)
+        cells = ["0"] * n
+        for c, w in row_map.items():
             cells[c] = str(w)
         return ",".join(cells)
 
@@ -106,33 +131,56 @@ class SparseWeightMatrix(_LazyRows):
 class BitRowMatrix(_LazyRows):
     """0/1 matrix whose row r is the bitmask `masks[r]` (bit c <-> column c); masks may be shared."""
 
-    __slots__ = ("_masks", "_fmt")
+    __slots__ = ("_masks", "_fmt", "_n_bytes", "_csv_len", "_last_csv")
 
     def __init__(self, n: int, masks: Sequence[int]) -> None:
         super().__init__(n)
         self._masks = masks
         self._fmt = f"0{n}b"
+        self._n_bytes = (n + 7) >> 3
+        self._csv_len = n * 2 - 1 if n else 0
+        self._last_csv: Tuple[int, str] = (-1, "")
 
     def _bits(self, r: int) -> str:
-        return format(self._masks[r], self._fmt)[::-1] if self._n else ""
+        if not self._n:
+            return ""
+        mask = self._masks[r]
+        if mask.bit_length() > self._n:
+            mask &= (1 << self._n) - 1
+        return format(mask, self._fmt)[::-1]
 
     def _build_row(self, r: int) -> Tuple[int, ...]:
         return tuple(self._bits(r).encode("ascii").translate(_BIT_TO_INT))
 
     def row_csv(self, r: int) -> str:
-        return ",".join(self._bits(r))
+        if not self._n:
+            return ""
+        mask = self._masks[r]
+        if self._last_csv[0] == mask:
+            return self._last_csv[1]
+        masked = mask & ((1 << self._n) - 1) if mask.bit_length() > self._n else mask
+        csv = "".join(map(_BYTE_TO_CSV.__getitem__, masked.to_bytes(self._n_bytes, "little")))[: self._csv_len]
+        self._last_csv = (mask, csv)
+        return csv
 
 
 # Dense-looking matrix: plain tuple-of-tuples or a lazy row-materializing matrix.
 MatrixRows = Sequence[Tuple[int, ...]]
 
 
+@lru_cache(maxsize=16384)
+def _tree_parts(mod_id: str) -> Tuple[str, ...]:
+    if ":" not in mod_id and "." not in mod_id:
+        return tuple(p for p in mod_id.split("/") if p)
+    return tuple(p for p in _TREE_SPLIT_RE.split(mod_id) if p)
+
+
 def tree_distance(mod_a: str, mod_b: str) -> int:
     """Compute structural hierarchy distance between two module identifiers."""
     if mod_a == mod_b:
         return 0
-    parts_a = [p for p in re.split(r"[/::.]+", mod_a) if p]
-    parts_b = [p for p in re.split(r"[/::.]+", mod_b) if p]
+    parts_a = _tree_parts(mod_a)
+    parts_b = _tree_parts(mod_b)
     common = 0
     for a, b in zip(parts_a, parts_b):
         if a == b:
@@ -404,10 +452,13 @@ class ScanResult:
             out[f.name] = asdict(val) if hasattr(val, "__dataclass_fields__") else _plain(val)
         return out
 
-    def iter_json(self, indent: int = 2) -> Iterator[str]:
+    def iter_json(self, indent: int = 2, *, include_matrices: bool = True) -> Iterator[str]:
         """Stream JSON text chunks (same JSON value as to_dict()); matrix rows are emitted one line each,
         so even multi-hundred-MB matrices are never held in memory as a single string."""
         data = self.to_dict(include_matrices=False)
+        if not include_matrices:
+            yield json.dumps(data, indent=indent, ensure_ascii=False)
+            return
         holders = {name: f"\u0000axiomatic:{name}\u0000" for name in self._MATRIX_FIELDS}
         ordered = {f.name: holders.get(f.name, data.get(f.name)) for f in fields(self)}
         text = json.dumps(ordered, indent=indent, ensure_ascii=False)
@@ -419,8 +470,8 @@ class ScanResult:
                 yield from _matrix_json_chunks(getattr(self, name), pad)
         yield text
 
-    def to_json(self, indent: int = 2) -> str:
-        return "".join(self.iter_json(indent))
+    def to_json(self, indent: int = 2, *, include_matrices: bool = True) -> str:
+        return "".join(self.iter_json(indent, include_matrices=include_matrices))
 
 
 def _plain(val: Any) -> Any:

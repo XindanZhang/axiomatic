@@ -362,3 +362,252 @@ class TestFeedbackArcPlanning(unittest.TestCase):
             self.assertEqual(plan.final_propagation_cost, after.summary.propagation_cost)
             if len(plan.steps) == len(plan.cuts):
                 self.assertEqual(plan.steps[-1].sccs_after, 0)
+
+
+def _sf_stub(mod: str, cc: int = 5) -> SourceFile:
+    return SourceFile(
+        rel_path=f"{mod}.py",
+        language="python",
+        module_id=mod,
+        loc=50,
+        blank_lines=0,
+        comment_lines=0,
+        public_symbols=2,
+        private_symbols=2,
+        abstract_symbols=0,
+        concrete_symbols=2,
+        cyclomatic_complexity=cc,
+        max_function_complexity=cc,
+        max_param_count=1,
+        imports=(),
+        smells=(),
+        is_test=False,
+    )
+
+
+def _full_graph_oracle_stats(graph: IndexedDigraph, removed: Dict[int, Set[int]]) -> Tuple[int, int, int, float]:
+    order, cycles, _ = graph.lower_triangular_order(removed)
+    upper = graph.count_upper_edges(order, removed)
+    pc = graph.propagation_cost(removed)
+    return len(cycles), sum(len(c) for c in cycles), upper, pc
+
+
+class TestPhase1Equivalence(unittest.TestCase):
+    def test_single_pass_analyze_dsm_matches_legacy_primitives(self) -> None:
+        from axiomatic.graph_math import compute_scc_reachability_bitmasks
+
+        # Empty and 1-node edge cases
+        empty_ev = evaluate_dsm([], [], "file")
+        self.assertEqual(empty_ev.ordered_modules, ())
+        self.assertEqual(empty_ev.summary.propagation_cost, 0.0)
+        self.assertEqual(len(empty_ev.matrix), 0)
+
+        one_ev = evaluate_dsm([_sf_stub("solo")], [], "file")
+        self.assertEqual(one_ev.ordered_modules, ("solo",))
+        self.assertEqual(one_ev.summary.propagation_cost, 1.0)
+        self.assertEqual(one_ev.visibility_matrix[0], (1,))
+
+        rng = random.Random(101)
+        for trial in range(40):
+            n = rng.choice([2, 5, 12, 25, 45])
+            names, adj, w = _random_graph(rng, n, rng.choice([0.04, 0.12, 0.25]))
+            edges = _edges(adj, w)
+            graph = build_module_graph(names, edges)
+            analysis = graph.analyze_dsm()
+
+            ord_idx, cyc_idx, layer_idx = graph.lower_triangular_order()
+            self.assertEqual(analysis.order, ord_idx, trial)
+            self.assertEqual(analysis.cycles, cyc_idx, trial)
+            self.assertEqual(analysis.node_layer, layer_idx, trial)
+
+            ordered_names = [graph.names[u] for u in ord_idx]
+            sccs_ref, _, _, dep_ref, rdep_ref, pc_ref = compute_scc_reachability_bitmasks(ordered_names, adj)
+            self.assertEqual(analysis.propagation_cost, pc_ref, trial)
+            ref_cid = {u: cid for cid, comp in enumerate(sccs_ref) for u in comp}
+            for u, name in enumerate(graph.names):
+                cid = analysis.comp_of[u]
+                self.assertEqual(analysis.dep_masks[cid], dep_ref[ref_cid[name]], (trial, name))
+                self.assertEqual(analysis.rdep_masks[cid], rdep_ref[ref_cid[name]], (trial, name))
+
+    def test_incremental_replay_matches_oracle_on_chains_and_diamonds(self) -> None:
+        # Adversarial graph: top -> {left, right} -> SCC_A -> {mid1, mid2} -> SCC_B -> {bot1, bot2} -> SCC_C -> sink
+        # Plus diamond bypass edges: left -> bot1, mid2 -> sink, top -> SCC_B entry2, SCC_A -> SCC_C.
+        nodes = [
+            "top", "left", "right",
+            "a0", "a1", "a2", "a3",
+            "mid1", "mid2",
+            "b0", "b1", "b2", "b3", "b4",
+            "bot1", "bot2",
+            "c0", "c1", "c2",
+            "sink",
+        ]
+        pairs = [
+            # SCC A (4 nodes + chord)
+            ("a0", "a1", 2), ("a1", "a2", 2), ("a2", "a3", 2), ("a3", "a0", 1), ("a0", "a2", 1),
+            # SCC B (5 nodes + chords)
+            ("b0", "b1", 3), ("b1", "b2", 3), ("b2", "b3", 3), ("b3", "b4", 3), ("b4", "b0", 1),
+            ("b1", "b3", 1), ("b3", "b1", 1),
+            # SCC C (3 nodes)
+            ("c0", "c1", 2), ("c1", "c2", 2), ("c2", "c0", 1),
+            # Diamonds above, between, and below
+            ("top", "left", 1), ("top", "right", 1), ("top", "b2", 1),
+            ("left", "a0", 1), ("left", "a2", 1), ("left", "bot1", 1),
+            ("right", "a1", 1), ("right", "mid2", 1),
+            ("a1", "mid1", 1), ("a3", "mid2", 1), ("a2", "c1", 1),
+            ("mid1", "b0", 1), ("mid1", "b4", 1), ("mid2", "b1", 1), ("mid2", "sink", 1),
+            ("b0", "bot1", 1), ("b3", "bot2", 1),
+            ("bot1", "c0", 1), ("bot2", "c2", 1),
+            ("c1", "sink", 1),
+        ]
+        sfs = [_sf_stub(m) for m in nodes]
+        edges = [DependencyEdge(source=u, target=v, weight=wt) for u, v, wt in pairs]
+        ev = evaluate_dsm(sfs, edges, "file")
+        graph = build_module_graph(ev.ordered_modules, ev.edges)
+        gi = graph.index
+
+        # Verify every WhatIfCut field against full-graph oracle
+        for cut in simulate_what_if_cuts(ev, max_candidates=50):
+            rem = {gi[cut.edge_source]: {gi[cut.edge_target]}}
+            exp_sccs, exp_cyc, exp_upper, exp_pc = _full_graph_oracle_stats(graph, rem)
+            self.assertEqual(
+                (cut.sccs_after, cut.modules_in_cycles_after, cut.upper_edges_after, cut.propagation_cost_after),
+                (exp_sccs, exp_cyc, exp_upper, exp_pc),
+                (cut.edge_source, cut.edge_target),
+            )
+
+        # Verify ZeroCyclePlan under multiple max_steps truncations (0, 1, 3, 32)
+        for ms in (0, 1, 3, 32):
+            plan = compute_zero_cycle_plan(ev, max_steps=ms)
+            assert plan is not None
+            self.assertEqual(len(plan.steps), min(ms, len(plan.cuts)))
+            rem_cum: Dict[int, Set[int]] = {}
+            for i, c in enumerate(plan.cuts):
+                rem_cum = cut_engine.with_cut(rem_cum, gi[c.source], gi[c.target])
+                if i < len(plan.steps):
+                    st = plan.steps[i]
+                    exp_sccs, exp_cyc, exp_upper, exp_pc = _full_graph_oracle_stats(graph, rem_cum)
+                    self.assertEqual(
+                        (st.sccs_after, st.modules_in_cycles_after, st.upper_edges_after, st.propagation_cost_after),
+                        (exp_sccs, exp_cyc, exp_upper, exp_pc),
+                        (ms, i, c),
+                    )
+            self.assertEqual(plan.final_propagation_cost, graph.propagation_cost(rem_cum), ms)
+
+        # Verify fallback when DsmEvaluation has graph_state=None
+        from dataclasses import replace
+
+        ev_no_state = replace(ev, graph_state=None)
+        self.assertEqual(simulate_what_if_cuts(ev_no_state), simulate_what_if_cuts(ev))
+        self.assertEqual(compute_zero_cycle_plan(ev_no_state), compute_zero_cycle_plan(ev))
+
+    def test_randomized_fuzz_incremental_replay_matches_full_graph(self) -> None:
+        # Multi-SCC randomized fuzzing (with cross-SCC diamonds & chains)
+        for seed in range(25):
+            ev = _cluster_eval(seed + 100, n_clusters=8)
+            if not ev.coupled_blocks:
+                continue
+            graph = build_module_graph(ev.ordered_modules, ev.edges)
+            gi = graph.index
+            for cut in simulate_what_if_cuts(ev, max_candidates=35):
+                rem = {gi[cut.edge_source]: {gi[cut.edge_target]}}
+                self.assertEqual(
+                    (cut.sccs_after, cut.modules_in_cycles_after, cut.upper_edges_after, cut.propagation_cost_after),
+                    _full_graph_oracle_stats(graph, rem),
+                    (seed, cut.edge_source, cut.edge_target),
+                )
+            ms = (seed % 5) * 3  # exercises 0, 3, 6, 9, 12 truncations
+            plan = compute_zero_cycle_plan(ev, max_steps=ms)
+            assert plan is not None
+            rem_cum: Dict[int, Set[int]] = {}
+            for i, c in enumerate(plan.cuts):
+                rem_cum = cut_engine.with_cut(rem_cum, gi[c.source], gi[c.target])
+                if i < len(plan.steps):
+                    st = plan.steps[i]
+                    self.assertEqual(
+                        (st.sccs_after, st.modules_in_cycles_after, st.upper_edges_after, st.propagation_cost_after),
+                        _full_graph_oracle_stats(graph, rem_cum),
+                        (seed, ms, i),
+                    )
+            self.assertEqual(plan.final_propagation_cost, graph.propagation_cost(rem_cum), (seed, ms))
+
+        # Single large SCC fuzzing with truncation
+        rng = random.Random(77)
+        for trial in range(5):
+            n = 45
+            w = _strongly_connected_random(rng, n, 2 * n)
+            names = sorted({x for e in w for x in e})
+            edges = [DependencyEdge(source=u, target=v, weight=wt) for (u, v), wt in sorted(w.items())]
+            ev = evaluate_dsm([_sf_stub(m) for m in names], edges, "file")
+            graph = build_module_graph(ev.ordered_modules, ev.edges)
+            gi = graph.index
+            plan = compute_zero_cycle_plan(ev, max_steps=6)
+            assert plan is not None
+            rem_cum = {}
+            for i, c in enumerate(plan.cuts):
+                rem_cum = cut_engine.with_cut(rem_cum, gi[c.source], gi[c.target])
+                if i < len(plan.steps):
+                    st = plan.steps[i]
+                    self.assertEqual(
+                        (st.sccs_after, st.modules_in_cycles_after, st.upper_edges_after, st.propagation_cost_after),
+                        _full_graph_oracle_stats(graph, rem_cum),
+                        (trial, i),
+                    )
+            self.assertEqual(plan.final_propagation_cost, graph.propagation_cost(rem_cum), trial)
+
+    def test_popcount_matches_fallback(self) -> None:
+        from axiomatic.graph_math import _popcount_fallback, popcount
+
+        rng = random.Random(314)
+        cases = [0, 1, 2, 3, (1 << 63) - 1, (1 << 64) - 1, (1 << 200) - 1]
+        cases.extend(rng.getrandbits(bits) for bits in (1, 7, 32, 65, 257, 1024, 5000))
+        for x in cases:
+            self.assertEqual(popcount(x), _popcount_fallback(x), x)
+
+    def test_matrix_row_csv_and_tree_distance_edge_cases(self) -> None:
+        import re
+
+        from axiomatic.models import tree_distance
+
+        rng = random.Random(271)
+        for n in (0, 1, 2, 7, 8, 9, 15, 16, 17, 64, 65, 130):
+            # Sparse, empty, boundary cols (0 and n-1), and dense rows
+            rows: List[Dict[int, int]] = []
+            masks: List[int] = []
+            for r in range(n):
+                if r % 4 == 0:
+                    rows.append({})
+                elif r % 4 == 1:
+                    rows.append({0: 1, n - 1: 99})
+                elif r % 4 == 2:
+                    rows.append({c: c + 1 for c in range(n)})
+                else:
+                    cols = rng.sample(range(n), min(3, n))
+                    rows.append({c: rng.randint(1, 50) for c in cols})
+                m = rng.getrandbits(n) if r % 3 != 0 else (1 << n) - 1
+                if r == 0 and n > 0:
+                    m |= 1 << (n + 5)  # verify excess high bits are masked cleanly
+                masks.append(m)
+            sm = SparseWeightMatrix(n, rows)
+            bm = BitRowMatrix(n, masks)
+            for r in range(n):
+                self.assertEqual(sm.row_csv(r), ",".join(map(str, sm[r])), (n, r))
+                self.assertEqual(bm.row_csv(r), ",".join(map(str, bm[r])), (n, r))
+            if n == 0:
+                self.assertEqual(sm.row_csv(0), "")
+                self.assertEqual(bm.row_csv(0), "")
+
+        # tree_distance fast-path vs regex reference
+        samples = ["a", "a/b/c", "a/b/d", "crate::foo::bar", "crate::foo::baz", "pkg.mod.sub", "/a//b/", "a/b.c::d"]
+        for a in samples:
+            for b in samples:
+                pa = [p for p in re.split(r"[/::.]+", a) if p]
+                pb = [p for p in re.split(r"[/::.]+", b) if p]
+                common = 0
+                for x, y in zip(pa, pb):
+                    if x == y:
+                        common += 1
+                    else:
+                        break
+                expected = 0 if a == b else max(1, (len(pa) - common) + (len(pb) - common))
+                self.assertEqual(tree_distance(a, b), expected, (a, b))
+

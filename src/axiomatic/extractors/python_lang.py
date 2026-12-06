@@ -326,20 +326,23 @@ def _match_prefix_in_index(
     """Match explicit imported submodules and fallback package __init__.py for cand_base."""
     hits: List[str] = []
     matched_sub = False
+    has_unmatched = False
     for nm in imported_names:
         if nm == "*":
+            has_unmatched = True
             continue
         sub = f"{cand_base}.{nm}" if cand_base else nm
-        if sub in py_index and py_index[sub] not in hits:
-            hits.append(py_index[sub])
+        hit = py_index.get(sub)
+        if hit is not None:
+            if hit not in hits:
+                hits.append(hit)
             matched_sub = True
-    if cand_base in py_index:
-        needs_pkg = not matched_sub or any(
-            nm == "*" or (f"{cand_base}.{nm}" if cand_base else nm) not in py_index
-            for nm in imported_names
-        )
-        if needs_pkg and py_index[cand_base] not in hits:
-            hits.append(py_index[cand_base])
+        else:
+            has_unmatched = True
+    if (not matched_sub or has_unmatched) and cand_base in py_index:
+        pkg_hit = py_index[cand_base]
+        if pkg_hit not in hits:
+            hits.append(pkg_hit)
     return hits
 
 
