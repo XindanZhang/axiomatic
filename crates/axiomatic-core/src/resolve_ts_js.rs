@@ -1,11 +1,11 @@
 //! TypeScript / JavaScript tsconfig, monorepo workspace, and relative import resolver (`ts_js_lang.py`).
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde_json::Value;
 
 use crate::extract_types::RawImportData;
@@ -29,13 +29,12 @@ pub struct JsWorkspacePkg {
     pub subpath_exports: Vec<(String, String)>,
 }
 
-/// Bundled TS/JS resolution indexes and memoized candidate resolver.
+/// Bundled immutable TS/JS resolution indexes (thread-safe for Rayon parallel import resolution).
 pub struct TsResolveState<'a> {
     pub all_files: &'a HashSet<String>,
     pub configs: HashMap<String, TsConfig>,
     pub workspaces: Vec<JsWorkspacePkg>,
     pub workspace_by_name: HashMap<String, usize>,
-    memo: HashMap<String, Option<String>>,
 }
 
 fn path_posix(p: &Path) -> String {
@@ -180,7 +179,7 @@ pub fn load_tsconfig_configs(repo_root: &Path, manifests: &[PathBuf]) -> HashMap
         let b_not_ts = b.file_name().and_then(|s| s.to_str()) != Some("tsconfig.json");
         a_not_ts.cmp(&b_not_ts).then_with(|| path_posix(a).cmp(&path_posix(b)))
     });
-    let mut configs = HashMap::new();
+    let mut configs = HashMap::default();
     for cfg in found {
         let rel_dir = cfg
             .parent()
@@ -257,7 +256,7 @@ pub fn load_js_workspace_packages(
         la.cmp(&lb).then_with(|| path_posix(a).cmp(&path_posix(b)))
     });
     let mut packages = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for pkg_json in found {
         let rel_dir = pkg_json
             .parent()
@@ -389,7 +388,7 @@ pub fn build_ts_resolve_state<'a>(
 ) -> TsResolveState<'a> {
     let configs = load_tsconfig_configs(repo_root, tsconfig_paths);
     let workspaces = load_js_workspace_packages(repo_root, package_json_paths);
-    let mut workspace_by_name = HashMap::with_capacity(workspaces.len());
+    let mut workspace_by_name = HashMap::with_capacity_and_hasher(workspaces.len(), Default::default());
     for (i, pkg) in workspaces.iter().enumerate() {
         workspace_by_name.insert(pkg.name.clone(), i);
     }
@@ -398,24 +397,18 @@ pub fn build_ts_resolve_state<'a>(
         configs,
         workspaces,
         workspace_by_name,
-        memo: HashMap::new(),
     }
 }
 
-fn resolve_candidate(state: &mut TsResolveState<'_>, base: &str) -> Option<String> {
-    if let Some(hit) = state.memo.get(base) {
-        return hit.clone();
-    }
-    let res = try_resolve_candidate(base, state.all_files);
-    state.memo.insert(base.to_string(), res.clone());
-    res
+fn resolve_candidate(state: &TsResolveState<'_>, base: &str) -> Option<String> {
+    try_resolve_candidate(base, state.all_files)
 }
 
 fn match_tsconfig_in_dir(
     target: &str,
     cfg_dir: &str,
     cfg: &TsConfig,
-    state: &mut TsResolveState<'_>,
+    state: &TsResolveState<'_>,
 ) -> Option<String> {
     let anchor = match (&cfg.base_url, cfg_dir.is_empty()) {
         (Some(bu), false) => posix_join(cfg_dir, bu),
@@ -463,20 +456,19 @@ fn push_dist_src_cands(pkg_dir: &str, entry: &str, cands: &mut Vec<String>) {
     cands.push(posix_join(pkg_dir, clean));
 }
 
-fn resolve_workspace_package(target: &str, state: &mut TsResolveState<'_>) -> Option<String> {
+fn resolve_workspace_package(target: &str, state: &TsResolveState<'_>) -> Option<String> {
     if state.workspaces.is_empty() {
         return None;
     }
     if let Some(&idx) = state.workspace_by_name.get(target) {
-        let pkg_dir = state.workspaces[idx].rel_dir.clone();
-        let entry = state.workspaces[idx].entry.clone();
+        let pkg = &state.workspaces[idx];
         let mut cands = Vec::new();
-        if let Some(ent) = entry {
-            push_dist_src_cands(&pkg_dir, &ent, &mut cands);
+        if let Some(ent) = &pkg.entry {
+            push_dist_src_cands(&pkg.rel_dir, ent, &mut cands);
         }
-        cands.push(posix_join(&posix_join(&pkg_dir, "src"), "index"));
-        cands.push(posix_join(&pkg_dir, "src"));
-        cands.push(pkg_dir);
+        cands.push(posix_join(&posix_join(&pkg.rel_dir, "src"), "index"));
+        cands.push(posix_join(&pkg.rel_dir, "src"));
+        cands.push(pkg.rel_dir.clone());
         for cand in cands {
             if let Some(hit) = resolve_candidate(state, &cand) {
                 return Some(hit);
@@ -491,11 +483,10 @@ fn resolve_workspace_package(target: &str, state: &mut TsResolveState<'_>) -> Op
     });
 
     if let Some(idx) = matched_idx {
-        let pkg = state.workspaces[idx].clone();
+        let pkg = &state.workspaces[idx];
         let sub = &target[pkg.name.len() + 1..];
         let sub_key = format!("./{sub}");
         let mut cands = Vec::new();
-        // 1. Exact or wildcard match in package.json `exports` subpaths
         for (pat, exp_target) in &pkg.subpath_exports {
             if pat == &sub_key {
                 push_dist_src_cands(&pkg.rel_dir, exp_target, &mut cands);
@@ -525,7 +516,7 @@ fn resolve_workspace_package(target: &str, state: &mut TsResolveState<'_>) -> Op
 pub fn resolve_ts_js_import(
     source_rel: &str,
     raw_imp: &RawImportData,
-    state: &mut TsResolveState<'_>,
+    state: &TsResolveState<'_>,
 ) -> Vec<String> {
     let target = raw_imp.raw_target.as_str();
     if target.is_empty() {
@@ -547,8 +538,8 @@ pub fn resolve_ts_js_import(
     let ancestors = ancestor_dirs(source_rel);
     if !state.configs.is_empty() {
         for anc in &ancestors {
-            if let Some(cfg) = state.configs.get(anc).cloned() {
-                if let Some(hit) = match_tsconfig_in_dir(target, anc, &cfg, state) {
+            if let Some(cfg) = state.configs.get(anc) {
+                if let Some(hit) = match_tsconfig_in_dir(target, anc, cfg, state) {
                     if hit != source_rel {
                         return vec![hit];
                     }
@@ -578,7 +569,7 @@ pub fn resolve_ts_js_import(
 #[cfg(test)]
 mod tests {
     use super::{posix_splitext, try_resolve_candidate};
-    use std::collections::HashSet;
+    use rustc_hash::FxHashSet as HashSet;
 
     #[test]
     fn multi_segment_splitext_matches_posixpath() {

@@ -301,7 +301,7 @@ fn cli_corrupt_and_truncated_cache_file_recovers_cleanly() {
             .expect("run cached scan")
     };
 
-    // 1. Initial scan creates exactly one real .bin cache file in AXIOMATIC_CACHE_DIR
+    // 1. Initial scan creates both extract cache (AXMC) and snapshot cache (AXMS)
     let r1 = run_cached();
     assert_eq!(r1.status.code(), Some(0));
     let bins: Vec<PathBuf> = fs::read_dir(&cache_dir)
@@ -310,22 +310,143 @@ fn cli_corrupt_and_truncated_cache_file_recovers_cleanly() {
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
         .collect();
-    assert_eq!(bins.len(), 1, "expected 1 cache .bin file in {}: {bins:?}", cache_dir.display());
-    let cache_file = &bins[0];
-    assert!(fs::read(cache_file).unwrap().starts_with(b"AXMC"));
+    let extract_bin = bins.iter().find(|p| p.file_name().unwrap().to_str().unwrap().starts_with("extract-")).expect("extract cache bin");
+    let snap_bin = bins.iter().find(|p| p.file_name().unwrap().to_str().unwrap().starts_with("snapshot-")).expect("snapshot cache bin");
+    assert!(fs::read(extract_bin).unwrap().starts_with(b"AXMC"));
+    assert!(fs::read(snap_bin).unwrap().starts_with(b"AXMS"));
 
-    // 2. Overwrite cache file with garbage bytes -> must recover cleanly and rewrite valid AXMC cache
-    fs::write(cache_file, b"CORRUPT_GARBAGE_BYTES").unwrap();
+    // 2. Overwrite BOTH cache files with garbage -> must recover cleanly and rewrite valid headers
+    fs::write(extract_bin, b"CORRUPT_GARBAGE_BYTES").unwrap();
+    fs::write(snap_bin, b"CORRUPT_SNAP_GARBAGE").unwrap();
     let r2 = run_cached();
     assert_eq!(r2.status.code(), Some(0));
-    assert!(fs::read(cache_file).unwrap().starts_with(b"AXMC"));
+    assert!(fs::read(extract_bin).unwrap().starts_with(b"AXMC"));
+    assert!(fs::read(snap_bin).unwrap().starts_with(b"AXMS"));
 
-    // 3. Truncate cache file to 12 bytes -> must recover cleanly without panicking
-    let full = fs::read(cache_file).unwrap();
-    fs::write(cache_file, &full[..12.min(full.len())]).unwrap();
+    // 3. Truncate BOTH cache files to 12 bytes -> must recover cleanly without panicking
+    let f_ext = fs::read(extract_bin).unwrap();
+    let f_snap = fs::read(snap_bin).unwrap();
+    fs::write(extract_bin, &f_ext[..12.min(f_ext.len())]).unwrap();
+    fs::write(snap_bin, &f_snap[..12.min(f_snap.len())]).unwrap();
     let r3 = run_cached();
     assert_eq!(r3.status.code(), Some(0));
-    assert!(fs::read(cache_file).unwrap().starts_with(b"AXMC"));
+    assert!(fs::read(extract_bin).unwrap().starts_with(b"AXMC"));
+    assert!(fs::read(snap_bin).unwrap().starts_with(b"AXMS"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_snapshot_cache_invalidation_across_files_manifests_flags_allowlist_and_deslop() {
+    let dir = temp_dir("snap-inval");
+    let repo = dir.join("repo");
+    let cache_dir = dir.join("cache");
+    let out_json = dir.join("out.json");
+    write_f(&repo, "tsconfig.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["src/*"]}}}"#);
+    write_f(&repo, "src/a.ts", "import { b } from '@lib/b';\nexport function a() { return b(); }\n");
+    write_f(&repo, "src/b.ts", "export function b() { return 1; }\n");
+    write_f(&repo, "src/extra_test.ts", "export function t() { return 2; }\n");
+
+    let run_json = |extra_args: &[&str], extra_path: Option<&Path>| -> serde_json::Value {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(["scan", repo.to_str().unwrap(), "--no-matrix", "--no-matrices", "--json-out", out_json.to_str().unwrap()])
+            .args(extra_args)
+            .env("AXIOMATIC_CACHE_DIR", &cache_dir);
+        if let Some(p) = extra_path {
+            let cur = std::env::var("PATH").unwrap_or_default();
+            cmd.env("PATH", format!("{}:{cur}", p.display()));
+        }
+        let o = cmd.output().expect("run scan");
+        assert!(matches!(o.status.code(), Some(0) | Some(1)), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap()
+    };
+
+    // 1. Initial warm populate + clean warm hit
+    let j0 = run_json(&["--level", "file", "--with-deslop", "off"], None);
+    let j0_hit = run_json(&["--level", "file", "--with-deslop", "off"], None);
+    assert_eq!(j0["summary"], j0_hit["summary"]);
+    assert_eq!(j0["summary"]["total_files"], 2);
+    assert_eq!(j0["summary"]["total_edges"], 1);
+
+    // 2. Edit 1 source file (introduce cycle b -> a) -> snapshot invalidates!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_f(&repo, "src/b.ts", "import { a } from './a';\nexport function b() { return a(); }\n");
+    let j1 = run_json(&["--level", "file", "--with-deslop", "off"], None);
+    assert_eq!(j1["summary"]["scc_count"], 1, "editing 1 file must invalidate snapshot");
+
+    // 3. Add a source file -> invalidates!
+    write_f(&repo, "src/c.ts", "export function c() { return 3; }\n");
+    let j2 = run_json(&["--level", "file", "--with-deslop", "off"], None);
+    assert_eq!(j2["summary"]["total_files"], 3);
+
+    // 4. Delete that source file -> invalidates!
+    fs::remove_file(repo.join("src/c.ts")).unwrap();
+    let j3 = run_json(&["--level", "file", "--with-deslop", "off"], None);
+    assert_eq!(j3["summary"]["total_files"], 2);
+
+    // 5. Edit tsconfig.json (break @lib/* alias) AND extended tsconfig.base.json -> both invalidate!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_f(&repo, "tsconfig.base.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["src/*"]}}}"#);
+    write_f(&repo, "tsconfig.json", r#"{"extends":"./tsconfig.base.json"}"#);
+    let j4_ext = run_json(&["--level", "file", "--with-deslop", "off"], None);
+    assert_eq!(j4_ext["summary"]["scc_count"], 1, "tsconfig extends base must resolve @lib/*");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_f(&repo, "tsconfig.base.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@other/*":["src/*"]}}}"#);
+    let j4 = run_json(&["--level", "file", "--with-deslop", "off"], None);
+    assert_eq!(j4["summary"]["scc_count"], 0, "editing extended tsconfig.base.json must invalidate snapshot");
+
+    // 6. Edit .gitignore to ignore src/b.ts -> invalidates!
+    write_f(&repo, ".gitignore", "src/b.ts\n");
+    let j5 = run_json(&["--level", "file", "--with-deslop", "off"], None);
+    assert_eq!(j5["summary"]["total_files"], 1, "editing .gitignore must invalidate snapshot");
+    fs::remove_file(repo.join(".gitignore")).unwrap();
+
+    // 7. Flag changes: --include-tests, --exclude, --level dir, --lang python
+    let j_tests = run_json(&["--level", "file", "--with-deslop", "off", "--include-tests"], None);
+    assert_eq!(j_tests["summary"]["total_files"], 3);
+    let j_excl = run_json(&["--level", "file", "--with-deslop", "off", "--exclude", "src/b.ts"], None);
+    assert_eq!(j_excl["summary"]["total_files"], 1);
+    let j_dir = run_json(&["--level", "dir", "--with-deslop", "off"], None);
+    assert_eq!(j_dir["summary"]["granularity"], "dir");
+    let j_py = run_json(&["--level", "file", "--with-deslop", "off", "--lang", "python"], None);
+    assert_eq!(j_py["summary"]["total_files"], 0);
+
+    // 8. Allowlist edit invalidates snapshot
+    write_f(&repo, "src/b.ts", "import { a } from './a';\nexport function b() { return a(); }\n");
+    write_f(&repo, "tsconfig.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["src/*"]}}}"#);
+    let allow_file = dir.join("allow.json");
+    write_f(&dir, "allow.json", r#"{"version":1,"allowed_action_ids":[]}"#);
+    let j_al0 = run_json(&["--level", "file", "--with-deslop", "off", "--allow", allow_file.to_str().unwrap()], None);
+    let first_act = j_al0["actions"][0]["id"].as_str().unwrap().to_string();
+    assert!(j_al0["suppressed_action_ids"].as_array().unwrap().is_empty());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_f(&dir, "allow.json", &format!(r#"{{"version":1,"allowed_action_ids":["{first_act}"]}}"#));
+    let j_al1 = run_json(&["--level", "file", "--with-deslop", "off", "--allow", allow_file.to_str().unwrap()], None);
+    assert_eq!(j_al1["suppressed_action_ids"].as_array().unwrap().len(), 1);
+
+    // 9. --no-cache never populates a fresh cache directory
+    let nocache_dir = dir.join("nocache");
+    let _ = Command::new(bin_path())
+        .args(["scan", repo.to_str().unwrap(), "--level", "file", "--no-cache", "--with-deslop", "off"])
+        .env("AXIOMATIC_CACHE_DIR", &nocache_dir)
+        .output()
+        .expect("no-cache scan");
+    assert!(!nocache_dir.exists(), "--no-cache must not create cache files");
+
+    // 10. --with-deslop auto/on bypasses snapshot when deslop-please is present on PATH
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_bin = dir.join("fakebin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let dp = fake_bin.join("deslop-please");
+        fs::write(&dp, "#!/bin/sh\necho 'warning[live-rule]: fresh external finding'\necho '  --> src/a.ts:1:1'\n").unwrap();
+        let mut perms = fs::metadata(&dp).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&dp, perms).unwrap();
+        let j_deslop = run_json(&["--level", "file", "--with-deslop", "auto"], Some(&fake_bin));
+        assert_eq!(j_deslop["external_findings"].as_array().unwrap().len(), 1);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

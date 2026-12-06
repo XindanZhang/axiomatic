@@ -1,11 +1,11 @@
 //! Intra-repository import resolvers for Rust and polyglot languages (`rust_lang.py`, `polyglot_lang.py`).
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::extract_types::{ExtractedFileData, RawImportData};
 use crate::rounding::{posix_normpath, split_stem_suffix};
@@ -44,7 +44,7 @@ fn load_rust_crates(repo_root: &Path, manifests: &[PathBuf]) -> HashMap<String, 
         let lb = b.strip_prefix(repo_root).map(|p| p.components().count()).unwrap_or(0);
         la.cmp(&lb).then_with(|| path_posix(a).cmp(&path_posix(b)))
     });
-    let mut crates = HashMap::new();
+    let mut crates = HashMap::default();
     for cargo in sorted {
         let Ok(raw) = fs::read(&cargo) else {
             continue;
@@ -92,9 +92,9 @@ pub fn build_rust_resolve_index(
             .then_with(|| na.cmp(nb))
     });
 
-    let mut mod_index: HashMap<String, String> = HashMap::new();
-    let mut file_to_crate: HashMap<String, String> = HashMap::with_capacity(rs_files.len());
-    let mut file_mod_keys: HashMap<String, String> = HashMap::with_capacity(rs_files.len());
+    let mut mod_index: HashMap<String, String> = HashMap::default();
+    let mut file_to_crate: HashMap<String, String> = HashMap::with_capacity_and_hasher(rs_files.len(), Default::default());
+    let mut file_mod_keys: HashMap<String, String> = HashMap::with_capacity_and_hasher(rs_files.len(), Default::default());
 
     for rel in rs_files {
         let mut matched_crate = "crate".to_string();
@@ -217,7 +217,7 @@ pub fn resolve_rust_import(
 
 /// Build loose dotted/slash suffix index for Java, Kotlin, C/C++, C#, Ruby, PHP, Swift.
 pub fn build_polyglot_index(files: &[&ExtractedFileData]) -> HashMap<String, String> {
-    let mut index = HashMap::new();
+    let mut index = HashMap::default();
     for sf in files {
         let rel = &sf.rel_path;
         let (dir, name) = match rel.rfind('/') {
@@ -355,7 +355,7 @@ pub fn resolve_polyglot_import(
 mod tests {
     use super::resolve_polyglot_import;
     use crate::extract_types::RawImportData;
-    use std::collections::{HashMap, HashSet};
+    use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
     #[test]
     fn leading_slash_c_include_matches_posixpath_join() {
@@ -366,7 +366,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let mut poly_index = HashMap::new();
+        let mut poly_index = HashMap::default();
         poly_index.insert("hdr.h".to_string(), "hdr.h".to_string());
         let imp = RawImportData {
             raw_target: "/hdr.h".to_string(),

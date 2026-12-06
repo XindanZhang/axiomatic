@@ -1,13 +1,16 @@
-//! Unified multi-language repository scanner combining walk, binary cache, Rayon extraction, and semantic edge resolution.
+//! Unified multi-language repository scanner combining parallel walk, binary cache, Rayon extraction, and semantic edge resolution.
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::cache_store::ExtractionCache;
 use crate::dsm_types::DependencyEdge;
 use crate::extract_batch::extract_files_batch;
 use crate::extract_types::{ExtractedFileData, RawImportData};
-use crate::path_match::{resolve_granularity, walk_repository, RepoWalkResult};
+use crate::path_match::{resolve_granularity_vec, walk_repository, RepoWalkResult};
 use crate::resolve_py_go::{
     build_go_dir_index, build_python_index, load_go_modules, resolve_go_import,
     resolve_python_import,
@@ -55,80 +58,54 @@ fn build_resolution_indexes<'a>(
         }
     }
 
-    let py_index = if py_files.is_empty() {
-        HashMap::new()
-    } else {
-        build_python_index(&py_files)
-    };
+    let py_index = if py_files.is_empty() { HashMap::default() } else { build_python_index(&py_files) };
     let ts_state = if has_ts_js {
         build_ts_resolve_state(repo_root, all_files, &walk.tsconfig_paths, &walk.package_json_paths)
     } else {
         build_ts_resolve_state(repo_root, all_files, &[], &[])
     };
-    let go_modules = if go_files.is_empty() {
-        Vec::new()
-    } else {
-        load_go_modules(repo_root, &walk.go_mod_paths)
-    };
-    let go_dir_index = if go_files.is_empty() {
-        HashMap::new()
-    } else {
-        build_go_dir_index(&go_files)
-    };
+    let go_modules = if go_files.is_empty() { Vec::new() } else { load_go_modules(repo_root, &walk.go_mod_paths) };
+    let go_dir_index = if go_files.is_empty() { HashMap::default() } else { build_go_dir_index(&go_files) };
     let rs_index = if rs_files.is_empty() {
         RustResolveIndex::default()
     } else {
         build_rust_resolve_index(repo_root, &rs_files, &walk.cargo_toml_paths)
     };
-    let poly_index = if poly_files.is_empty() {
-        HashMap::new()
-    } else {
-        build_polyglot_index(&poly_files)
-    };
+    let poly_index = if poly_files.is_empty() { HashMap::default() } else { build_polyglot_index(&poly_files) };
 
-    ResolutionIndexes {
-        all_files,
-        py_index,
-        ts_state,
-        go_modules,
-        go_dir_index,
-        rs_index,
-        poly_index,
-    }
+    ResolutionIndexes { all_files, py_index, ts_state, go_modules, go_dir_index, rs_index, poly_index }
 }
 
 fn resolve_import_for_file(
     sf: &ExtractedFileData,
     imp: &RawImportData,
-    idx: &mut ResolutionIndexes<'_>,
+    idx: &ResolutionIndexes<'_>,
 ) -> Vec<String> {
     match sf.language.as_str() {
         "python" => resolve_python_import(&sf.rel_path, imp, &idx.py_index),
-        "typescript" | "javascript" => resolve_ts_js_import(&sf.rel_path, imp, &mut idx.ts_state),
+        "typescript" | "javascript" => resolve_ts_js_import(&sf.rel_path, imp, &idx.ts_state),
         "go" => resolve_go_import(&sf.rel_path, imp, &idx.go_modules, &idx.go_dir_index),
         "rust" => resolve_rust_import(&sf.rel_path, imp, &idx.rs_index),
-        _ => resolve_polyglot_import(
-            &sf.rel_path,
-            &sf.language,
-            imp,
-            idx.all_files,
-            &idx.poly_index,
-        ),
+        _ => resolve_polyglot_import(&sf.rel_path, &sf.language, imp, idx.all_files, &idx.poly_index),
     }
 }
 
 fn build_resolved_import_map(
     source_files: &[ExtractedFileData],
-    idx: &mut ResolutionIndexes<'_>,
+    idx: &ResolutionIndexes<'_>,
 ) -> ResolvedImportMap {
-    let mut rel_to_fi: HashMap<&str, usize> = HashMap::with_capacity(source_files.len());
+    let mut rel_to_fi: HashMap<&str, usize> = HashMap::default();
+    rel_to_fi.reserve(source_files.len());
     for (i, sf) in source_files.iter().enumerate() {
         rel_to_fi.insert(sf.rel_path.as_str(), i);
     }
 
-    let mut resolved = Vec::with_capacity(source_files.len());
-    for sf in source_files {
-        let mut by_target: HashMap<String, Vec<usize>> = HashMap::with_capacity(sf.imports.len());
+    let resolve_one = |sf: &ExtractedFileData| -> HashMap<String, Vec<usize>> {
+        let mut by_target: HashMap<String, Vec<usize>> = HashMap::default();
+        if sf.imports.is_empty() {
+            return by_target;
+        }
+        by_target.reserve(sf.imports.len());
         for imp in &sf.imports {
             let targets = resolve_import_for_file(sf, imp, idx);
             if targets.is_empty() {
@@ -143,9 +120,132 @@ fn build_resolved_import_map(
                 }
             }
         }
-        resolved.push(by_target);
+        by_target
+    };
+
+    if source_files.len() >= 128 {
+        source_files.par_iter().map(resolve_one).collect()
+    } else {
+        source_files.iter().map(resolve_one).collect()
     }
-    resolved
+}
+
+/// Scan `repo_root` using a pre-completed walk and optional pre-loaded cache.
+pub fn scan_with_walk(
+    repo_root: &Path,
+    config: &ScanConfig,
+    walk: &RepoWalkResult,
+    mut cache: ExtractionCache,
+    t_walk_cache: (Duration, Duration),
+) -> (String, Vec<ExtractedFileData>, Vec<DependencyEdge>, SemanticReport) {
+    let prof = std::env::var_os("AXIOMATIC_PROFILE").is_some();
+    if walk.source_files.is_empty() {
+        return (config.level.clone(), Vec::new(), Vec::new(), SemanticReport::default());
+    }
+
+    let t1 = Instant::now();
+    let (granularity, mod_ids) = resolve_granularity_vec(&walk.source_files, &config.level);
+    let t_gran = t1.elapsed();
+
+    let t3 = Instant::now();
+    let mut uncached_tasks: Vec<(String, String, String)> = Vec::new();
+    let mut is_cached = vec![false; walk.source_files.len()];
+    for (i, disc) in walk.source_files.iter().enumerate() {
+        if config.use_cache && cache.matches(&disc.rel_path, disc.mtime_ns, disc.size, config.include_tests) {
+            is_cached[i] = true;
+        } else {
+            uncached_tasks.push((disc.rel_path.clone(), disc.language.clone(), mod_ids[i].clone()));
+        }
+    }
+    let t_part_scan = t3.elapsed();
+
+    let t4 = Instant::now();
+    let mut t_cache_save = Duration::ZERO;
+    let mut by_rel: HashMap<String, ExtractedFileData> = HashMap::default();
+    if !uncached_tasks.is_empty() {
+        let extracted = extract_files_batch(repo_root, config.include_tests, &uncached_tasks);
+        if config.use_cache {
+            for item in extracted {
+                cache.put(&item.rel_path, item.mtime_ns, item.size, config.include_tests, item.file);
+            }
+            let ts = Instant::now();
+            cache.save();
+            t_cache_save = ts.elapsed();
+            // Now take ALL files (cached + freshly extracted) zero-clone from cache!
+            for (i, disc) in walk.source_files.iter().enumerate() {
+                if let Some(sf) = cache.take(&disc.rel_path, config.include_tests, &mod_ids[i]) {
+                    by_rel.insert(disc.rel_path.clone(), sf);
+                }
+            }
+        } else {
+            by_rel.reserve(extracted.len());
+            for item in extracted {
+                by_rel.insert(item.rel_path, item.file);
+            }
+        }
+    } else {
+        by_rel.reserve(walk.source_files.len());
+        for (i, disc) in walk.source_files.iter().enumerate() {
+            if is_cached[i] {
+                if let Some(sf) = cache.take(&disc.rel_path, config.include_tests, &mod_ids[i]) {
+                    by_rel.insert(disc.rel_path.clone(), sf);
+                }
+            }
+        }
+    }
+    let t_extract = t4.elapsed().saturating_sub(t_cache_save);
+
+    let t5 = Instant::now();
+    let mut source_files: Vec<ExtractedFileData> = walk
+        .source_files
+        .iter()
+        .filter_map(|d| by_rel.remove(&d.rel_path))
+        .collect();
+    let mut all_files: HashSet<String> = HashSet::default();
+    all_files.reserve(source_files.len());
+    for sf in &source_files {
+        all_files.insert(sf.rel_path.clone());
+    }
+    let idx = build_resolution_indexes(repo_root, &source_files, &all_files, walk);
+    let resolved_map = build_resolved_import_map(&source_files, &idx);
+    let t_resolve = t5.elapsed();
+
+    let t6 = Instant::now();
+    let sem_index = SemanticIndex::build(&mut source_files, resolved_map);
+    let t_sem_idx = t6.elapsed();
+
+    let t7 = Instant::now();
+    let mut report = SemanticReport::default();
+    let go_same_pkg = collect_go_same_package_edges(&source_files, &sem_index);
+    run_field_leak_and_wrapper_checks(&mut source_files, &sem_index, &mut report);
+    let t_fl = t7.elapsed();
+
+    let t8 = Instant::now();
+    analyze_symbol_tangles(&mut source_files, &sem_index, &mut report);
+    let t_sym = t8.elapsed();
+
+    let t9 = Instant::now();
+    let edges = build_semantic_module_edges(&source_files, &sem_index, go_same_pkg, &report);
+    let t_edges = t9.elapsed();
+
+    if prof {
+        eprintln!(
+            "[prof:scan] walk={:.2}ms gran={:.2}ms cache_open={:.2}ms cache_part={:.2}ms extract={:.2}ms cache_save={:.2}ms resolve={:.2}ms sem_idx={:.2}ms fl_pt={:.2}ms sym_graph={:.2}ms edges={:.2}ms",
+            t_walk_cache.0.as_secs_f64() * 1e3,
+            t_gran.as_secs_f64() * 1e3,
+            t_walk_cache.1.as_secs_f64() * 1e3,
+            t_part_scan.as_secs_f64() * 1e3,
+            t_extract.as_secs_f64() * 1e3,
+            t_cache_save.as_secs_f64() * 1e3,
+            t_resolve.as_secs_f64() * 1e3,
+            t_sem_idx.as_secs_f64() * 1e3,
+            t_fl.as_secs_f64() * 1e3,
+            t_sym.as_secs_f64() * 1e3,
+            t_edges.as_secs_f64() * 1e3,
+        );
+    }
+
+    (granularity, source_files, edges, report)
 }
 
 /// Scan `repo_root` and return `(granularity_label, extracted_source_files, module_edges, semantic_report)`.
@@ -153,82 +253,32 @@ pub fn scan_repository(
     repo_root: &Path,
     config: &ScanConfig,
 ) -> (String, Vec<ExtractedFileData>, Vec<DependencyEdge>, SemanticReport) {
-    let walk = walk_repository(
-        repo_root,
-        config.languages.as_deref(),
-        config.include_tests,
-        &config.exclude_patterns,
-        config.use_cache,
-    );
-    if walk.source_files.is_empty() {
-        return (config.level.clone(), Vec::new(), Vec::new(), SemanticReport::default());
-    }
-
-    let paths: Vec<String> = walk.source_files.iter().map(|d| d.rel_path.clone()).collect();
-    let (granularity, file_to_module) = resolve_granularity(&paths, &config.level);
-
-    let mut cache = ExtractionCache::open(repo_root, config.use_cache);
-    let mut uncached_tasks: Vec<(String, String, String)> = Vec::new();
-    let mut cached_indices: Vec<usize> = Vec::new();
-
-    for (i, disc) in walk.source_files.iter().enumerate() {
-        if config.use_cache && cache.matches(&disc.rel_path, disc.mtime_ns, disc.size, config.include_tests) {
-            cached_indices.push(i);
-        } else {
-            let mod_id = &file_to_module[&disc.rel_path];
-            uncached_tasks.push((disc.rel_path.clone(), disc.language.clone(), mod_id.clone()));
-        }
-    }
-
-    let mut by_rel: HashMap<String, ExtractedFileData> = HashMap::with_capacity(walk.source_files.len());
-    let all_warm = uncached_tasks.is_empty();
-    for i in cached_indices {
-        let disc = &walk.source_files[i];
-        let mod_id = &file_to_module[&disc.rel_path];
-        let hit = if all_warm {
-            cache.take(&disc.rel_path, config.include_tests, mod_id)
-        } else {
-            cache.get(&disc.rel_path, disc.mtime_ns, disc.size, config.include_tests, mod_id)
-        };
-        if let Some(sf) = hit {
-            by_rel.insert(disc.rel_path.clone(), sf);
-        }
-    }
-
-    if !uncached_tasks.is_empty() {
-        for item in extract_files_batch(repo_root, config.include_tests, &uncached_tasks) {
-            if config.use_cache {
-                cache.put(
-                    &item.rel_path,
-                    item.mtime_ns,
-                    item.size,
+    let t_all = Instant::now();
+    let (walk, cache) = if config.use_cache {
+        rayon::join(
+            || {
+                walk_repository(
+                    repo_root,
+                    config.languages.as_deref(),
                     config.include_tests,
-                    item.file.clone(),
-                );
-            }
-            by_rel.insert(item.rel_path, item.file);
-        }
-        cache.save();
-    }
-
-    let mut source_files: Vec<ExtractedFileData> = walk
-        .source_files
-        .iter()
-        .filter_map(|d| by_rel.remove(&d.rel_path))
-        .collect();
-    let mut all_files: HashSet<String> = HashSet::with_capacity(source_files.len());
-    for sf in &source_files {
-        all_files.insert(sf.rel_path.clone());
-    }
-    let mut idx = build_resolution_indexes(repo_root, &source_files, &all_files, &walk);
-    let resolved_map = build_resolved_import_map(&source_files, &mut idx);
-
-    let sem_index = SemanticIndex::build(&mut source_files, resolved_map);
-    let mut report = SemanticReport::default();
-    let go_same_pkg = collect_go_same_package_edges(&source_files, &sem_index);
-    run_field_leak_and_wrapper_checks(&mut source_files, &sem_index, &mut report);
-    analyze_symbol_tangles(&mut source_files, &sem_index, &mut report);
-    let edges = build_semantic_module_edges(&source_files, &sem_index, go_same_pkg, &report);
-
-    (granularity, source_files, edges, report)
+                    &config.exclude_patterns,
+                    true,
+                )
+            },
+            || ExtractionCache::open(repo_root, true),
+        )
+    } else {
+        (
+            walk_repository(
+                repo_root,
+                config.languages.as_deref(),
+                config.include_tests,
+                &config.exclude_patterns,
+                false,
+            ),
+            ExtractionCache::open(repo_root, false),
+        )
+    };
+    let elapsed = t_all.elapsed();
+    scan_with_walk(repo_root, config, &walk, cache, (elapsed, Duration::ZERO))
 }

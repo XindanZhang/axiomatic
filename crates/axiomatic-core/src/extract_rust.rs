@@ -1,8 +1,7 @@
 //! True AST Rust extractor powered by `tree-sitter-rust` (Layer 2).
 
-use std::collections::HashSet;
-
-use tree_sitter::Node;
+use rustc_hash::FxHashSet as HashSet;
+use tree_sitter::{Node, TreeCursor};
 
 use crate::ast_helpers::{
     finalize_file_semantics, node_text, parse_tree, unwrap_type_name, unwrap_type_name_with_self,
@@ -10,8 +9,8 @@ use crate::ast_helpers::{
 };
 use crate::extract_rust_syntax::{
     check_rust_pass_through, expand_rust_use, extract_rust_params, infer_rust_rhs_type,
-    is_rust_interior_mut_method, is_rust_pub, parse_rust_attrs, rust_field_chain, RustAttrFlags,
-    RustSelfKind,
+    is_rust_interior_mut_method, is_rust_pub, parse_rust_attrs, rust_field_chain, rust_kind_ids,
+    RustAttrFlags, RustKindIds, RustSelfKind,
 };
 use crate::extract_types::{
     check_god_file_smell, is_test_path, CodeSmellData, ExtractedFileData, RawImportData,
@@ -35,6 +34,7 @@ struct RsWalkEnv<'a> {
 struct RustExtractor<'a> {
     rel_path: &'a str,
     src: &'a [u8],
+    ids: &'static RustKindIds,
     include_tests: bool,
     imports: Vec<RawImportData>,
     smells: Vec<CodeSmellData>,
@@ -57,6 +57,7 @@ impl<'a> RustExtractor<'a> {
         Self {
             rel_path,
             src,
+            ids: rust_kind_ids(),
             include_tests,
             imports: Vec::new(),
             smells: Vec::new(),
@@ -66,7 +67,7 @@ impl<'a> RustExtractor<'a> {
             },
             types: TypeEnv::default(),
             seen_refs: RefDeduper::default(),
-            stateful_types: HashSet::new(),
+            stateful_types: HashSet::default(),
             pub_s: 0,
             priv_s: 0,
             abst_s: 0,
@@ -114,67 +115,72 @@ impl<'a> RustExtractor<'a> {
         if env.depth > MAX_AST_DEPTH {
             return;
         }
+        let ids = self.ids;
         let mut pending_attrs: Vec<Node<'_>> = Vec::new();
         let mut cur = container.walk();
         let mark = self.types.mark();
 
         for ch in container.named_children(&mut cur) {
-            match ch.kind() {
-                "attribute_item" => {
-                    pending_attrs.push(ch);
-                    continue;
-                }
-                "line_comment" | "block_comment" => continue,
-                _ => {}
+            let k = ch.kind_id();
+            if k == ids.attribute_item {
+                pending_attrs.push(ch);
+                continue;
+            }
+            if k == ids.line_comment || k == ids.block_comment {
+                continue;
             }
             let flags = parse_rust_attrs(&pending_attrs, self.src);
             pending_attrs.clear();
             if !self.include_tests && flags.cfg_test {
                 continue;
             }
-            if ch.kind() == "let_declaration" {
+            if k == ids.let_declaration {
                 self.collect_let_type(ch, env.owner);
             }
-            let child_env = RsWalkEnv {
-                depth: env.depth + 1,
-                ..*env
-            };
-            self.process_item_or_node(ch, &flags, &child_env);
+            let child_env = RsWalkEnv { depth: env.depth + 1, ..*env };
+            self.process_item_or_node(ch, k, &flags, &child_env);
         }
         self.types.rollback(mark);
     }
 
-    fn process_item_or_node(&mut self, node: Node<'_>, flags: &RustAttrFlags, env: &RsWalkEnv<'_>) {
-        match node.kind() {
-            "use_declaration" => self.extract_use(node),
-            "struct_item" => self.extract_struct(node, env),
-            "enum_item" => self.extract_simple_type(node, "enum", false),
-            "trait_item" => self.extract_trait(node, env),
-            "type_item" => self.extract_simple_type(node, "type_alias", false),
-            "const_item" | "static_item" => {
-                if is_rust_pub(node, self.src) {
-                    self.pub_s += 1;
-                    if let Some(nm) = node.child_by_field_name("name") {
-                        self.sem.symbols.push(SymbolDef {
-                            name: self.text(nm).to_string(),
-                            kind: "const".to_string(),
-                            is_public: true,
-                            is_dto: true,
-                            line: self.line_of(node),
-                            complexity: 1,
-                            ..SymbolDef::default()
-                        });
-                    }
+    fn process_item_or_node(&mut self, node: Node<'_>, k: u16, flags: &RustAttrFlags, env: &RsWalkEnv<'_>) {
+        let ids = self.ids;
+        if k == ids.use_declaration {
+            self.extract_use(node);
+        } else if k == ids.struct_item {
+            self.extract_struct(node, env);
+        } else if k == ids.enum_item {
+            self.extract_simple_type(node, "enum", false);
+        } else if k == ids.trait_item {
+            self.extract_trait(node, env);
+        } else if k == ids.type_item {
+            self.extract_simple_type(node, "type_alias", false);
+        } else if k == ids.const_item || k == ids.static_item {
+            if is_rust_pub(node, self.src) {
+                self.pub_s += 1;
+                if let Some(nm) = node.child_by_field_id(ids.f_name) {
+                    self.sem.symbols.push(SymbolDef {
+                        name: self.text(nm).to_string(),
+                        kind: "const".to_string(),
+                        is_public: true,
+                        is_dto: true,
+                        line: self.line_of(node),
+                        complexity: 1,
+                        ..SymbolDef::default()
+                    });
                 }
             }
-            "impl_item" => self.extract_impl(node, env),
-            "mod_item" => {
-                if let Some(body) = node.child_by_field_name("body") {
-                    self.walk_item_list(body, env);
-                }
+        } else if k == ids.impl_item {
+            self.extract_impl(node, env);
+        } else if k == ids.mod_item {
+            if let Some(body) = node.child_by_field_id(ids.f_body) {
+                self.walk_item_list(body, env);
             }
-            "function_item" => self.extract_fn(node, flags, env),
-            _ => self.walk_expr_node(node, env),
+        } else if k == ids.function_item {
+            self.extract_fn(node, flags, env);
+        } else {
+            let mut cur = node.walk();
+            self.walk_expr_cursor(&mut cur, env);
         }
     }
 
@@ -464,23 +470,22 @@ impl<'a> RustExtractor<'a> {
         if depth > MAX_AST_DEPTH || caller.is_empty() {
             return;
         }
-        match node.kind() {
-            "type_identifier" => {
-                let t = unwrap_type_name(self.text(node));
-                if !t.is_empty() {
-                    self.record_ref(caller, "", &t, "type_ref", self.line_of(node));
-                }
-                return;
+        let ids = self.ids;
+        let k = node.kind_id();
+        if k == ids.type_identifier {
+            let t = unwrap_type_name(self.text(node));
+            if !t.is_empty() {
+                self.record_ref(caller, "", &t, "type_ref", self.line_of(node));
             }
-            "scoped_type_identifier" => {
-                let t = unwrap_type_name(self.text(node));
-                if !t.is_empty() {
-                    let (q, c) = split_rust_qual(&t);
-                    self.record_ref(caller, q, c, "type_ref", self.line_of(node));
-                }
-                return;
+            return;
+        }
+        if k == ids.scoped_type_identifier {
+            let t = unwrap_type_name(self.text(node));
+            if !t.is_empty() {
+                let (q, c) = split_rust_qual(&t);
+                self.record_ref(caller, q, c, "type_ref", self.line_of(node));
             }
-            _ => {}
+            return;
         }
         let mut cur = node.walk();
         for ch in node.named_children(&mut cur) {
@@ -489,14 +494,9 @@ impl<'a> RustExtractor<'a> {
     }
 
     fn collect_let_type(&mut self, node: Node<'_>, owner: &str) {
-        let Some(pat) = node.child_by_field_name("pattern") else {
-            return;
-        };
-        let raw_pat = self.text(pat).trim();
-        let var = raw_pat.trim_start_matches("mut ").trim();
-        if var.is_empty() || !var.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return;
-        }
+        let Some(pat) = node.child_by_field_name("pattern") else { return };
+        let var = self.text(pat).trim().trim_start_matches("mut ").trim();
+        if var.is_empty() || !var.chars().all(|c| c.is_alphanumeric() || c == '_') { return; }
         if let Some(ty) = node.child_by_field_name("type") {
             let t = unwrap_type_name(self.text(ty));
             if !t.is_empty() {
@@ -504,132 +504,115 @@ impl<'a> RustExtractor<'a> {
                 return;
             }
         }
-        if let Some(val) = node.child_by_field_name("value") {
+        if let Some(val) = node.child_by_field_id(self.ids.f_value) {
             if let Some(t) = infer_rust_rhs_type(val, self.src, owner, &self.types) {
                 self.types.insert(var.to_string(), t);
             }
         }
     }
 
-    fn walk_expr_node(&mut self, node: Node<'_>, env: &RsWalkEnv<'_>) {
+    fn walk_expr_cursor(&mut self, cur: &mut TreeCursor<'_>, env: &RsWalkEnv<'_>) {
         if env.depth > MAX_AST_DEPTH {
             return;
         }
-        match node.kind() {
-            "block" => {
-                self.walk_item_list(node, env);
-                return;
-            }
-            "closure_expression" => {
-                let new_scope = self.fn_scope_cc.len() as i32;
-                self.fn_scope_cc.push(1);
-                let next_env = RsWalkEnv {
-                    scope: new_scope,
-                    depth: env.depth + 1,
-                    ..*env
-                };
-                let mut cur = node.walk();
-                for ch in node.named_children(&mut cur) {
-                    self.walk_expr_node(ch, &next_env);
+        let node = cur.node();
+        let k = node.kind_id();
+        let ids = self.ids;
+        if k == ids.block {
+            self.walk_item_list(node, env);
+            return;
+        }
+        if k == ids.closure_expression {
+            let new_scope = self.fn_scope_cc.len() as i32;
+            self.fn_scope_cc.push(1);
+            let next_env = RsWalkEnv { scope: new_scope, depth: env.depth + 1, ..*env };
+            if cur.goto_first_child() {
+                loop {
+                    if cur.node().is_named() { self.walk_expr_cursor(cur, &next_env); }
+                    if !cur.goto_next_sibling() { break; }
                 }
-                return;
+                cur.goto_parent();
             }
-            "if_expression" | "for_expression" | "while_expression" | "loop_expression" => {
+            return;
+        }
+        if k == ids.if_expression || k == ids.for_expression || k == ids.while_expression || k == ids.loop_expression {
+            self.add_cc(env.scope, 1);
+        } else if k == ids.match_block {
+            let mut mcur = node.walk();
+            let arms = node.named_children(&mut mcur).filter(|c| c.kind_id() == ids.match_arm).count();
+            self.add_cc(env.scope, arms.saturating_sub(1));
+        } else if k == ids.binary_expression {
+            if node.child_by_field_id(ids.f_operator).is_some_and(|op| matches!(self.text(op), "&&" | "||")) {
                 self.add_cc(env.scope, 1);
             }
-            "match_block" => {
-                let mut cur = node.walk();
-                let arms = node.named_children(&mut cur).filter(|c| c.kind() == "match_arm").count();
-                self.add_cc(env.scope, arms.saturating_sub(1));
+        } else if k == ids.assignment_expression || k == ids.compound_assignment_expr {
+            if let Some(left) = node.child_by_field_id(ids.f_left) {
+                self.record_field_access(left, env, "write", self.line_of(node));
             }
-            "binary_expression" => {
-                if node
-                    .child_by_field_name("operator")
-                    .is_some_and(|op| matches!(self.text(op), "&&" | "||"))
-                {
-                    self.add_cc(env.scope, 1);
+        } else if k == ids.reference_expression {
+            let mut rcur = node.walk();
+            if node.named_children(&mut rcur).any(|c| c.kind_id() == ids.mutable_specifier) {
+                if let Some(val) = node.child_by_field_id(ids.f_value) {
+                    self.record_field_access(val, env, "mut_borrow", self.line_of(node));
                 }
             }
-            "assignment_expression" | "compound_assignment_expr" => {
-                if let Some(left) = node.child_by_field_name("left") {
-                    self.record_field_access(left, env, "write", self.line_of(node));
-                }
+        } else if k == ids.call_expression {
+            self.handle_rust_call(node, env);
+        } else if k == ids.struct_expression {
+            if let Some(nm) = node.child_by_field_id(ids.f_name) {
+                let t = unwrap_type_name(self.text(nm));
+                let (q, c) = split_rust_qual(&t);
+                self.record_ref(env.caller, q, c, "type_ref", self.line_of(node));
             }
-            "reference_expression" => {
-                let mut cur = node.walk();
-                let is_mut = node.named_children(&mut cur).any(|c| c.kind() == "mutable_specifier");
-                if is_mut {
-                    if let Some(val) = node.child_by_field_name("value") {
-                        self.record_field_access(val, env, "mut_borrow", self.line_of(node));
-                    }
-                }
-            }
-            "call_expression" => self.handle_rust_call(node, env),
-            "struct_expression" => {
-                if let Some(nm) = node.child_by_field_name("name") {
-                    let t = unwrap_type_name(self.text(nm));
-                    let (q, c) = split_rust_qual(&t);
-                    self.record_ref(env.caller, q, c, "type_ref", self.line_of(node));
-                }
-            }
-            _ => {}
         }
 
-        let child_env = RsWalkEnv {
-            depth: env.depth + 1,
-            ..*env
-        };
-        let mut cur = node.walk();
-        for ch in node.named_children(&mut cur) {
-            self.walk_expr_node(ch, &child_env);
+        if cur.goto_first_child() {
+            let child_env = RsWalkEnv { depth: env.depth + 1, ..*env };
+            loop {
+                if cur.node().is_named() { self.walk_expr_cursor(cur, &child_env); }
+                if !cur.goto_next_sibling() { break; }
+            }
+            cur.goto_parent();
         }
     }
 
     fn handle_rust_call(&mut self, node: Node<'_>, env: &RsWalkEnv<'_>) {
-        let Some(func) = node.child_by_field_name("function") else {
-            return;
-        };
+        let ids = self.ids;
+        let Some(func) = node.child_by_field_id(ids.f_function) else { return };
         let line = self.line_of(node);
-        match func.kind() {
-            "identifier" => self.record_ref(env.caller, "", self.text(func), "call", line),
-            "scoped_identifier" => {
-                let txt = self.text(func);
-                let (q, c) = split_rust_qual(txt);
-                self.record_ref(env.caller, q, c, "call", line);
-            }
-            "field_expression" => {
-                if let Some((root, parts)) = rust_field_chain(func, self.src) {
-                    if parts.len() == 1 {
-                        let qual = self.types.get_concrete(&root).unwrap_or(&root).to_string();
-                        self.record_ref(env.caller, &qual, &parts[0], "call", line);
-                    } else if parts.len() >= 2 && root == "self" {
-                        if is_rust_interior_mut_method(parts.last().map(String::as_str).unwrap_or("")) {
-                            self.cur_fn_interior_mut = true;
-                        } else if !env.owner.is_empty() && !env.caller.is_empty() {
-                            self.sem.field_accesses.push(FieldAccessSite {
-                                receiver: root, receiver_type: env.owner.to_string(),
-                                field: parts[0].clone(), chain: parts.join("."),
-                                access_kind: "self_field_call".to_string(),
-                                caller_symbol: env.caller.to_string(), caller_owner: env.owner.to_string(), line,
-                            });
-                        }
-                    } else if parts.len() >= 2 {
-                        if let Some(rty) = self.types.get(&root) {
-                            self.sem.field_accesses.push(FieldAccessSite {
-                                receiver: root,
-                                receiver_type: rty.to_string(),
-                                field: parts[0].clone(),
-                                chain: parts.join("."),
-                                access_kind: "field_call".to_string(),
-                                caller_symbol: env.caller.to_string(),
-                                caller_owner: env.owner.to_string(),
-                                line,
-                            });
-                        }
+        let fk = func.kind_id();
+        if fk == ids.identifier {
+            self.record_ref(env.caller, "", self.text(func), "call", line);
+        } else if fk == ids.scoped_identifier {
+            let (q, c) = split_rust_qual(self.text(func));
+            self.record_ref(env.caller, q, c, "call", line);
+        } else if fk == ids.field_expression {
+            if let Some((root, parts)) = rust_field_chain(func, self.src) {
+                if parts.len() == 1 {
+                    let qual = self.types.get_concrete(&root).unwrap_or(&root).to_string();
+                    self.record_ref(env.caller, &qual, &parts[0], "call", line);
+                } else if parts.len() >= 2 && root == "self" {
+                    if is_rust_interior_mut_method(parts.last().map(String::as_str).unwrap_or("")) {
+                        self.cur_fn_interior_mut = true;
+                    } else if !env.owner.is_empty() && !env.caller.is_empty() {
+                        self.sem.field_accesses.push(FieldAccessSite {
+                            receiver: root, receiver_type: env.owner.to_string(),
+                            field: parts[0].clone(), chain: parts.join("."),
+                            access_kind: "self_field_call".to_string(),
+                            caller_symbol: env.caller.to_string(), caller_owner: env.owner.to_string(), line,
+                        });
+                    }
+                } else if parts.len() >= 2 {
+                    if let Some(rty) = self.types.get(&root) {
+                        self.sem.field_accesses.push(FieldAccessSite {
+                            receiver: root, receiver_type: rty.to_string(),
+                            field: parts[0].clone(), chain: parts.join("."),
+                            access_kind: "field_call".to_string(),
+                            caller_symbol: env.caller.to_string(), caller_owner: env.owner.to_string(), line,
+                        });
                     }
                 }
             }
-            _ => {}
         }
     }
 

@@ -57,6 +57,11 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
+/// Return true if `deslop-please` is currently installed and executable on `PATH`.
+pub fn deslop_binary_available() -> bool {
+    find_in_path("deslop-please").is_some()
+}
+
 fn spawn_pipe_drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut buf = Vec::new();

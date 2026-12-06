@@ -17,6 +17,9 @@ use axiomatic_core::render_terminal::{
 use axiomatic_core::scan_types::{ScanConfig, ScanResult};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const AGENTS_MD_SNIPPET: &str = "## Architecture Quality Gate (`axiomatic`)
 
 - Run `axiomatic scan .` to check deterministic 4-axis architectural health (MIT Axiomatic Design DSM lower-triangularity, Harvard Propagation Cost, Robert Martin SDP, and Parnas/Ousterhout Module Depth & Connascence).
@@ -457,6 +460,8 @@ fn run_cli() -> u8 {
             }
             let failed = (fail_on_coupled && result.summary.matrix_classification == "COUPLED")
                 || min_health.is_some_and(|min_h| result.summary.health_score < min_h);
+            // All stdout/JSON I/O is flushed; skip walking thousands of heap drops right before OS exit.
+            std::mem::forget(result);
             u8::from(failed)
         }
     }

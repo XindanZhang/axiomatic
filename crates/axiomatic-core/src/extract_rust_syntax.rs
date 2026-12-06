@@ -1,6 +1,6 @@
 //! Pure Rust tree-sitter syntax helpers (attributes, use-tree expansion, chains, pass-through; Layer 1).
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use tree_sitter::Node;
 
@@ -393,7 +393,7 @@ pub fn check_rust_pass_through(
         _ => return None,
     }
     let args = expr.child_by_field_name("arguments")?;
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     let mut total_args = 0usize;
     if let Some(rp) = recv_param {
         seen.insert(rp);
@@ -415,4 +415,99 @@ pub fn check_rust_pass_through(
         return None;
     }
     Some(callee_txt.to_string())
+}
+
+/// Pre-cached `u16` tree-sitter-rust node kind & field IDs (zero string FFI on hot AST walks).
+pub struct RustKindIds {
+    pub attribute_item: u16,
+    pub line_comment: u16,
+    pub block_comment: u16,
+    pub let_declaration: u16,
+    pub use_declaration: u16,
+    pub struct_item: u16,
+    pub enum_item: u16,
+    pub trait_item: u16,
+    pub type_item: u16,
+    pub const_item: u16,
+    pub static_item: u16,
+    pub impl_item: u16,
+    pub mod_item: u16,
+    pub function_item: u16,
+    pub block: u16,
+    pub closure_expression: u16,
+    pub if_expression: u16,
+    pub for_expression: u16,
+    pub while_expression: u16,
+    pub loop_expression: u16,
+    pub match_block: u16,
+    pub match_arm: u16,
+    pub binary_expression: u16,
+    pub assignment_expression: u16,
+    pub compound_assignment_expr: u16,
+    pub reference_expression: u16,
+    pub mutable_specifier: u16,
+    pub call_expression: u16,
+    pub struct_expression: u16,
+    pub identifier: u16,
+    pub scoped_identifier: u16,
+    pub field_expression: u16,
+    pub type_identifier: u16,
+    pub scoped_type_identifier: u16,
+    pub f_name: u16,
+    pub f_body: u16,
+    pub f_left: u16,
+    pub f_operator: u16,
+    pub f_value: u16,
+    pub f_function: u16,
+}
+
+pub fn rust_kind_ids() -> &'static RustKindIds {
+    static IDS: std::sync::OnceLock<RustKindIds> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        let k = |s: &str| lang.id_for_node_kind(s, true);
+        let f = |s: &str| lang.field_id_for_name(s).map(|n| n.get()).unwrap_or(0);
+        RustKindIds {
+            attribute_item: k("attribute_item"),
+            line_comment: k("line_comment"),
+            block_comment: k("block_comment"),
+            let_declaration: k("let_declaration"),
+            use_declaration: k("use_declaration"),
+            struct_item: k("struct_item"),
+            enum_item: k("enum_item"),
+            trait_item: k("trait_item"),
+            type_item: k("type_item"),
+            const_item: k("const_item"),
+            static_item: k("static_item"),
+            impl_item: k("impl_item"),
+            mod_item: k("mod_item"),
+            function_item: k("function_item"),
+            block: k("block"),
+            closure_expression: k("closure_expression"),
+            if_expression: k("if_expression"),
+            for_expression: k("for_expression"),
+            while_expression: k("while_expression"),
+            loop_expression: k("loop_expression"),
+            match_block: k("match_block"),
+            match_arm: k("match_arm"),
+            binary_expression: k("binary_expression"),
+            assignment_expression: k("assignment_expression"),
+            compound_assignment_expr: k("compound_assignment_expr"),
+            reference_expression: k("reference_expression"),
+            mutable_specifier: k("mutable_specifier"),
+            call_expression: k("call_expression"),
+            struct_expression: k("struct_expression"),
+            identifier: k("identifier"),
+            scoped_identifier: k("scoped_identifier"),
+            field_expression: k("field_expression"),
+            type_identifier: k("type_identifier"),
+            scoped_type_identifier: k("scoped_type_identifier"),
+            f_name: f("name"),
+            f_body: f("body"),
+            f_left: f("left"),
+            f_operator: f("operator"),
+            f_value: f("value"),
+            f_function: f("function"),
+        }
+    })
 }

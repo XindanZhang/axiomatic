@@ -1,12 +1,13 @@
 //! Parallel repository walker, `.gitignore`/glob matcher, and DP granularity resolver.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+use rayon::prelude::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use regex::Regex;
+use rustc_hash::FxHashSet;
 
 use crate::extract_types::is_test_path;
 use crate::rounding::split_stem_suffix;
@@ -28,6 +29,7 @@ pub struct RepoWalkResult {
     pub package_json_paths: Vec<PathBuf>,
     pub cargo_toml_paths: Vec<PathBuf>,
     pub go_mod_paths: Vec<PathBuf>,
+    pub manifest_meta: Vec<(String, i64, u64)>,
 }
 
 fn is_ignored_dir(name: &str) -> bool {
@@ -94,8 +96,8 @@ fn extension_language(ext_lower: &str) -> Option<&'static str> {
     }
 }
 
-fn expand_language_aliases(languages: &[String]) -> HashSet<String> {
-    let mut allowed = HashSet::new();
+fn expand_language_aliases(languages: &[String]) -> FxHashSet<String> {
+    let mut allowed = FxHashSet::default();
     for raw in languages {
         let key = raw.trim().to_ascii_lowercase();
         match key.as_str() {
@@ -371,11 +373,46 @@ fn load_gitignore_patterns(repo_root: &Path) -> Vec<String> {
     patterns
 }
 
+fn stat_file(path: &Path) -> (i64, u64) {
+    fs::metadata(path)
+        .map(|m| {
+            let sz = m.len();
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
+            (mt, sz)
+        })
+        .unwrap_or((0, 0))
+}
+
 struct WalkCtx<'a> {
     matcher: &'a PathMatcher,
-    allowed_langs: &'a Option<HashSet<String>>,
+    allowed_langs: &'a Option<FxHashSet<String>>,
     include_tests: bool,
     need_meta: bool,
+}
+
+fn record_manifest(
+    fname: &str,
+    fpath: &Path,
+    rel_prefix: &str,
+    need_meta: bool,
+    out: &mut RepoWalkResult,
+) {
+    let is_manifest = match fname {
+        "tsconfig.json" | "jsconfig.json" => { out.tsconfig_paths.push(fpath.to_path_buf()); true }
+        "package.json" => { out.package_json_paths.push(fpath.to_path_buf()); true }
+        "Cargo.toml" => { out.cargo_toml_paths.push(fpath.to_path_buf()); true }
+        "go.mod" => { out.go_mod_paths.push(fpath.to_path_buf()); true }
+        s => (s.starts_with("tsconfig.") || s.starts_with("jsconfig.")) && s.ends_with(".json"),
+    };
+    if is_manifest && need_meta {
+        let (mt, sz) = stat_file(fpath);
+        out.manifest_meta.push((format!("{rel_prefix}{fname}"), mt, sz));
+    }
 }
 
 fn walk_dir_recursive(dir: &Path, rel_prefix: &str, ctx: &WalkCtx<'_>, depth: usize) -> RepoWalkResult {
@@ -385,22 +422,15 @@ fn walk_dir_recursive(dir: &Path, rel_prefix: &str, ctx: &WalkCtx<'_>, depth: us
         package_json_paths: Vec::new(),
         cargo_toml_paths: Vec::new(),
         go_mod_paths: Vec::new(),
+        manifest_meta: Vec::new(),
     };
-    let Ok(rd) = fs::read_dir(dir) else {
-        return out;
-    };
+    let Ok(rd) = fs::read_dir(dir) else { return out };
 
     let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
-    let mut files: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
-
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
-        let name = match entry.file_name().into_string() {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Ok(ft) = entry.file_type() else { continue };
         let path = entry.path();
         if ft.is_dir() {
             if !is_ignored_dir(&name) && !name.starts_with('.') {
@@ -410,86 +440,61 @@ fn walk_dir_recursive(dir: &Path, rel_prefix: &str, ctx: &WalkCtx<'_>, depth: us
                 }
             }
         } else if ft.is_file() || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file())) {
-            files.push((name, path, ft));
+            files.push((name, path));
         }
     }
-
     subdirs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    for (fname, fpath, _ft) in files {
-        match fname.as_str() {
-            "tsconfig.json" | "jsconfig.json" => out.tsconfig_paths.push(fpath.clone()),
-            "package.json" => out.package_json_paths.push(fpath.clone()),
-            "Cargo.toml" => out.cargo_toml_paths.push(fpath.clone()),
-            "go.mod" => out.go_mod_paths.push(fpath.clone()),
-            _ => {}
-        }
+    let mut matched: Vec<(String, &'static str, PathBuf)> = Vec::new();
+    for (fname, fpath) in files {
+        record_manifest(&fname, &fpath, rel_prefix, ctx.need_meta, &mut out);
         let (_, ext) = split_stem_suffix(&fname);
-        let ext_lower = ext.to_ascii_lowercase();
-        let Some(lang) = extension_language(&ext_lower) else {
-            continue;
-        };
+        let Some(lang) = extension_language(&ext.to_ascii_lowercase()) else { continue };
         if let Some(allowed) = ctx.allowed_langs {
-            if !allowed.contains(lang) {
-                continue;
-            }
+            if !allowed.contains(lang) { continue; }
         }
         let rel = format!("{rel_prefix}{fname}");
-        if ctx.matcher.matches(&rel, true) {
+        if ctx.matcher.matches(&rel, true) || (!ctx.include_tests && is_test_path(&rel)) {
             continue;
         }
-        if !ctx.include_tests && is_test_path(&rel) {
-            continue;
+        matched.push((rel, lang, fpath));
+    }
+
+    if ctx.need_meta && matched.len() >= 64 {
+        out.source_files = matched
+            .par_iter()
+            .map(|(rel, lang, fpath)| {
+                let (mtime_ns, size) = stat_file(fpath);
+                DiscoveredFile { rel_path: rel.clone(), language: (*lang).to_string(), mtime_ns, size }
+            })
+            .collect();
+    } else {
+        out.source_files.reserve(matched.len());
+        for (rel, lang, fpath) in matched {
+            let (mtime_ns, size) = if ctx.need_meta { stat_file(&fpath) } else { (0, 0) };
+            out.source_files.push(DiscoveredFile { rel_path: rel, language: lang.to_string(), mtime_ns, size });
         }
-        let (mtime_ns, size) = if ctx.need_meta {
-            fs::metadata(&fpath)
-                .map(|m| {
-                    let sz = m.len();
-                    let mt = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos() as i64)
-                        .unwrap_or(0);
-                    (mt, sz)
-                })
-                .unwrap_or((0, 0))
-        } else {
-            (0, 0)
-        };
-        out.source_files.push(DiscoveredFile {
-            rel_path: rel,
-            language: lang.to_string(),
-            mtime_ns,
-            size,
-        });
     }
 
     let child_results: Vec<RepoWalkResult> = if depth < 3 && subdirs.len() >= 2 {
         subdirs
             .into_par_iter()
-            .map(|(name, path)| {
-                let next_prefix = format!("{rel_prefix}{name}/");
-                walk_dir_recursive(&path, &next_prefix, ctx, depth + 1)
-            })
+            .map(|(name, path)| walk_dir_recursive(&path, &format!("{rel_prefix}{name}/"), ctx, depth + 1))
             .collect()
     } else {
         subdirs
             .into_iter()
-            .map(|(name, path)| {
-                let next_prefix = format!("{rel_prefix}{name}/");
-                walk_dir_recursive(&path, &next_prefix, ctx, depth + 1)
-            })
+            .map(|(name, path)| walk_dir_recursive(&path, &format!("{rel_prefix}{name}/"), ctx, depth + 1))
             .collect()
     };
-
     for child in child_results {
         out.source_files.extend(child.source_files);
         out.tsconfig_paths.extend(child.tsconfig_paths);
         out.package_json_paths.extend(child.package_json_paths);
         out.cargo_toml_paths.extend(child.cargo_toml_paths);
         out.go_mod_paths.extend(child.go_mod_paths);
+        out.manifest_meta.extend(child.manifest_meta);
     }
     out
 }
@@ -506,162 +511,138 @@ pub fn walk_repository(
     let mut patterns = load_gitignore_patterns(repo_root);
     patterns.extend_from_slice(exclude_patterns);
     let matcher = PathMatcher::new(&patterns);
-    let ctx = WalkCtx {
-        matcher: &matcher,
-        allowed_langs: &allowed_langs,
-        include_tests,
-        need_meta,
-    };
-    walk_dir_recursive(repo_root, "", &ctx, 0)
-}
-
-fn strip_common_root<'a>(rel_path: &'a str, common_prefix: &[String]) -> Vec<&'a str> {
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    let plen = common_prefix.len();
-    if plen > 0
-        && parts.len() > plen
-        && parts[..plen]
-            .iter()
-            .zip(common_prefix.iter())
-            .all(|(a, b)| *a == b.as_str())
-    {
-        return parts[plen..].to_vec();
-    }
-    parts
-}
-
-fn detect_common_source_prefix(paths: &[String]) -> Vec<String> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let split_dirs: Vec<Vec<&str>> = paths
-        .iter()
-        .map(|p| {
-            let mut v: Vec<&str> = p.split('/').collect();
-            v.pop();
-            v
-        })
-        .collect();
-    if split_dirs.iter().any(Vec::is_empty) {
-        return Vec::new();
-    }
-    let min_len = split_dirs.iter().map(Vec::len).min().unwrap_or(0).min(2);
-    let mut prefix = Vec::new();
-    for col in 0..min_len {
-        let first = split_dirs[0][col];
-        if split_dirs.iter().all(|row| row[col] == first) {
-            prefix.push(first.to_string());
-        } else {
-            break;
+    let ctx = WalkCtx { matcher: &matcher, allowed_langs: &allowed_langs, include_tests, need_meta };
+    let mut res = walk_dir_recursive(repo_root, "", &ctx, 0);
+    if need_meta {
+        let gi = repo_root.join(".gitignore");
+        if gi.is_file() {
+            let (mt, sz) = stat_file(&gi);
+            res.manifest_meta.push((".gitignore".to_string(), mt, sz));
         }
     }
-    prefix
+    res
 }
 
-fn assign_module_id(
-    rel_path: &str,
-    common_prefix: &[String],
-    mode: &str,
+fn detect_common_prefix_str(paths: &[&str]) -> String {
+    let Some(&first) = paths.first() else { return String::new() };
+    let Some((d0, rest0)) = first.split_once('/') else { return String::new() };
+    let cand1 = format!("{d0}/");
+    if !paths.iter().all(|p| p.starts_with(&cand1)) {
+        return String::new();
+    }
+    if let Some((d1, _)) = rest0.split_once('/') {
+        let cand2 = format!("{cand1}{d1}/");
+        if paths.iter().all(|p| p.starts_with(&cand2)) {
+            return cand2;
+        }
+    }
+    cand1
+}
+
+fn assign_module_slice<'a>(
+    rel_path: &'a str,
+    prefix: &str,
+    is_file_mode: bool,
     depth: usize,
     has_subdirs: bool,
-) -> String {
-    let parts = strip_common_root(rel_path, common_prefix);
-    let Some((last, dirs)) = parts.split_last() else {
-        return rel_path.to_string();
-    };
-    let (stem, _) = split_stem_suffix(last);
-    if mode == "file" {
-        if matches!(stem, "__init__" | "index" | "mod") && !dirs.is_empty() {
-            return dirs.join("/");
-        }
-        return if dirs.is_empty() {
-            stem.to_string()
-        } else {
-            format!("{}/{stem}", dirs.join("/"))
-        };
-    }
-    if dirs.is_empty() {
-        if has_subdirs {
-            return "(root)".to_string();
-        }
-        return if matches!(stem, "__init__" | "index" | "mod") {
-            "(root)".to_string()
-        } else {
-            stem.to_string()
-        };
-    }
-    if dirs.len() <= depth {
-        dirs.join("/")
+) -> &'a str {
+    let stripped = if !prefix.is_empty() && rel_path.starts_with(prefix) && rel_path.len() > prefix.len() {
+        &rel_path[prefix.len()..]
     } else {
-        dirs[..depth].join("/")
+        rel_path
+    };
+    let Some(last_slash) = stripped.rfind('/') else {
+        let (stem, _) = split_stem_suffix(stripped);
+        if is_file_mode {
+            return stem;
+        }
+        return if has_subdirs || matches!(stem, "__init__" | "index" | "mod") { "(root)" } else { stem };
+    };
+    let dir_part = &stripped[..last_slash];
+    let fname = &stripped[last_slash + 1..];
+    if is_file_mode {
+        let (stem, _) = split_stem_suffix(fname);
+        if matches!(stem, "__init__" | "index" | "mod") {
+            return dir_part;
+        }
+        let stem_end = last_slash + 1 + stem.len();
+        return &stripped[..stem_end];
+    }
+    let mut slashes = 0usize;
+    for (idx, b) in dir_part.bytes().enumerate() {
+        if b == b'/' {
+            slashes += 1;
+            if slashes == depth {
+                return &dir_part[..idx];
+            }
+        }
+    }
+    dir_part
+}
+
+fn pick_granularity_spec(paths: &[&str], level: &str) -> (String, String, bool, usize, bool) {
+    let prefix = detect_common_prefix_str(paths);
+    let has_subdirs = paths.iter().any(|p| {
+        let s = if !prefix.is_empty() && p.starts_with(&prefix) && p.len() > prefix.len() {
+            &p[prefix.len()..]
+        } else {
+            p
+        };
+        s.contains('/')
+    });
+    if level == "file" {
+        return ("file".to_string(), prefix, true, 99, has_subdirs);
+    }
+    if level == "dir" {
+        return ("dir".to_string(), prefix, false, 99, has_subdirs);
+    }
+    if let Some(rest) = level.strip_prefix("depth:") {
+        let d = rest.parse::<isize>().ok().unwrap_or(1).max(1) as usize;
+        return (format!("depth:{d}"), prefix, false, d, has_subdirs);
+    }
+    if paths.len() <= 35 {
+        return ("auto:file".to_string(), prefix, true, 99, has_subdirs);
+    }
+    let mut uniq: FxHashSet<&str> = FxHashSet::default();
+    for d in [2usize, 1] {
+        uniq.clear();
+        for p in paths {
+            uniq.insert(assign_module_slice(p, &prefix, false, d, has_subdirs));
+        }
+        if (3..=45).contains(&uniq.len()) {
+            return (format!("auto:depth:{d}"), prefix, false, d, has_subdirs);
+        }
+    }
+    if uniq.len() <= 1 {
+        ("auto:file".to_string(), prefix, true, 99, has_subdirs)
+    } else {
+        ("auto:depth:1".to_string(), prefix, false, 1, has_subdirs)
     }
 }
 
-fn map_granularity(
-    paths: &[String],
-    common_prefix: &[String],
-    mode: &str,
-    depth: usize,
-    has_subdirs: bool,
-) -> HashMap<String, String> {
-    let mut map = HashMap::with_capacity(paths.len());
-    for p in paths {
-        map.insert(
-            p.clone(),
-            assign_module_id(p, common_prefix, mode, depth, has_subdirs),
-        );
-    }
-    map
+/// Zero-HashMap indexed DP granularity resolver returning `(granularity_label, module_ids_aligned_with_files)`.
+pub fn resolve_granularity_vec(files: &[DiscoveredFile], level: &str) -> (String, Vec<String>) {
+    let paths: Vec<&str> = files.iter().map(|d| d.rel_path.as_str()).collect();
+    let (label, prefix, is_file, depth, has_subdirs) = pick_granularity_spec(&paths, level);
+    let mods = paths
+        .iter()
+        .map(|p| assign_module_slice(p, &prefix, is_file, depth, has_subdirs).to_string())
+        .collect();
+    (label, mods)
 }
 
 /// Assign each `rel_path` to a logical DP/module_id matching `scanner.resolve_granularity`.
 pub fn resolve_granularity(paths: &[String], level: &str) -> (String, HashMap<String, String>) {
-    let common_prefix = detect_common_source_prefix(paths);
-    let has_subdirs = paths
-        .iter()
-        .any(|p| strip_common_root(p, &common_prefix).len() > 1);
-
-    if level == "file" {
-        return (
-            "file".to_string(),
-            map_granularity(paths, &common_prefix, "file", 99, has_subdirs),
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let (label, prefix, is_file, depth, has_subdirs) = pick_granularity_spec(&refs, level);
+    let mut map = HashMap::with_capacity(paths.len());
+    for p in paths {
+        map.insert(
+            p.clone(),
+            assign_module_slice(p, &prefix, is_file, depth, has_subdirs).to_string(),
         );
     }
-    if level == "dir" {
-        return (
-            "dir".to_string(),
-            map_granularity(paths, &common_prefix, "dir", 99, has_subdirs),
-        );
-    }
-    if let Some(rest) = level.strip_prefix("depth:") {
-        let d = rest.parse::<isize>().ok().unwrap_or(1).max(1) as usize;
-        return (
-            format!("depth:{d}"),
-            map_granularity(paths, &common_prefix, "dir", d, has_subdirs),
-        );
-    }
-    if paths.len() <= 35 {
-        return (
-            "auto:file".to_string(),
-            map_granularity(paths, &common_prefix, "file", 99, has_subdirs),
-        );
-    }
-    for d in [2usize, 1] {
-        let mapping = map_granularity(paths, &common_prefix, "dir", d, has_subdirs);
-        let uniq: HashSet<&str> = mapping.values().map(String::as_str).collect();
-        if (3..=45).contains(&uniq.len()) {
-            return (format!("auto:depth:{d}"), mapping);
-        }
-    }
-    let mapping = map_granularity(paths, &common_prefix, "dir", 1, has_subdirs);
-    let uniq: HashSet<&str> = mapping.values().map(String::as_str).collect();
-    if uniq.len() <= 1 {
-        return (
-            "auto:file".to_string(),
-            map_granularity(paths, &common_prefix, "file", 99, has_subdirs),
-        );
-    }
-    ("auto:depth:1".to_string(), mapping)
+    (label, map)
 }
 
 #[cfg(test)]

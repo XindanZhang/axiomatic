@@ -389,3 +389,49 @@ fn exact_order_and_rounding_utilities_edge_cases() {
     assert_eq!(posix_normpath("///a//b/."), "/a/b");
     assert_eq!(posix_normpath("../../a/../b"), "../../b");
 }
+
+#[test]
+fn incremental_replay_matches_full_graph_on_chain_and_diamond() {
+    let edges = vec![
+        (0, 1, 1), (0, 2, 1), (0, 7, 1),
+        (1, 3, 1), (1, 5, 1), (2, 4, 1),
+        (3, 4, 2), (4, 5, 2), (5, 3, 1),
+        (4, 6, 1), (5, 8, 1),
+        (6, 7, 3), (7, 8, 3), (8, 6, 1),
+        (7, 9, 1), (8, 9, 1),
+    ];
+    let g = CsrDigraph::from_edges(10, &edges);
+    let analysis = analyze_dsm(&g);
+
+    let cands = vec![(5, 3), (3, 4), (8, 6), (6, 7)];
+    let wif = simulate_what_if_batch(&g, &analysis, &cands);
+    for (i, &c) in cands.iter().enumerate() {
+        let expected = cut_stats(&g.without_edges(&[c]), true);
+        assert_eq!(wif[i], expected, "what-if mismatch for {c:?}");
+    }
+
+    for ms in [0, 1, 2, 10] {
+        let plan = compute_zero_cycle_plan(&g, &analysis, ms, PlanConfig::default()).unwrap();
+        let mut rem = Vec::new();
+        for (i, &(u, v, _)) in plan.cuts.iter().enumerate() {
+            rem.push((u, v));
+            if i < plan.steps.len() {
+                let st = plan.steps[i];
+                let exp = cut_stats(&g.without_edges(&rem), true);
+                assert_eq!((st.3, st.4, st.5, st.6), exp, "step {i} ms={ms}");
+            }
+        }
+        assert_eq!(plan.final_propagation_cost, propagation_cost(&g.without_edges(&rem)));
+    }
+}
+
+#[test]
+fn what_if_guards_non_cyclic_cross_scc_and_oob_candidates() {
+    let dag = CsrDigraph::from_edges(2, &[(1, 0, 1)]);
+    let a_dag = analyze_dsm(&dag);
+    let res = simulate_what_if_batch(&dag, &a_dag, &[(1, 0), (0, 0), (99, 0), (0, 99)]);
+    assert_eq!(res[0], (0, 0, 0, 0.5));
+    assert_eq!(res[1], (0, 0, 0, 0.75));
+    assert_eq!(res[2], (0, 0, 0, 0.75));
+    assert_eq!(res[3], (0, 0, 0, 0.75));
+}

@@ -1,6 +1,6 @@
 //! Pure Go tree-sitter syntax helpers (selector chains, parameters, pass-through, type inference; Layer 1).
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use tree_sitter::Node;
 
@@ -239,7 +239,7 @@ pub fn check_go_pass_through(
         _ => return None,
     }
     let args = expr.child_by_field_name("arguments")?;
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     let mut total_args = 0usize;
     if let Some(rp) = recv_param {
         seen.insert(rp);
@@ -261,4 +261,83 @@ pub fn check_go_pass_through(
         return None;
     }
     Some(callee_txt.to_string())
+}
+
+/// Pre-cached `u16` tree-sitter-go node kind & field IDs (zero string FFI on hot AST walks).
+pub struct GoKindIds {
+    pub block: u16,
+    pub statement_list: u16,
+    pub func_literal: u16,
+    pub if_statement: u16,
+    pub for_statement: u16,
+    pub expression_case: u16,
+    pub type_case: u16,
+    pub communication_case: u16,
+    pub binary_expression: u16,
+    pub assignment_statement: u16,
+    pub inc_statement: u16,
+    pub dec_statement: u16,
+    pub call_expression: u16,
+    pub composite_literal: u16,
+    pub qualified_type: u16,
+    pub type_identifier: u16,
+    pub identifier: u16,
+    pub selector_expression: u16,
+    pub var_declaration: u16,
+    pub short_var_declaration: u16,
+    pub var_spec: u16,
+    pub unary_expression: u16,
+    pub f_left: u16,
+    pub f_right: u16,
+    pub f_operator: u16,
+    pub f_function: u16,
+    pub f_arguments: u16,
+    pub f_type: u16,
+    pub f_package: u16,
+    pub f_name: u16,
+    pub f_operand: u16,
+    pub f_value: u16,
+}
+
+pub fn go_kind_ids() -> &'static GoKindIds {
+    static IDS: std::sync::OnceLock<GoKindIds> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        let lang: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
+        let k = |s: &str| lang.id_for_node_kind(s, true);
+        let f = |s: &str| lang.field_id_for_name(s).map(|n| n.get()).unwrap_or(0);
+        GoKindIds {
+            block: k("block"),
+            statement_list: k("statement_list"),
+            func_literal: k("func_literal"),
+            if_statement: k("if_statement"),
+            for_statement: k("for_statement"),
+            expression_case: k("expression_case"),
+            type_case: k("type_case"),
+            communication_case: k("communication_case"),
+            binary_expression: k("binary_expression"),
+            assignment_statement: k("assignment_statement"),
+            inc_statement: k("inc_statement"),
+            dec_statement: k("dec_statement"),
+            call_expression: k("call_expression"),
+            composite_literal: k("composite_literal"),
+            qualified_type: k("qualified_type"),
+            type_identifier: k("type_identifier"),
+            identifier: k("identifier"),
+            selector_expression: k("selector_expression"),
+            var_declaration: k("var_declaration"),
+            short_var_declaration: k("short_var_declaration"),
+            var_spec: k("var_spec"),
+            unary_expression: k("unary_expression"),
+            f_left: f("left"),
+            f_right: f("right"),
+            f_operator: f("operator"),
+            f_function: f("function"),
+            f_arguments: f("arguments"),
+            f_type: f("type"),
+            f_package: f("package"),
+            f_name: f("name"),
+            f_operand: f("operand"),
+            f_value: f("value"),
+        }
+    })
 }
