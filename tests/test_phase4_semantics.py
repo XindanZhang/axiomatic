@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from axiomatic.dsm import evaluate_dsm
+from axiomatic.dsm import evaluate_dsm, get_native_module
 from axiomatic.extractors import scan_repository
 from axiomatic.models import DependencyEdge, SourceFile
 from axiomatic.optimizer import simulate_what_if_cuts
@@ -21,8 +21,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_BIN = REPO_ROOT / "target" / "release" / "axiomatic"
 
 
-def _native_disabled_env() -> bool:
-    return os.environ.get("AXIOMATIC_DISABLE_NATIVE", "").strip().lower() in ("1", "true", "yes")
+def _native_unavailable() -> bool:
+    return get_native_module() is None
 
 
 def _run_cli(args: List[str], *, mode: str, cwd: Path, env_extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess[str]:
@@ -59,7 +59,7 @@ def _scan_json(repo: Path, extra: List[str], *, mode: str, env_extra: Optional[D
         return data
 
 
-@unittest.skipIf(_native_disabled_env(), "Tree-sitter TS/Go/Rust AST extraction requires native extension")
+@unittest.skipIf(_native_unavailable(), "Tree-sitter TS/Go/Rust AST extraction requires native extension")
 class TestPhase4TreeSitterAndResolution(unittest.TestCase):
     def test_ts_block_exports_subpath_exports_and_ast_cc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -218,7 +218,7 @@ class TestPhase4FieldLeak(unittest.TestCase):
             self.assertEqual(len(fl_actions), 1)
             self.assertIn("2 external site(s)", fl_actions[0].title)
 
-    @unittest.skipIf(_native_disabled_env(), "Tree-sitter TS/Go/Rust field-leak requires native extension")
+    @unittest.skipIf(_native_unavailable(), "Tree-sitter TS/Go/Rust field-leak requires native extension")
     def test_field_leak_ts_through_barrel_and_rust_and_go(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -487,6 +487,120 @@ class TestPhase4ParityCacheAndFuzz(unittest.TestCase):
                 p = _run_cli(["scan", str(root), "--no-cache", "--with-deslop", "off", "--no-color"], mode=mode, cwd=root)
                 self.assertEqual(p.returncode, 0, f"{mode} failed: {p.stderr}")
                 self.assertNotIn("panicked at", p.stderr)
+
+    def test_review_round1_regressions_encapsulation_external_imports_decorated_lines_go_ts_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Python: Parnas field encapsulation + duplicate/dropped args + external import non-fallthrough + decorated line parity
+            py_root = Path(tmp) / "py_reg"
+            py_root.mkdir()
+            (py_root / "task_queue.py").write_text(
+                "class Session:\n"
+                "    def __init__(self) -> None:\n"
+                "        self.headers: dict = {}\n"
+                "    def set_hdr(self, k: str, v: str) -> None:\n"
+                "        self.headers[k] = v\n\n"
+                "class TaskQueue:\n"
+                "    def __init__(self) -> None:\n"
+                "        self._items: list = []\n"
+                "    def enqueue(self, x: str) -> None:\n"
+                "        self._items.append(x)\n"
+                "    def clear(self) -> None:\n"
+                "        self._items.clear()\n\n"
+                "def mul(a: int, b: int) -> int:\n"
+                "    return a * b\n\n"
+                "def square(x: int) -> int:\n"
+                "    return mul(x, x)\n\n"
+                "def ignore_second(a: int, b: int) -> int:\n"
+                "    return mul(a, a)\n",
+                encoding="utf-8",
+            )
+            (py_root / "ext_caller.py").write_text(
+                "from requests import Session\n"
+                "def update_ext(s: Session) -> None:\n"
+                "    s.headers.update({'a': '1'})\n",
+                encoding="utf-8",
+            )
+            (py_root / "deco_a.py").write_text(
+                "import deco_b\n"
+                "def deco(fn):\n"
+                "    return fn\n\n"
+                "@deco\n"
+                "def wrap_fn(x: int) -> int:\n"
+                "    return deco_b.fb(x)\n\n"
+                "@deco\n"
+                "def fa(n: int) -> int:\n"
+                "    return deco_b.fb(n - 1) if n > 0 else 0\n",
+                encoding="utf-8",
+            )
+            (py_root / "deco_b.py").write_text(
+                "import deco_a\n"
+                "def fb(n: int) -> int:\n"
+                "    return deco_a.fa(n - 1) if n > 0 else 1\n",
+                encoding="utf-8",
+            )
+
+            d_nat = _scan_json(py_root, ["--no-cache", "--level", "file"], mode="native")
+            d_fb = _scan_json(py_root, ["--no-cache", "--level", "file"], mode="py_fallback")
+            self.assertEqual(d_nat, d_fb)
+            # Zero field-leak against external `requests.Session`
+            self.assertEqual([s for s in d_nat["smells"] if s["kind"] == "field-leak"], [])
+            # Only wrap_fn is a pass-through (NOT enqueue, clear, square, ignore_second!)
+            pt_syms = {s["symbol"] for s in d_nat["smells"] if s["kind"] == "pass-through-wrapper"}
+            self.assertEqual(pt_syms, {"wrap_fn"})
+            wrap_smell = next(s for s in d_nat["smells"] if s["kind"] == "pass-through-wrapper")
+            self.assertEqual(wrap_smell["line"], 6)
+            tangle = next(s for s in d_nat["smells"] if s["kind"] == "symbol-tangle")
+            self.assertEqual(tangle["line"], 10)
+
+            # 2. Polyglot native: cross-language TS/Rust isolation, TS aliased block export, Go qualified_type
+            poly = Path(tmp) / "poly_reg"
+            poly.mkdir()
+            (poly / "Cargo.toml").write_text('[package]\nname = "reg"\n', encoding="utf-8")
+            (poly / "src").mkdir()
+            (poly / "src" / "lib.rs").write_text(
+                "pub struct Cache { pub entries: Vec<String> }\n"
+                "impl Cache { pub fn put(&mut self, s: String) { self.entries.push(s); } }\n",
+                encoding="utf-8",
+            )
+            (poly / "ext_ts.ts").write_text(
+                'import { Cache } from "external-lib";\n'
+                'export function run(c: Cache) { c.entries.push("x"); }\n',
+                encoding="utf-8",
+            )
+            (poly / "provider.ts").write_text(
+                "class InternalQueue {\n"
+                "  items: number[] = [];\n"
+                "  enqueue(x: number) { this.items.push(x); }\n"
+                "}\n"
+                "export { InternalQueue as PublicQueue };\n",
+                encoding="utf-8",
+            )
+            (poly / "consumer.ts").write_text(
+                'import { PublicQueue } from "./provider";\n'
+                "export function hijack(q: PublicQueue) { q.items.push(1); }\n",
+                encoding="utf-8",
+            )
+            (poly / "go.mod").write_text("module example.com/reg\n\ngo 1.22\n", encoding="utf-8")
+            (poly / "other").mkdir()
+            (poly / "app").mkdir()
+            (poly / "other" / "cfg.go").write_text("package other\ntype Config struct { Port int }\n", encoding="utf-8")
+            (poly / "app" / "local_cfg.go").write_text("package app\ntype Config struct { Host string }\n", encoding="utf-8")
+            (poly / "app" / "run.go").write_text(
+                'package app\nimport "example.com/reg/other"\n'
+                "func Run() int { var c other.Config; return c.Port }\n",
+                encoding="utf-8",
+            )
+
+            dp = _scan_json(poly, ["--no-cache", "--level", "file"], mode="native")
+            leaks = {s["symbol"] for s in dp["smells"] if s["kind"] == "field-leak"}
+            self.assertIn("InternalQueue.items", leaks)
+            self.assertNotIn("Cache.entries", leaks)
+            # Zero false pass-through on Rust Cache.put / TS InternalQueue.enqueue
+            self.assertEqual([s for s in dp["smells"] if s["kind"] == "pass-through-wrapper"], [])
+            # Go `var c other.Config` must NOT emit false same_package edge `app/run -> app/local_cfg`
+            edge_pairs = {(e["source"], e["target"]) for e in dp["edges"]}
+            self.assertIn(("app/run", "other/cfg"), edge_pairs)
+            self.assertNotIn(("app/run", "app/local_cfg"), edge_pairs)
 
 
 if __name__ == "__main__":

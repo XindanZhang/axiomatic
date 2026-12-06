@@ -261,7 +261,7 @@ fn is_import_site_contract_only(
 }
 
 struct SemEdgeAccum {
-    sites: Vec<DependencyEvidence>,
+    sites: HashMap<(String, usize, String, String), String>,
     intrusive: bool,
     contract_only: bool,
 }
@@ -291,26 +291,14 @@ pub fn build_semantic_module_edges(
                 let acc = pairs
                     .entry((sf.module_id.clone(), tgt_sf.module_id.clone()))
                     .or_insert_with(|| SemEdgeAccum {
-                        sites: Vec::with_capacity(1),
+                        sites: HashMap::with_capacity(1),
                         intrusive: false,
                         contract_only: true,
                     });
-                if let Some(ex) = acc.sites.iter_mut().find(|e| {
-                    e.source_file == sf.rel_path
-                        && e.line == imp.line
-                        && e.raw_import == imp.raw_target
-                        && e.target_file == tgt_sf.rel_path
-                }) {
-                    ex.kind = imp.kind.clone();
-                } else {
-                    acc.sites.push(DependencyEvidence {
-                        source_file: sf.rel_path.clone(),
-                        target_file: tgt_sf.rel_path.clone(),
-                        line: imp.line,
-                        raw_import: imp.raw_target.clone(),
-                        kind: imp.kind.clone(),
-                    });
-                }
+                acc.sites.insert(
+                    (sf.rel_path.clone(), imp.line, tgt_sf.rel_path.clone(), imp.raw_target.clone()),
+                    imp.kind.clone(),
+                );
                 acc.intrusive |= intr;
                 acc.contract_only &= contract;
             }
@@ -324,29 +312,36 @@ pub fn build_semantic_module_edges(
             .get(&sym_name)
             .is_some_and(|&si| is_contract_symbol(&source_files[tgt_fi].semantics.symbols[si]));
         let acc = pairs.entry((src_mod, tgt_mod)).or_insert_with(|| SemEdgeAccum {
-            sites: Vec::with_capacity(1),
+            sites: HashMap::with_capacity(1),
             intrusive: false,
             contract_only: true,
         });
-        if !acc.sites.iter().any(|e| {
-            e.source_file == ev.source_file
-                && e.line == ev.line
-                && e.raw_import == ev.raw_import
-                && e.target_file == ev.target_file
-        }) {
-            acc.sites.push(ev);
-        }
+        acc.sites
+            .entry((ev.source_file, ev.line, ev.target_file, ev.raw_import))
+            .or_insert(ev.kind);
         acc.contract_only &= is_contract;
     }
 
     let mut edges = Vec::with_capacity(pairs.len());
-    for ((src, dst), mut acc) in pairs {
-        if acc.sites.len() > 1 {
-            acc.sites.sort_by(|a, b| {
+    for ((src, dst), acc) in pairs {
+        let mut evidences: Vec<DependencyEvidence> = acc
+            .sites
+            .into_iter()
+            .map(|((source_file, line, target_file, raw_import), kind)| DependencyEvidence {
+                source_file,
+                target_file,
+                line,
+                raw_import,
+                kind,
+            })
+            .collect();
+        if evidences.len() > 1 {
+            evidences.sort_by(|a, b| {
                 a.source_file
                     .cmp(&b.source_file)
                     .then_with(|| a.line.cmp(&b.line))
                     .then_with(|| a.target_file.cmp(&b.target_file))
+                    .then_with(|| a.raw_import.cmp(&b.raw_import))
             });
         }
         let has_leak = report.field_leak_edges.contains(&(src.clone(), dst.clone()));
@@ -357,13 +352,13 @@ pub fn build_semantic_module_edges(
         } else {
             "model"
         };
-        let weight = acc.sites.len();
+        let weight = evidences.len();
         let distance = tree_distance(&src, &dst);
         edges.push(DependencyEdge {
             source: src,
             target: dst,
             weight,
-            evidences: acc.sites,
+            evidences,
             is_upper_triangle: false,
             is_cycle_edge: false,
             is_sdp_violation: false,

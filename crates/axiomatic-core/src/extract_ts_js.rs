@@ -175,10 +175,20 @@ impl<'a> TsBodyWalker<'a> {
                     }
                 }
             }
+            "nested_type_identifier" => {
+                let txt = self.text(node).trim();
+                if !env.caller.is_empty() {
+                    if let Some((q, c)) = txt.rsplit_once('.') {
+                        self.record_ref(env.caller, q, c, "type_ref", self.line_of(node));
+                    }
+                }
+            }
             "type_identifier" => {
-                let nm = self.text(node);
-                if !env.caller.is_empty() && !nm.is_empty() {
-                    self.record_ref(env.caller, "", nm, "type_ref", self.line_of(node));
+                if !node.parent().is_some_and(|p| p.kind() == "nested_type_identifier") {
+                    let nm = self.text(node);
+                    if !env.caller.is_empty() && !nm.is_empty() {
+                        self.record_ref(env.caller, "", nm, "type_ref", self.line_of(node));
+                    }
                 }
             }
             "class_heritage" | "extends_clause" | "implements_clause" => {

@@ -296,7 +296,21 @@ impl<'a> DeclCollector<'a> {
                     for spec in sub.named_children(&mut scur) {
                         if spec.kind() == "export_specifier" {
                             if let Some(nm) = spec.child_by_field_name("name") {
-                                self.block_exports.insert(self.text(nm).to_string());
+                                let orig = self.text(nm).to_string();
+                                self.block_exports.insert(orig.clone());
+                                if let Some(al) = spec.child_by_field_name("alias") {
+                                    let alias_txt = self.text(al).to_string();
+                                    if !alias_txt.is_empty() && alias_txt != orig {
+                                        self.out.sem.reexports.push(ReExportSpec {
+                                            raw_target: String::new(),
+                                            orig_name: orig,
+                                            exported_name: alias_txt,
+                                            is_wildcard: false,
+                                            is_type_only: false,
+                                            line: self.line_of(spec),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }

@@ -588,7 +588,7 @@ pub fn extract_python_file(rel_path: &str, text: &str, module_id: &str) -> Extra
     let mut initial_smells = Vec::new();
     let (pub_s, priv_s, abst_s, conc_s) =
         collect_top_level_symbols(body, rel_path, &locator, &mut initial_smells);
-    let semantics = extract_python_semantics(rel_path, body, &locator);
+    let semantics = extract_python_semantics(rel_path, text, body, &locator);
 
     let mut state = BfsWalkState {
         total_cc: 1,

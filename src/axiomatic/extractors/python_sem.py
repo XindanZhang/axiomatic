@@ -186,28 +186,37 @@ def _single_call_expr(fn_def: ast.AST) -> Optional[ast.Call]:
     return expr if isinstance(expr, ast.Call) else None
 
 
-def _count_forwarded_args(
+def _collect_forwarded_args(
     call: ast.Call,
     param_names: Set[str],
     vararg: Optional[str],
     kwarg: Optional[str],
+    seen: Set[str],
 ) -> Optional[int]:
-    forwarded = 0
+    count = 0
     for arg in call.args:
         if isinstance(arg, ast.Name) and arg.id in param_names:
-            forwarded += 1
+            nm = arg.id
         elif isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name) and arg.value.id == vararg:
-            forwarded += 1
+            nm = arg.value.id
         else:
             return None
+        if nm in seen:
+            return None
+        seen.add(nm)
+        count += 1
     for kw in call.keywords:
         if kw.arg is None and isinstance(kw.value, ast.Name) and kw.value.id == kwarg:
-            forwarded += 1
+            nm = kw.value.id
         elif kw.arg is not None and isinstance(kw.value, ast.Name) and kw.value.id in param_names:
-            forwarded += 1
+            nm = kw.value.id
         else:
             return None
-    return forwarded
+        if nm in seen:
+            return None
+        seen.add(nm)
+        count += 1
+    return count
 
 
 def _check_pass_through(
@@ -227,17 +236,24 @@ def _check_pass_through(
     if last_seg in _PY_BUILTINS or _is_dunder(last_seg):
         return None
     is_self_field = is_method and callee_str.startswith("self.")
-    if is_self_field and callee_str.count(".") < 2:
-        return None
+    if is_self_field:
+        if callee_str.count(".") < 2 or last_seg in _PY_MUTATING_METHODS or last_seg in _READONLY_METHODS:
+            return None
     if "." not in callee_str and last_seg[:1].isupper():
         return None
-    recv_param = (not is_self_field) and callee_str.count(".") == 1 and callee_str.split(".", 1)[0] in param_names
-    arg_fwd = _count_forwarded_args(call, param_names, vararg, kwarg)
+    seen: Set[str] = set()
+    total_args = 0
+    if (not is_self_field) and callee_str.count(".") == 1:
+        root = callee_str.split(".", 1)[0]
+        if root in param_names:
+            seen.add(root)
+            total_args += 1
+    arg_fwd = _collect_forwarded_args(call, param_names, vararg, kwarg, seen)
     if arg_fwd is None:
         return None
-    forwarded = arg_fwd + (1 if recv_param else 0)
+    total_args += arg_fwd
     expected = len(param_names) + (1 if vararg else 0) + (1 if kwarg else 0)
-    if (forwarded == 0 and not is_self_field) or (not is_self_field and forwarded < expected):
+    if (expected == 0 and not is_self_field) or total_args != expected or len(seen) != expected:
         return None
     return callee_str
 

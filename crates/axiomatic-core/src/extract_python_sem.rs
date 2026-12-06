@@ -35,9 +35,28 @@ fn split_dot(s: &str) -> (&str, &str) {
 
 struct PySemWalker<'w> {
     rel_path: &'w str,
+    text: &'w str,
     locator: &'w LineLocator,
     sem: FileSemantics,
     seen_refs: HashSet<(String, String, String)>,
+}
+
+fn find_kw_line(text: &str, locator: &LineLocator, start: usize, end: usize, is_class: bool) -> usize {
+    let slice = text.get(start..end.min(text.len())).unwrap_or("");
+    let mut off = start;
+    for chunk in slice.split_inclusive('\n') {
+        let trimmed = chunk.trim_start();
+        let matched = if is_class {
+            trimmed.starts_with("class ")
+        } else {
+            trimmed.starts_with("def ") || trimmed.starts_with("async def ")
+        };
+        if matched {
+            return locator.line_at(off);
+        }
+        off += chunk.len();
+    }
+    locator.line_at(start)
 }
 
 struct PyExprVisitor<'w, 'b> {
@@ -272,7 +291,17 @@ impl<'w> PySemWalker<'w> {
         let cname = cls.name.as_str().to_string();
         let is_pub = !cname.starts_with('_');
         let (is_dc, is_frozen_dc, is_abs, is_dto_base, bases) = classify_py_class(cls);
-        let line = self.line_of(cls.range.start());
+        let line = if cls.decorator_list.is_empty() {
+            self.line_of(cls.range.start())
+        } else {
+            find_kw_line(
+                self.text,
+                self.locator,
+                cls.range.start().to_usize(),
+                cls.range.end().to_usize(),
+                true,
+            )
+        };
         for b in &bases {
             let (q, c) = split_dot(b);
             self.record_ref(&cname, q, c, "inherit", line);
@@ -353,7 +382,17 @@ impl<'w> PySemWalker<'w> {
         } else {
             !name.starts_with('_')
         };
-        let line = self.line_of(f.range.start());
+        let line = if f.decorator_list.is_empty() {
+            self.line_of(f.range.start())
+        } else {
+            find_kw_line(
+                self.text,
+                self.locator,
+                f.range.start().to_usize(),
+                f.range.end().to_usize(),
+                false,
+            )
+        };
         let end_line = self.line_of(f.range.end());
         let full_caller = if is_method { format!("{owner}.{name}") } else { name.clone() };
         let check_pt = is_pub && !is_dunder(&name) && !is_exempt_py_decorator(f);
@@ -644,9 +683,15 @@ fn infer_assign_types(targets: &[Expr], value: &Expr, types: &mut HashMap<String
 }
 
 /// Extract Python semantic inventory (symbols, imports, field accesses, calls, pass-throughs).
-pub fn extract_python_semantics(rel_path: &str, body: &[Stmt], locator: &LineLocator) -> FileSemantics {
+pub fn extract_python_semantics(
+    rel_path: &str,
+    text: &str,
+    body: &[Stmt],
+    locator: &LineLocator,
+) -> FileSemantics {
     let mut w = PySemWalker {
         rel_path,
+        text,
         locator,
         sem: FileSemantics {
             has_ast_semantics: true,

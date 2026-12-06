@@ -144,7 +144,7 @@ pub fn check_go_pass_through(
         return None;
     }
     let mut is_recv_field = false;
-    let mut recv_param = false;
+    let mut recv_param: Option<String> = None;
     match callee.kind() {
         "identifier" => {}
         "selector_expression" => {
@@ -153,26 +153,39 @@ pub fn check_go_pass_through(
                 if ps.len() < 2 {
                     return None;
                 }
+                let method = ps.last().map(String::as_str).unwrap_or("");
+                if crate::ast_helpers::is_mutating_method("go", method)
+                    || crate::ast_helpers::is_readonly_method(method)
+                {
+                    return None;
+                }
                 is_recv_field = true;
             } else if param_names.contains(&root) && ps.len() == 1 {
-                recv_param = true;
+                recv_param = Some(root);
             }
         }
         _ => return None,
     }
     let args = expr.child_by_field_name("arguments")?;
-    let mut forwarded = usize::from(recv_param);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_args = 0usize;
+    if let Some(rp) = recv_param {
+        seen.insert(rp);
+        total_args += 1;
+    }
     let mut acur = args.walk();
     for arg in args.named_children(&mut acur) {
         if arg.kind() == "comment" {
             continue;
         }
-        if arg.kind() != "identifier" || !param_names.contains(node_text(arg, src)) {
+        let id = node_text(arg, src);
+        if arg.kind() != "identifier" || !param_names.contains(id) || !seen.insert(id.to_string()) {
             return None;
         }
-        forwarded += 1;
+        total_args += 1;
     }
-    if (forwarded == 0 && !is_recv_field) || (!is_recv_field && forwarded < param_names.len()) {
+    let expected = param_names.len();
+    if (expected == 0 && !is_recv_field) || total_args != expected || seen.len() != expected {
         return None;
     }
     Some(callee_txt.to_string())

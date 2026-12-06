@@ -245,6 +245,42 @@ pub fn inspect_py_fn_signature(
     (out, pt)
 }
 
+fn collect_py_forwarded_args<'a>(
+    call: &'a ruff_python_ast::ExprCall,
+    param_names: &HashSet<&str>,
+    variadics: (Option<&str>, Option<&str>),
+    seen: &mut HashSet<&'a str>,
+) -> Option<usize> {
+    let (vararg, kwarg) = variadics;
+    let mut count = 0usize;
+    for arg in &call.arguments.args {
+        let name = match arg {
+            Expr::Name(n) if param_names.contains(n.id.as_str()) => n.id.as_str(),
+            Expr::Starred(st) => match st.value.as_ref() {
+                Expr::Name(n) if vararg == Some(n.id.as_str()) => n.id.as_str(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if !seen.insert(name) {
+            return None;
+        }
+        count += 1;
+    }
+    for kw in &call.arguments.keywords {
+        let name = match (&kw.arg, &kw.value) {
+            (None, Expr::Name(n)) if kwarg == Some(n.id.as_str()) => n.id.as_str(),
+            (Some(_), Expr::Name(n)) if param_names.contains(n.id.as_str()) => n.id.as_str(),
+            _ => return None,
+        };
+        if !seen.insert(name) {
+            return None;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
 fn detect_py_pass_through(
     fn_def: &StmtFunctionDef,
     is_method: bool,
@@ -279,39 +315,30 @@ fn detect_py_pass_through(
         return None;
     }
     let is_self_field = if is_method && callee_str.starts_with("self.") {
-        if callee_str.split('.').count() < 3 {
+        if callee_str.split('.').count() < 3
+            || crate::ast_helpers::is_mutating_method("python", last_seg)
+            || crate::ast_helpers::is_readonly_method(last_seg)
+        {
             return None;
         }
         true
     } else {
         false
     };
-    let recv_param = !is_self_field
-        && callee_str.split('.').count() == 2
-        && param_names.contains(callee_str.split('.').next().unwrap_or(""));
     if !callee_str.contains('.') && last_seg.starts_with(|c: char| c.is_uppercase()) {
         return None;
     }
-    let mut forwarded = usize::from(recv_param);
-    for arg in &call.arguments.args {
-        match arg {
-            Expr::Name(n) if param_names.contains(n.id.as_str()) => forwarded += 1,
-            Expr::Starred(st) => match st.value.as_ref() {
-                Expr::Name(n) if vararg == Some(n.id.as_str()) => forwarded += 1,
-                _ => return None,
-            },
-            _ => return None,
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut total_args = 0usize;
+    if !is_self_field && callee_str.split('.').count() == 2 {
+        if let Some(rp) = callee_str.split('.').next().filter(|r| param_names.contains(r)) {
+            seen.insert(rp);
+            total_args += 1;
         }
     }
-    for kw in &call.arguments.keywords {
-        match (&kw.arg, &kw.value) {
-            (None, Expr::Name(n)) if kwarg == Some(n.id.as_str()) => forwarded += 1,
-            (Some(_), Expr::Name(n)) if param_names.contains(n.id.as_str()) => forwarded += 1,
-            _ => return None,
-        }
-    }
+    total_args += collect_py_forwarded_args(call, param_names, variadics, &mut seen)?;
     let expected = param_names.len() + usize::from(vararg.is_some()) + usize::from(kwarg.is_some());
-    if (forwarded == 0 && !is_self_field) || (!is_self_field && forwarded < expected) {
+    if (expected == 0 && !is_self_field) || total_args != expected || seen.len() != expected {
         return None;
     }
     Some(callee_str)

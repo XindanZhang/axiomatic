@@ -560,6 +560,12 @@ impl<'a> GoExtractor<'a> {
                     self.record_ref(env.caller, q, c, "type_ref", self.line_of(node));
                 }
             }
+            "qualified_type" => {
+                if let (Some(pkg), Some(nm)) = (node.child_by_field_name("package"), node.child_by_field_name("name")) {
+                    self.record_ref(env.caller, self.text(pkg), self.text(nm), "type_ref", self.line_of(node));
+                }
+                return;
+            }
             "type_identifier" => {
                 let t = unwrap_type_name(self.text(node));
                 if !t.is_empty() {

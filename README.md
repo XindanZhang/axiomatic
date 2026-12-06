@@ -9,7 +9,7 @@
 
 Asking an LLM to "analyze this repo with MIT Axiomatic Design" hallucinates dependencies. Running a plain import linter flags micro-rules, but is blind to Functional Requirements (`FR`), system-wide Propagation Cost, and multi-step cycle elimination.
 
-`axiomatic` combines **both worlds** into a 100% deterministic CLI + Universal Agent Skill across **4 orthogonal structural axes** — shipping as a **standalone native Rust binary** (`crates/axiomatic-cli`, ~5.9 MB, zero Python runtime), a **Rust-accelerated Python package** (`axiomatic._native` via PyO3), and a **zero-dependency pure-Python 3.9+ stdlib fallback** (`AXIOMATIC_DISABLE_NATIVE=1`), with bit-for-bit deterministic parity across all three modes:
+`axiomatic` combines **both worlds** into a 100% deterministic CLI + Universal Agent Skill across **4 orthogonal structural axes** — shipping as a **standalone native Rust binary** (`crates/axiomatic-cli`, ~11 MB, zero Python runtime), a **Rust-accelerated Python package** (`axiomatic._native` via PyO3), and a **zero-dependency pure-Python 3.9+ stdlib fallback** (`AXIOMATIC_DISABLE_NATIVE=1`), with exact JSON/HTML/terminal parity between `axiomatic-cli` and `python3 -m axiomatic` (with `_native`) across all languages, and exact AST + semantic parity on Python repos in pure-Python fallback mode:
 
 | Axis | Foundational Theory | What `axiomatic` Computes Deterministically |
 |---|---|---|
@@ -31,7 +31,7 @@ cargo install --git https://github.com/XindanZhang/axiomatic.git axiomatic-cli
 
 # Or install from a local checkout
 cargo install --path crates/axiomatic-cli
-# Or build without installing (outputs ~5.9 MB binary at target/release/axiomatic)
+# Or build without installing (outputs ~11 MB binary at target/release/axiomatic)
 cargo build --release --bin axiomatic
 ```
 
@@ -108,12 +108,12 @@ If [`deslop-please`](https://github.com/deterministic-machines/deslop-please) is
 
 ## Performance
 
-End-to-end subprocess CLI wall-clock medians on 2 vCPU, with **exact JSON parity** verified across the standalone Rust CLI, PyO3-accelerated Python, and pure-Python modes:
+End-to-end subprocess CLI wall-clock medians on 2 vCPU (`axiomatic-cli` and PyO3-accelerated `python3 -m axiomatic` share the native Rust `tree-sitter` + `ruff_python_parser` semantic engine with exact JSON/HTML/terminal parity; `AXIOMATIC_DISABLE_NATIVE=1` provides exact AST + semantic parity on Python repos and lightweight stdlib scanning elsewhere):
 
 | Workload | Cache | Pure Python | Native Rust CLI | Speedup |
 |---|---:|---:|---:|---:|
-| Self-scan (66 Python+Rust files, 19.8k LOC, `--level file`) | cold | 510 ms | **40.7 ms** | **12.5×** |
-| Self-scan (66 Python+Rust files, 19.8k LOC, `--level file`) | warm | 219 ms | **8.7 ms** | **25.3×** |
+| Self-scan (66 Python+Rust files, 19.8k LOC, `--level file`, pre-AST baseline) | cold | 510 ms | **40.7 ms** | **12.5×** |
+| Self-scan (66 Python+Rust files, 19.8k LOC, `--level file`, pre-AST baseline) | warm | 219 ms | **8.7 ms** | **25.3×** |
 | 2,500 cyclic TypeScript files (`--level file`) | cold | 2.23 s | **84.1 ms** | **26.5×** |
 | 2,500 cyclic TypeScript files (`--level file`) | warm | 1.99 s | **51.1 ms** | **39.0×** |
 | 2,021 cyclic Rust files (`--level file`) | cold | 1.35 s | **72.3 ms** | **18.6×** |
@@ -125,12 +125,12 @@ End-to-end subprocess CLI wall-clock medians on 2 vCPU, with **exact JSON parity
 
 ## Architecture
 
-`axiomatic` follows its own discipline — a strictly lower-triangular 3-crate Rust workspace paired with the pure-Python package, self-audited at **`A+ · 100.0/100 DECOUPLED`** (0 cycles, 0 upper-triangle edges, 0 SDP violations) across all Python + Rust files:
+`axiomatic` follows its own discipline — a strictly lower-triangular 3-crate Rust workspace paired with the pure-Python package, self-audited at **`A+ · 100.0/100 DECOUPLED`** (0 cycles, 0 upper-triangle edges, 0 SDP violations, 0 smells) across all 82 Python + Rust files:
 
-- **`crates/axiomatic-core`** — Pure-Rust analysis engine with **zero PyO3/Python dependencies**: parallel deterministic repo walker, incremental binary cache, `ruff_python_parser` + polyglot extractors, CSR digraph & SCC/feedback-arc optimizer, MIT `FR × DP` verifier, and JSON/HTML/ANSI renderers.
-- **`crates/axiomatic-cli`** — Standalone native `axiomatic` binary (~5.9 MB, zero Python runtime) wrapping `axiomatic-core` directly for all CLI subcommands.
+- **`crates/axiomatic-core`** — Pure-Rust analysis engine with **zero PyO3/Python dependencies**: parallel deterministic repo walker, incremental v5 binary cache, `ruff_python_parser` + `tree-sitter` AST extractors (TS/TSX/JS, Rust, Go) + polyglot extractors, cross-module semantic engine (`field-leak`, `pass-through-wrapper`, `symbol-tangle`, Go same-package edges, semantic coupling strength), CSR digraph & SCC/feedback-arc optimizer, MIT `FR × DP` verifier, and JSON/HTML/ANSI renderers.
+- **`crates/axiomatic-cli`** — Standalone native `axiomatic` binary (~11 MB, zero Python runtime) wrapping `axiomatic-core` directly for all CLI subcommands.
 - **`crates/axiomatic-py`** — Thin PyO3 native extension (`axiomatic._native`) bridging `axiomatic-core` into the Python package.
-- **`src/axiomatic/`** — Zero-dependency pure-Python 3.9+ stdlib implementation and automatic fallback (`AXIOMATIC_DISABLE_NATIVE=1`), verified for bit-for-bit parity with the native engine.
+- **`src/axiomatic/`** — Zero-dependency pure-Python 3.9+ stdlib implementation and automatic fallback (`AXIOMATIC_DISABLE_NATIVE=1`), with exact Python AST + semantic parity and lightweight zero-dep fallback scanning for non-Python languages.
 
 ---
 

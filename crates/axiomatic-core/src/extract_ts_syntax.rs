@@ -164,7 +164,7 @@ pub fn check_ts_pass_through(
         return None;
     }
     let mut is_this_field = false;
-    let mut recv_param = false;
+    let mut recv_param: Option<String> = None;
     match callee.kind() {
         "identifier" => {}
         "member_expression" => {
@@ -173,29 +173,45 @@ pub fn check_ts_pass_through(
                 if !is_method || ps.len() < 2 {
                     return None;
                 }
+                let method = ps.last().map(String::as_str).unwrap_or("");
+                if crate::ast_helpers::is_mutating_method("typescript", method)
+                    || crate::ast_helpers::is_readonly_method(method)
+                {
+                    return None;
+                }
                 is_this_field = true;
             } else if param_names.contains(&root) && ps.len() == 1 {
-                recv_param = true;
+                recv_param = Some(root);
             }
         }
         _ => return None,
     }
     let args_node = unwrapped.child_by_field_name("arguments")?;
-    let mut forwarded = usize::from(recv_param);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_args = 0usize;
+    if let Some(rp) = recv_param {
+        seen.insert(rp);
+        total_args += 1;
+    }
     let mut cur = args_node.walk();
     for arg in args_node.named_children(&mut cur) {
         if arg.kind() == "comment" {
             continue;
         }
-        match arg.kind() {
-            "identifier" if param_names.contains(node_text(arg, src)) => forwarded += 1,
+        let name = match arg.kind() {
+            "identifier" if param_names.contains(node_text(arg, src)) => node_text(arg, src),
             "spread_element" if arg.named_child(0).map(|n| node_text(n, src)) == rest_name => {
-                forwarded += 1;
+                rest_name?
             }
             _ => return None,
+        };
+        if !seen.insert(name.to_string()) {
+            return None;
         }
+        total_args += 1;
     }
-    if (forwarded == 0 && !is_this_field) || (!is_this_field && forwarded < param_names.len()) {
+    let expected = param_names.len();
+    if (expected == 0 && !is_this_field) || total_args != expected || seen.len() != expected {
         return None;
     }
     Some(callee_text.to_string())

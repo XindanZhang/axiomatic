@@ -87,6 +87,12 @@ def _tarjan_scc_int(n: int, adj: Sequence[Sequence[int]]) -> List[List[int]]:
     return sccs
 
 
+def _lang_family(lang: str) -> str:
+    if lang in ("typescript", "javascript"):
+        return "tsjs"
+    return lang if lang in ("python", "rust", "go") else "other"
+
+
 class _SemIndex:
     def __init__(
         self,
@@ -101,13 +107,15 @@ class _SemIndex:
         self.top_sym: List[Dict[str, int]] = [{} for _ in range(n)]
         self.member_sym: List[Dict[str, int]] = [{} for _ in range(n)]
         self.bindings_by_local: List[Dict[str, List[int]]] = [{} for _ in range(n)]
-        self.unique_stateful: Dict[str, Optional[Tuple[int, int]]] = {}
+        self.unique_stateful: Dict[Tuple[str, str], Optional[Tuple[int, int]]] = {}
         for fi, sem in enumerate(sem_by_file):
+            fam = _lang_family(source_files[fi].language)
             for si, sym in enumerate(sem.symbols):
                 if not sym.owner:
                     self.top_sym[fi].setdefault(sym.name, si)
                     if sym.is_stateful and not sym.is_dto and not sym.is_abstract:
-                        self.unique_stateful[sym.name] = None if sym.name in self.unique_stateful else (fi, si)
+                        key = (fam, sym.name)
+                        self.unique_stateful[key] = None if key in self.unique_stateful else (fi, si)
                 else:
                     self.member_sym[fi].setdefault(f"{sym.owner}.{sym.name}", si)
             for bi, ib in enumerate(sem.import_bindings):
@@ -122,6 +130,12 @@ class _SemIndex:
             if not re_exp.is_wildcard and re_exp.exported_name != name:
                 continue
             lookup = name if re_exp.is_wildcard else re_exp.orig_name
+            if not re_exp.raw_target:
+                if lookup != name:
+                    hit = self.resolve_exported(fi, lookup, depth + 1)
+                    if hit is not None:
+                        return hit
+                continue
             for tfi in self.resolved_imports[fi].get(re_exp.raw_target, ()):
                 if tfi != fi:
                     hit = self.resolve_exported(tfi, lookup, depth + 1)
@@ -129,21 +143,41 @@ class _SemIndex:
                         return hit
         return None
 
-    def _resolve_imported_bare(self, src_fi: int, base: str) -> Optional[Tuple[int, int]]:
-        for bi in self.bindings_by_local[src_fi].get(base, ()):
+    def _is_import_reachable(self, src_fi: int, tgt_fi: int) -> bool:
+        if src_fi == tgt_fi:
+            return True
+        visited: Set[int] = {src_fi}
+        frontier = [src_fi]
+        for _ in range(8):
+            nxt_layer: List[int] = []
+            for cur in frontier:
+                for targets in self.resolved_imports[cur].values():
+                    for nxt in targets:
+                        if nxt == tgt_fi:
+                            return True
+                        if len(visited) < 256 and nxt not in visited:
+                            visited.add(nxt)
+                            nxt_layer.append(nxt)
+            if not nxt_layer:
+                break
+            frontier = nxt_layer
+        return False
+
+    def _resolve_explicit_bare(self, src_fi: int, base: str) -> Tuple[bool, Optional[Tuple[int, int]]]:
+        bis = self.bindings_by_local[src_fi].get(base)
+        if not bis:
+            return False, None
+        has_explicit = False
+        for bi in bis:
             ib = self.sem_by_file[src_fi].import_bindings[bi]
+            if not ib.is_wildcard:
+                has_explicit = True
             orig = base if ib.orig_name == "*" else ib.orig_name
             for tfi in self.resolved_imports[src_fi].get(ib.raw_target, ()):
                 hit = self.resolve_exported(tfi, orig, 0)
                 if hit is not None:
-                    return hit
-        for ib in self.sem_by_file[src_fi].import_bindings:
-            if ib.is_wildcard:
-                for tfi in self.resolved_imports[src_fi].get(ib.raw_target, ()):
-                    hit = self.resolve_exported(tfi, base, 0)
-                    if hit is not None:
-                        return hit
-        return None
+                    return True, hit
+        return has_explicit, None
 
     def resolve_type_in_file(self, src_fi: int, raw_type: str) -> Optional[Tuple[int, int]]:
         if not raw_type:
@@ -160,15 +194,26 @@ class _SemIndex:
             return None
         if base in self.top_sym[src_fi]:
             return src_fi, self.top_sym[src_fi][base]
-        hit = self._resolve_imported_bare(src_fi, base)
+        has_explicit, hit = self._resolve_explicit_bare(src_fi, base)
         if hit is not None:
             return hit
+        if has_explicit:
+            return None
+        for ib in self.sem_by_file[src_fi].import_bindings:
+            if ib.is_wildcard:
+                for tfi in self.resolved_imports[src_fi].get(ib.raw_target, ()):
+                    hit = self.resolve_exported(tfi, base, 0)
+                    if hit is not None:
+                        return hit
         for targets in self.resolved_imports[src_fi].values():
             for tfi in targets:
                 hit = self.resolve_exported(tfi, base, 0)
                 if hit is not None:
                     return hit
-        return self.unique_stateful.get(base)
+        cand = self.unique_stateful.get((_lang_family(self.source_files[src_fi].language), base))
+        if cand is not None and self._is_import_reachable(src_fi, cand[0]):
+            return cand
+        return None
 
 
 def _namespace_refs_contract_only(idx: _SemIndex, src_fi: int, tgt_fi: int, alias: str) -> bool:
@@ -443,7 +488,7 @@ def _build_semantic_edges(
     for (src, dst), (sites, intr, con) in sorted(pairs.items()):
         evs = tuple(
             DependencyEvidence(source_file=sf, target_file=tf, line=ln, raw_import=raw, kind=k)
-            for (sf, ln, raw, tf), k in sorted(sites.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][3]))
+            for (sf, ln, raw, tf), k in sorted(sites.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][3], kv[0][2]))
         )
         strength = "intrusive" if (intr or (src, dst) in field_leak_edges) else ("contract" if con else "model")
         edges.append(

@@ -261,7 +261,7 @@ pub fn check_rust_pass_through(
         return None;
     }
     let mut is_self_field = false;
-    let mut recv_param = false;
+    let mut recv_param: Option<String> = None;
     match callee.kind() {
         "identifier" | "scoped_identifier" => {}
         "field_expression" => {
@@ -270,27 +270,39 @@ pub fn check_rust_pass_through(
                 if !is_inherent_method || ps.len() < 2 {
                     return None;
                 }
+                let method = ps.last().map(String::as_str).unwrap_or("");
+                if crate::ast_helpers::is_mutating_method("rust", method)
+                    || crate::ast_helpers::is_readonly_method(method)
+                {
+                    return None;
+                }
                 is_self_field = true;
             } else if param_names.contains(&root) && ps.len() == 1 {
-                recv_param = true;
+                recv_param = Some(root);
             }
         }
         _ => return None,
     }
     let args = expr.child_by_field_name("arguments")?;
-    let mut forwarded = usize::from(recv_param);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_args = 0usize;
+    if let Some(rp) = recv_param {
+        seen.insert(rp);
+        total_args += 1;
+    }
     let mut acur = args.walk();
     for arg in args.named_children(&mut acur) {
         if matches!(arg.kind(), "line_comment" | "block_comment") {
             continue;
         }
         let id = unwrap_rust_arg_ident(arg, src)?;
-        if !param_names.contains(id) {
+        if !param_names.contains(id) || !seen.insert(id.to_string()) {
             return None;
         }
-        forwarded += 1;
+        total_args += 1;
     }
-    if (forwarded == 0 && !is_self_field) || (!is_self_field && forwarded < param_names.len()) {
+    let expected = param_names.len();
+    if (expected == 0 && !is_self_field) || total_args != expected || seen.len() != expected {
         return None;
     }
     Some(callee_txt.to_string())
