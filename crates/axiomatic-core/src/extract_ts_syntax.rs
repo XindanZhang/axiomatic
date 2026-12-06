@@ -249,15 +249,23 @@ fn check_call_expr_pass_through(
         }
     }
     let Expression::CallExpression(ce) = expr else { return None };
+    let mut is_this_field = false;
+    let mut recv_param: Option<String> = None;
     let target = match &ce.callee {
         Expression::Identifier(id) => id.name.as_str().to_string(),
         _ => {
             let (root, parts) = expr_member_chain(&ce.callee)?;
-            if is_method && root == "this" && parts.len() >= 2 {
+            if root == "this" {
+                if !is_method || parts.len() < 2 {
+                    return None;
+                }
                 let last = parts.last().map(String::as_str).unwrap_or("");
                 if is_mutating_method("typescript", last) || is_readonly_method(last) {
                     return None;
                 }
+                is_this_field = true;
+            } else if parts.len() == 1 && pnames.contains(&root) {
+                recv_param = Some(root.clone());
             }
             if parts.is_empty() {
                 root
@@ -267,14 +275,19 @@ fn check_call_expr_pass_through(
         }
     };
     let mut forwarded: FxHashSet<String> = FxHashSet::default();
+    let mut total_args = 0usize;
+    if let Some(rp) = recv_param {
+        forwarded.insert(rp);
+        total_args += 1;
+    }
     let mut saw_spread = false;
     for arg in &ce.arguments {
         match arg {
             Argument::SpreadElement(sp) => {
                 let Expression::Identifier(id) = &sp.argument else { return None };
-                if rest == Some(id.name.as_str()) {
+                if rest == Some(id.name.as_str()) && forwarded.insert(id.name.as_str().to_string()) {
                     saw_spread = true;
-                    forwarded.insert(id.name.as_str().to_string());
+                    total_args += 1;
                 } else {
                     return None;
                 }
@@ -283,18 +296,19 @@ fn check_call_expr_pass_through(
                 if !pnames.contains(id.name.as_str()) || !forwarded.insert(id.name.as_str().to_string()) {
                     return None;
                 }
+                total_args += 1;
             }
             _ => return None,
         }
     }
-    if pnames.is_empty() {
-        return ce.arguments.is_empty().then_some(target);
+    let expected = pnames.len();
+    if (expected == 0 && !is_this_field) || total_args != expected || forwarded.len() != expected {
+        return None;
     }
-    if forwarded.len() == pnames.len() && (rest.is_none() || saw_spread) {
-        Some(target)
-    } else {
-        None
+    if rest.is_some() && !saw_spread {
+        return None;
     }
+    Some(target)
 }
 
 pub fn check_fn_body_pass_through(

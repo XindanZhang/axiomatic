@@ -384,11 +384,16 @@ fn cli_snapshot_cache_invalidation_across_files_manifests_flags_allowlist_and_de
     let j3 = run_json(&["--level", "file", "--with-deslop", "off"], None);
     assert_eq!(j3["summary"]["total_files"], 2);
 
-    // 5. Edit tsconfig.json (break @lib/* alias) -> invalidates!
+    // 5. Edit tsconfig.json (break @lib/* alias) AND extended tsconfig.base.json -> both invalidate!
     std::thread::sleep(std::time::Duration::from_millis(20));
-    write_f(&repo, "tsconfig.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@other/*":["src/*"]}}}"#);
+    write_f(&repo, "tsconfig.base.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["src/*"]}}}"#);
+    write_f(&repo, "tsconfig.json", r#"{"extends":"./tsconfig.base.json"}"#);
+    let j4_ext = run_json(&["--level", "file", "--with-deslop", "off"], None);
+    assert_eq!(j4_ext["summary"]["scc_count"], 1, "tsconfig extends base must resolve @lib/*");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_f(&repo, "tsconfig.base.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@other/*":["src/*"]}}}"#);
     let j4 = run_json(&["--level", "file", "--with-deslop", "off"], None);
-    assert_eq!(j4["summary"]["scc_count"], 0, "editing tsconfig.json must invalidate snapshot");
+    assert_eq!(j4["summary"]["scc_count"], 0, "editing extended tsconfig.base.json must invalidate snapshot");
 
     // 6. Edit .gitignore to ignore src/b.ts -> invalidates!
     write_f(&repo, ".gitignore", "src/b.ts\n");

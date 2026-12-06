@@ -395,6 +395,26 @@ struct WalkCtx<'a> {
     need_meta: bool,
 }
 
+fn record_manifest(
+    fname: &str,
+    fpath: &Path,
+    rel_prefix: &str,
+    need_meta: bool,
+    out: &mut RepoWalkResult,
+) {
+    let is_manifest = match fname {
+        "tsconfig.json" | "jsconfig.json" => { out.tsconfig_paths.push(fpath.to_path_buf()); true }
+        "package.json" => { out.package_json_paths.push(fpath.to_path_buf()); true }
+        "Cargo.toml" => { out.cargo_toml_paths.push(fpath.to_path_buf()); true }
+        "go.mod" => { out.go_mod_paths.push(fpath.to_path_buf()); true }
+        s => (s.starts_with("tsconfig.") || s.starts_with("jsconfig.")) && s.ends_with(".json"),
+    };
+    if is_manifest && need_meta {
+        let (mt, sz) = stat_file(fpath);
+        out.manifest_meta.push((format!("{rel_prefix}{fname}"), mt, sz));
+    }
+}
+
 fn walk_dir_recursive(dir: &Path, rel_prefix: &str, ctx: &WalkCtx<'_>, depth: usize) -> RepoWalkResult {
     let mut out = RepoWalkResult {
         source_files: Vec::new(),
@@ -428,17 +448,7 @@ fn walk_dir_recursive(dir: &Path, rel_prefix: &str, ctx: &WalkCtx<'_>, depth: us
 
     let mut matched: Vec<(String, &'static str, PathBuf)> = Vec::new();
     for (fname, fpath) in files {
-        let is_manifest = match fname.as_str() {
-            "tsconfig.json" | "jsconfig.json" => { out.tsconfig_paths.push(fpath.clone()); true }
-            "package.json" => { out.package_json_paths.push(fpath.clone()); true }
-            "Cargo.toml" => { out.cargo_toml_paths.push(fpath.clone()); true }
-            "go.mod" => { out.go_mod_paths.push(fpath.clone()); true }
-            _ => false,
-        };
-        if is_manifest && ctx.need_meta {
-            let (mt, sz) = stat_file(&fpath);
-            out.manifest_meta.push((format!("{rel_prefix}{fname}"), mt, sz));
-        }
+        record_manifest(&fname, &fpath, rel_prefix, ctx.need_meta, &mut out);
         let (_, ext) = split_stem_suffix(&fname);
         let Some(lang) = extension_language(&ext.to_ascii_lowercase()) else { continue };
         if let Some(allowed) = ctx.allowed_langs {

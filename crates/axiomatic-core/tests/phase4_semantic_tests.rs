@@ -948,3 +948,54 @@ fn phase6_oxc_ts_tsx_js_edge_cases() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase6_oxc_pass_through_parity_self_zero_arg_and_recv_param() {
+    let root = make_temp_dir("p6-oxc-pt-parity");
+    write_file(
+        &root,
+        "svc.ts",
+        concat!(
+            "export class Svc {\n",
+            "  exec(x: number): number { return x > 0 ? x + 1 : 0; }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        &root,
+        "entry.ts",
+        concat!(
+            "import { Svc } from './svc';\n",
+            "function initDb() { return 1; }\n",
+            "export function bootstrap() { initDb(); }\n",
+            "export const start = () => initDb();\n",
+            "export class Parser {\n",
+            "  private state: number = 0;\n",
+            "  parse(input: string): number { return this._parseInternal(input); }\n",
+            "  run(): void { this._reset(); }\n",
+            "  private _parseInternal(s: string): number { return s.length > 0 ? 1 : 0; }\n",
+            "  private _reset(): void { this.state = 0; }\n",
+            "}\n",
+            "export function forwardSvc(svc: Svc, x: number): number { return svc.exec(x); }\n",
+            "export function forwardDup(svc: Svc, _x: number): number { return svc.exec(svc as unknown as number); }\n",
+        ),
+    );
+    let res = run_full_scan(&root, &default_file_cfg()).expect("oxc pt parity scan");
+    let pt_syms: Vec<&str> = res
+        .smells
+        .iter()
+        .filter(|s| s.kind == "pass-through-wrapper")
+        .map(|s| s.symbol.as_str())
+        .collect();
+    assert!(
+        pt_syms.contains(&"forwardSvc"),
+        "receiver-param forwarding `svc.exec(x)` must be flagged: {pt_syms:?}"
+    );
+    for forbidden in ["bootstrap", "start", "Parser.parse", "Parser.run", "forwardDup"] {
+        assert!(
+            !pt_syms.contains(&forbidden),
+            "`{forbidden}` must NOT be flagged as pass-through-wrapper: {pt_syms:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
