@@ -191,10 +191,12 @@ pub fn condense(graph: &CsrDigraph, sccs: &[Vec<u32>]) -> Condensation {
     }
 }
 
+const MAX_EXACT_DP_NODES: usize = 20;
+
 /// Exact `O(k * 2^k)` bitmask DP minimizing upper-triangle feedback edge weight.
 pub fn exact_order_scc(members: &[u32], weight: &[Vec<i64>]) -> Vec<u32> {
     let k = members.len();
-    if k <= 1 {
+    if k <= 1 || k > MAX_EXACT_DP_NODES || weight.len() < k || weight.iter().take(k).any(|r| r.len() < k) {
         return members.to_vec();
     }
     let size = 1usize << k;
@@ -241,18 +243,30 @@ pub fn exact_order_scc(members: &[u32], weight: &[Vec<i64>]) -> Vec<u32> {
     order
 }
 
-/// Exact `O(k * 2^k)` DP directly on `members` of a `CsrDigraph`.
+/// Exact `O(k * 2^k)` DP directly on in-range `members` of a `CsrDigraph` (falls back to greedy for `k > 20`).
 pub fn exact_feedback_order(graph: &CsrDigraph, members: &[u32]) -> Vec<u32> {
-    let k = members.len();
+    let mut seen = vec![false; graph.n];
+    let mut valid = Vec::with_capacity(members.len());
+    for &u in members {
+        let ui = u as usize;
+        if ui < graph.n && !seen[ui] {
+            seen[ui] = true;
+            valid.push(u);
+        }
+    }
+    let k = valid.len();
     if k <= 1 {
-        return members.to_vec();
+        return valid;
+    }
+    if k > MAX_EXACT_DP_NODES {
+        return greedy_order_members(graph, &valid);
     }
     let mut local = vec![u32::MAX; graph.n];
-    for (i, &u) in members.iter().enumerate() {
+    for (i, &u) in valid.iter().enumerate() {
         local[u as usize] = i as u32;
     }
     let mut weight = vec![vec![0i64; k]; k];
-    for (i, &u) in members.iter().enumerate() {
+    for (i, &u) in valid.iter().enumerate() {
         let nbrs = graph.neighbors(u as usize);
         let wts = graph.weights_of(u as usize);
         for idx in 0..nbrs.len() {
@@ -262,7 +276,7 @@ pub fn exact_feedback_order(graph: &CsrDigraph, members: &[u32]) -> Vec<u32> {
             }
         }
     }
-    exact_order_scc(members, &weight)
+    exact_order_scc(&valid, &weight)
 }
 
 /// Eades-Lin-Smyth greedy ordering in `O((V + E) log V)` with exact tie-breaking.
@@ -355,15 +369,8 @@ fn greedy_order_scc(
     result
 }
 
-/// Min-feedback ordering of ascending `members` (exact DP for `k <= 10`, Eades-Lin-Smyth above).
-pub fn order_members(graph: &CsrDigraph, members: &[u32]) -> Vec<u32> {
+fn greedy_order_members(graph: &CsrDigraph, members: &[u32]) -> Vec<u32> {
     let k = members.len();
-    if k <= 1 {
-        return members.to_vec();
-    }
-    if k <= EXACT_ORDER_MAX_NODES {
-        return exact_feedback_order(graph, members);
-    }
     let mut local = vec![u32::MAX; graph.n];
     for (i, &u) in members.iter().enumerate() {
         local[u as usize] = i as u32;
@@ -383,6 +390,18 @@ pub fn order_members(graph: &CsrDigraph, members: &[u32]) -> Vec<u32> {
         }
     }
     greedy_order_scc(members, &out_adj, &in_adj)
+}
+
+/// Min-feedback ordering of ascending `members` (exact DP for `k <= 10`, Eades-Lin-Smyth above).
+pub fn order_members(graph: &CsrDigraph, members: &[u32]) -> Vec<u32> {
+    let k = members.len();
+    if k <= 1 {
+        return members.to_vec();
+    }
+    if k <= EXACT_ORDER_MAX_NODES {
+        return exact_feedback_order(graph, members);
+    }
+    greedy_order_members(graph, members)
 }
 
 /// Compute transitive dependency (and optional dependent) bitmasks per SCC plus Propagation Cost.
@@ -649,5 +668,21 @@ mod tests {
         let cyc = CsrDigraph::from_edges(3, &[(0, 1, 3), (1, 2, 3), (2, 0, 1)]);
         let st = cut_stats(&cyc, true);
         assert_eq!(st, (1, 3, 1, 1.0));
+    }
+
+    #[test]
+    fn exact_feedback_order_handles_oob_and_large_k() {
+        use super::exact_feedback_order;
+
+        let dag = CsrDigraph::from_edges(2, &[(1, 0, 1)]);
+        assert_eq!(exact_feedback_order(&dag, &[99, 100]), Vec::<u32>::new());
+        assert_eq!(exact_feedback_order(&dag, &[1, 99, 0, 1]), vec![0, 1]);
+
+        let ring_edges: Vec<(u32, u32, i64)> = (0..26u32).map(|i| (i, (i + 1) % 26, 1)).collect();
+        let ring = CsrDigraph::from_edges(26, &ring_edges);
+        let all: Vec<u32> = (0..26u32).collect();
+        let mut ord = exact_feedback_order(&ring, &all);
+        ord.sort_unstable();
+        assert_eq!(ord, all);
     }
 }

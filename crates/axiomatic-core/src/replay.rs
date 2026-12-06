@@ -311,10 +311,10 @@ impl<'a> CondensedReplayer<'a> {
         let eval = local_cut_eval(&filtered, count_upper);
         let cid = ctx.cid;
         let k = ctx.members.len();
-        let g_sccs = self.cur_cyclic_sccs - 1 + eval.cyc_sccs;
-        let g_mods = self.cur_cyclic_mods - k + eval.cyc_mods;
+        let g_sccs = self.cur_cyclic_sccs.saturating_sub(1) + eval.cyc_sccs;
+        let g_mods = self.cur_cyclic_mods.saturating_sub(k) + eval.cyc_mods;
         let g_upper = if count_upper {
-            self.cur_upper_edges - self.base_local_upper[cid] + eval.upper
+            self.cur_upper_edges.saturating_sub(self.base_local_upper[cid]) + eval.upper
         } else {
             0
         };
@@ -492,7 +492,10 @@ impl<'a> CondensedReplayer<'a> {
     }
 }
 
-/// Evaluate a batch of single-edge what-if candidates (each inside one cyclic SCC) in one native pass.
+/// Evaluate a batch of single-edge what-if candidates in one native pass.
+///
+/// Intra-SCC cyclic candidates use fast local-SCC replay; out-of-range, self-loop, singleton-SCC,
+/// or cross-SCC candidates safely fall back to exact whole-graph `cut_stats` without panics or underflow.
 pub fn simulate_what_if_batch(
     graph: &CsrDigraph,
     analysis: &DsmAnalysis,
@@ -502,12 +505,29 @@ pub fn simulate_what_if_batch(
         return Vec::new();
     }
     let replayer = CondensedReplayer::new(graph, analysis);
+    let base_stats: CutStats = (
+        replayer.cur_cyclic_sccs,
+        replayer.cur_cyclic_mods,
+        replayer.cur_upper_edges,
+        analysis.propagation_cost,
+    );
+    let mut out = vec![base_stats; candidates.len()];
     let mut by_cid: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (ci, &(u, _)) in candidates.iter().enumerate() {
-        by_cid.entry(replayer.comp_of[u as usize]).or_default().push(ci);
+
+    for (ci, &(u, v)) in candidates.iter().enumerate() {
+        let ui = u as usize;
+        let vi = v as usize;
+        if ui >= graph.n || vi >= graph.n || ui == vi {
+            continue;
+        }
+        let cu = replayer.comp_of[ui];
+        if cu == replayer.comp_of[vi] && replayer.comp_members[cu].len() >= 2 {
+            by_cid.entry(cu).or_default().push(ci);
+        } else {
+            out[ci] = crate::scc::cut_stats(&graph.without_edges(&[(u, v)]), true);
+        }
     }
 
-    let mut out = vec![(0usize, 0usize, 0usize, analysis.propagation_cost); candidates.len()];
     let mut cid_keys: Vec<usize> = by_cid.keys().copied().collect();
     cid_keys.sort_unstable();
     for cid in cid_keys {
@@ -668,5 +688,16 @@ mod tests {
             }
             assert_eq!(plan.final_propagation_cost, propagation_cost(&g.without_edges(&rem)));
         }
+    }
+
+    #[test]
+    fn what_if_guards_non_cyclic_cross_scc_and_oob_candidates() {
+        let dag = CsrDigraph::from_edges(2, &[(1, 0, 1)]);
+        let a_dag = analyze_dsm(&dag);
+        let res = simulate_what_if_batch(&dag, &a_dag, &[(1, 0), (0, 0), (99, 0), (0, 99)]);
+        assert_eq!(res[0], (0, 0, 0, 0.5));
+        assert_eq!(res[1], (0, 0, 0, 0.75));
+        assert_eq!(res[2], (0, 0, 0, 0.75));
+        assert_eq!(res[3], (0, 0, 0, 0.75));
     }
 }

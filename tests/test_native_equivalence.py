@@ -319,8 +319,8 @@ class TestNativeExtractorEquivalence(unittest.TestCase):
         with _native_disabled(True):
             res_py = run_full_scan(repo_root, level="file", with_deslop="off", use_cache=False)
         d_nat, d_py = json.loads(res_nat.to_json()), json.loads(res_py.to_json())
-        d_nat.pop("scanned_at", None)
-        d_py.pop("scanned_at", None)
+        d_nat.pop("timestamp", None)
+        d_py.pop("timestamp", None)
         self.assertEqual(d_nat, d_py)
 
         # Full end-to-end scan parity on a synthetic cyclic multi-language repo
@@ -336,9 +336,30 @@ class TestNativeExtractorEquivalence(unittest.TestCase):
             with _native_disabled(True):
                 m_py = run_full_scan(root, level="file", with_deslop="off", use_cache=False)
             md_nat, md_py = json.loads(m_nat.to_json()), json.loads(m_py.to_json())
-            md_nat.pop("scanned_at", None)
-            md_py.pop("scanned_at", None)
+            md_nat.pop("timestamp", None)
+            md_py.pop("timestamp", None)
             self.assertEqual(md_nat, md_py)
+
+    def test_malformed_native_inputs_do_not_panic_or_underflow(self) -> None:
+        # Short / OOB / unsorted / duplicate wsucc passed to NativeDigraph.from_wsucc
+        g_short = self.nat.NativeDigraph.from_wsucc(3, [])
+        self.assertEqual(g_short.analyze_dsm().order(), [0, 1, 2])
+        g_oob = self.nat.NativeDigraph.from_wsucc(2, [[(99, 1), (1, 2), (1, 3), (0, 5)], []])
+        self.assertEqual(g_oob.analyze_dsm().order(), [1, 0])
+
+        # Singleton / cross-SCC / self-loop / OOB candidates in simulate_what_if (must never underflow or panic)
+        dag = self.nat.NativeDigraph(2, [(1, 0, 1)])
+        a_dag = dag.analyze_dsm()
+        res = a_dag.simulate_what_if([(1, 0), (0, 0), (99, 0), (0, 99)])
+        self.assertEqual(res, [(0, 0, 0, 0.5), (0, 0, 0, 0.75), (0, 0, 0, 0.75), (0, 0, 0, 0.75)])
+
+        # OOB member IDs and large k > 20 in exact_feedback_order (falls back to greedy instead of shifting/OOM)
+        self.assertEqual(dag.exact_feedback_order([99, 100]), [])
+        self.assertEqual(dag.exact_feedback_order([1, 99, 0, 1]), [0, 1])
+        big_edges = [(i, (i + 1) % 26, 1) for i in range(26)]
+        big = self.nat.NativeDigraph(26, big_edges)
+        ord_big = big.exact_feedback_order(list(range(26)))
+        self.assertEqual(sorted(ord_big), list(range(26)))
 
 
 if __name__ == "__main__":

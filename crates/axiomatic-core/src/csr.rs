@@ -51,26 +51,36 @@ impl CsrDigraph {
         }
     }
 
-    /// Construct directly from already-sorted, deduplicated per-node `(target, weight)` lists.
+    /// Construct from per-node `(target, weight)` lists (fast path when already sorted, in-range,
+    /// and self-loop-free; safely normalizes malformed inputs via `from_edges`).
     pub fn from_sorted_adj(n: usize, adj: &[Vec<(u32, i64)>]) -> Self {
-        let total_edges: usize = adj.iter().map(Vec::len).sum();
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut targets = Vec::with_capacity(total_edges);
-        let mut weights = Vec::with_capacity(total_edges);
-        offsets.push(0u32);
-        for row in adj {
-            for &(v, w) in row {
-                targets.push(v);
-                weights.push(w);
+        if adj.len() == n && is_valid_sorted_adj(n, adj) {
+            let total_edges: usize = adj.iter().map(Vec::len).sum();
+            let mut offsets = Vec::with_capacity(n + 1);
+            let mut targets = Vec::with_capacity(total_edges);
+            let mut weights = Vec::with_capacity(total_edges);
+            offsets.push(0u32);
+            for row in adj {
+                for &(v, w) in row {
+                    targets.push(v);
+                    weights.push(w);
+                }
+                offsets.push(targets.len() as u32);
             }
-            offsets.push(targets.len() as u32);
+            return Self {
+                n,
+                offsets,
+                targets,
+                weights,
+            };
         }
-        Self {
-            n,
-            offsets,
-            targets,
-            weights,
+        let mut flat = Vec::new();
+        for (u, row) in adj.iter().take(n).enumerate() {
+            for &(v, w) in row {
+                flat.push((u as u32, v, w));
+            }
         }
+        Self::from_edges(n, &flat)
     }
 
     #[inline]
@@ -138,18 +148,27 @@ impl CsrDigraph {
         }
     }
 
-    /// Induced subgraph over ascending node indices `members` (local indices `0..members.len()`).
+    /// Induced subgraph over in-range node indices `members` (local indices `0..k`, ignoring OOB entries).
     pub fn subgraph(&self, members: &[u32]) -> Self {
-        let k = members.len();
+        let mut clean: Vec<u32> = members
+            .iter()
+            .copied()
+            .filter(|&u| (u as usize) < self.n)
+            .collect();
+        if clean.windows(2).any(|w| w[0] >= w[1]) {
+            clean.sort_unstable();
+            clean.dedup();
+        }
+        let k = clean.len();
         let mut local = vec![u32::MAX; self.n];
-        for (i, &u) in members.iter().enumerate() {
+        for (i, &u) in clean.iter().enumerate() {
             local[u as usize] = i as u32;
         }
         let mut offsets = Vec::with_capacity(k + 1);
         let mut targets = Vec::new();
         let mut weights = Vec::new();
         offsets.push(0u32);
-        for &u in members {
+        for &u in &clean {
             let start = self.offsets[u as usize] as usize;
             let end = self.offsets[u as usize + 1] as usize;
             for ei in start..end {
@@ -170,6 +189,20 @@ impl CsrDigraph {
     }
 }
 
+fn is_valid_sorted_adj(n: usize, adj: &[Vec<(u32, i64)>]) -> bool {
+    for (u, row) in adj.iter().enumerate() {
+        let u32_u = u as u32;
+        let mut prev: Option<u32> = None;
+        for &(v, _) in row {
+            if (v as usize) >= n || v == u32_u || prev.is_some_and(|p| v <= p) {
+                return false;
+            }
+            prev = Some(v);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::CsrDigraph;
@@ -188,5 +221,21 @@ mod tests {
         let sub = g.subgraph(&[0, 2]);
         assert_eq!(sub.n, 2);
         assert_eq!(sub.neighbors(1), &[0]);
+    }
+
+    #[test]
+    fn csr_handles_malformed_inputs_without_panicking() {
+        let g_short = CsrDigraph::from_sorted_adj(3, &[]);
+        assert_eq!(g_short.n, 3);
+        assert_eq!(g_short.offsets.len(), 4);
+        assert_eq!(g_short.targets.len(), 0);
+
+        let g_oob = CsrDigraph::from_sorted_adj(2, &[vec![(99, 1), (1, 2), (1, 3), (0, 5)], vec![]]);
+        assert_eq!(g_oob.neighbors(0), &[1]);
+        assert_eq!(g_oob.weights_of(0), &[5]);
+
+        let sub_oob = g_oob.subgraph(&[99, 1, 0, 1, 100]);
+        assert_eq!(sub_oob.n, 2);
+        assert_eq!(sub_oob.neighbors(0), &[1]);
     }
 }
