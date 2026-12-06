@@ -89,8 +89,9 @@ def render_dsm_ascii(
         m_r = mods[orig_r]
         short_name = m_r if len(m_r) <= label_w else "..." + m_r[-(label_w - 3) :]
         cells: List[str] = []
+        matrix_row = result.matrix[orig_r]
         for col_pos, orig_c in enumerate(kept_indices):
-            w = result.matrix[orig_r][orig_c]
+            w = matrix_row[orig_c]
             if orig_r == orig_c:
                 cells.append(f"{c.dim} ■{c.reset}")
             elif w > 0:
@@ -111,18 +112,20 @@ def _render_cut_sections(result: ScanResult, c: _Palette) -> List[str]:
     out: List[str] = []
     plan = result.zero_cycle_plan
     if plan and plan.steps:
-        status_tag = (
-            f"{c.bold}{c.green}REACHES 0 CYCLES (DECOUPLED DAG){c.reset}"
-            if plan.reaches_zero_cycles
-            else f"{c.yellow}reduces SCCs {plan.initial_sccs}->{plan.final_sccs}{c.reset}"
+        quality = (
+            f"{c.bold}{c.green}proven optimal{c.reset}"
+            if plan.proven_optimal
+            else f"{c.yellow}optimum >= {plan.cut_weight_lower_bound} (gap <= {plan.total_cut_weight - plan.cut_weight_lower_bound}){c.reset}"
         )
         out.append(
-            f"{c.bold}Zero-Cycle Minimal Cut Roadmap ({len(plan.steps)} sequential cut(s)){c.reset} — {status_tag}"
+            f"{c.bold}Zero-Cycle Minimal Cut Roadmap{c.reset} — {c.bold}{c.green}{len(plan.cuts)} cut(s) reach 0 cycles{c.reset} "
+            f"(weight {plan.total_cut_weight} site(s), {quality})"
         )
         out.append(
-            f"  Trajectory: SCCs {plan.initial_sccs} -> {c.green}{plan.final_sccs}{c.reset} · "
-            f"Cyclic mods {plan.initial_cyclic_modules} -> {c.green}{plan.final_cyclic_modules}{c.reset} · "
+            f"  Full plan: SCCs {plan.initial_sccs} -> {c.green}0{c.reset} · "
+            f"Cyclic mods {plan.initial_cyclic_modules} -> {c.green}0{c.reset} · "
             f"Propagation Cost {plan.initial_propagation_cost:.1%} -> {c.green}{plan.final_propagation_cost:.1%}{c.reset}"
+            + (f"  {c.dim}(first {len(plan.steps)} cut(s) shown; all in --json-out / HTML){c.reset}" if len(plan.steps) < len(plan.cuts) else "")
         )
         for idx, step in enumerate(plan.steps, 1):
             out.append(

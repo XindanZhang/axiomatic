@@ -5,13 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import asdict
+from dataclasses import fields
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 4
 
 
 def _cache_file_for_repo(repo_root: Path) -> Path:
@@ -27,9 +27,28 @@ def _cache_file_for_repo(repo_root: Path) -> Path:
     return cache_dir / f"extract-v{CACHE_SCHEMA_VERSION}-{repo_hash}.json"
 
 
+_FIELD_NAMES: Dict[type, Tuple[str, ...]] = {}
+
+
+def _record_to_dict(record: Any) -> Dict[str, Any]:
+    """Shallow `dataclasses.asdict` for flat records (scalars / tuples of scalars).
+
+    `asdict` deep-copies every value through recursive, type-dispatching helpers, which made
+    serialising a cold cache cost more than the JSON encoding itself.
+    """
+    cls = type(record)
+    names = _FIELD_NAMES.get(cls)
+    if names is None:
+        names = _FIELD_NAMES[cls] = tuple(f.name for f in fields(record))
+    return {name: getattr(record, name) for name in names}
+
+
 def _source_file_to_dict(sf: SourceFile) -> Dict[str, Any]:
-    d = asdict(sf)
-    d.pop("module_id", None)  # Assigned dynamically per `--level` granularity
+    """Same JSON shape as `asdict(sf)` minus `module_id` (assigned dynamically per `--level`)."""
+    d = _record_to_dict(sf)
+    del d["module_id"]
+    d["imports"] = [_record_to_dict(imp) for imp in sf.imports]
+    d["smells"] = [_record_to_dict(smell) for smell in sf.smells]
     return d
 
 
@@ -40,7 +59,7 @@ def _source_file_from_dict(data: Dict[str, Any], module_id: str) -> SourceFile:
             line=int(i["line"]),
             kind=str(i.get("kind", "import")),
             is_wildcard=bool(i.get("is_wildcard", False)),
-            imported_names=tuple(str(n) for n in i.get("imported_names", ())),
+            imported_names=tuple(map(str, i.get("imported_names", ()))),
         )
         for i in data.get("imports", ())
     )

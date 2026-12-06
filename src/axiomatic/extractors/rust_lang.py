@@ -13,9 +13,10 @@ from axiomatic.extractors.common import (
     count_lines,
     estimate_branch_complexity,
     is_test_path,
-    line_number_at,
+    line_locator,
     strip_c_style_comments,
 )
+from axiomatic.extractors.function_complexity import estimate_max_function_complexity
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
 _USE_STMT_RE = re.compile(r"""(?ms)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\s+(?P<tree>[^;]+);""")
@@ -35,37 +36,47 @@ _FN_PARAMS_RE = re.compile(
 )
 
 
-def _split_top_level_commas(text: str) -> List[str]:
-    parts: List[str] = []
-    cur: List[str] = []
+_BRACE_COMMA_RE = re.compile(r"[{},]")
+_PARAM_NEST_COMMA_RE = re.compile(r"[<(\[>)\],]")
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+
+
+def _split_depth0_commas(text: str, splitter: re.Pattern[str], openers: str) -> List[str]:
+    """Split `text` at commas outside any nesting tracked by `splitter` (raw, unstripped segments).
+
+    Only the structural characters are visited (C-level regex scan), not every character.
+    """
+    segments: List[str] = []
+    start = 0
     depth = 0
-    for ch in text:
-        if ch == "{":
+    for m in splitter.finditer(text):
+        ch = m.group()
+        if ch == ",":
+            if depth == 0:
+                segments.append(text[start : m.start()])
+                start = m.end()
+        elif ch in openers:
             depth += 1
-            cur.append(ch)
-        elif ch == "}":
-            depth = max(0, depth - 1)
-            cur.append(ch)
-        elif ch == "," and depth == 0:
-            seg = "".join(cur).strip()
-            if seg:
-                parts.append(seg)
-            cur = []
-        else:
-            cur.append(ch)
-    tail = "".join(cur).strip()
-    if tail:
-        parts.append(tail)
-    return parts
+        elif depth:
+            depth -= 1
+    segments.append(text[start:])
+    return segments
+
+
+def _split_top_level_commas(text: str) -> List[str]:
+    """Non-empty stripped segments of `text` split at commas outside `{...}`."""
+    return [seg for seg in (raw.strip() for raw in _split_depth0_commas(text, _BRACE_COMMA_RE, "{")) if seg]
 
 
 def _expand_use_tree(tree: str) -> List[str]:
     """Expand Rust grouped use syntax like `crate::{foo::{bar, baz}, qux}` into flat paths."""
-    s = re.sub(r"\s+", " ", tree.strip())
+    s = _WHITESPACE_RUN_RE.sub(" ", tree.strip())
     if not s:
         return []
 
     top_parts = _split_top_level_commas(s)
+    if not top_parts:  # e.g. `use ,;` (macro fragments): nothing to import, and no IndexError below
+        return []
     if len(top_parts) > 1:
         results: List[str] = []
         for seg in top_parts:
@@ -204,11 +215,12 @@ def extract_rust_file(
     cleaned = strip_c_style_comments(text, rust_lifetimes=True)
     if not include_tests:
         cleaned = _strip_cfg_test_items(cleaned)
+    line_at = line_locator(cleaned)
     imports: List[RawImport] = []
     smells: List[CodeSmell] = []
 
     for m in _USE_STMT_RE.finditer(cleaned):
-        line = line_number_at(cleaned, m.start())
+        line = line_at(m.start())
         expanded = _expand_use_tree(m.group("tree"))
         for path in expanded:
             is_wild = path.endswith("::*") or path == "*"
@@ -236,33 +248,16 @@ def extract_rust_file(
         raw_p = m.group(2).strip()
         if not raw_p:
             continue
-        # Count top-level commas excluding &self / self
-        depth = 0
-        parts: List[str] = []
-        cur: List[str] = []
-        for ch in raw_p:
-            if ch in "<([":
-                depth += 1
-                cur.append(ch)
-            elif ch in ">)]":
-                depth = max(0, depth - 1)
-                cur.append(ch)
-            elif ch == "," and depth == 0:
-                parts.append("".join(cur).strip())
-                cur = []
-            else:
-                cur.append(ch)
-        if cur:
-            parts.append("".join(cur).strip())
-        non_self = [p for p in parts if p and "self" not in p.split(":")[0]]
-        pcount = len(non_self)
+        # Count top-level comma-separated params excluding &self / self
+        parts = [seg.strip() for seg in _split_depth0_commas(raw_p, _PARAM_NEST_COMMA_RE, "<([")]
+        pcount = sum(1 for p in parts if p and "self" not in p.split(":")[0])
         max_params = max(max_params, pcount)
         if pcount >= 6:
             smells.append(
                 CodeSmell(
                     kind="high-arity-cop",
                     file=rel_path,
-                    line=line_number_at(cleaned, m.start()),
+                    line=line_at(m.start()),
                     symbol=fn_name,
                     detail=f"Function `{fn_name}` takes {pcount} parameters (Connascence of Position); pass a config struct.",
                     connascence_level="static",
@@ -270,7 +265,8 @@ def extract_rust_file(
             )
 
     complexity = estimate_branch_complexity(cleaned)
-    smells.extend(check_god_file_smell(rel_path, loc, complexity))
+    max_fn_cc = min(complexity, estimate_max_function_complexity(cleaned, "rust"))
+    smells.extend(check_god_file_smell(rel_path, loc, complexity, max_fn_complexity=max_fn_cc))
 
     return SourceFile(
         rel_path=rel_path,
@@ -284,7 +280,7 @@ def extract_rust_file(
         abstract_symbols=abstract_symbols,
         concrete_symbols=concrete_symbols,
         cyclomatic_complexity=complexity,
-        max_function_complexity=complexity,
+        max_function_complexity=max_fn_cc,
         max_param_count=max_params,
         imports=tuple(imports),
         smells=tuple(smells),
@@ -373,24 +369,29 @@ def build_rust_index(rs_files: List[str], crates: Dict[str, str]) -> Tuple[Dict[
     return mod_index, file_to_crate
 
 
+def build_rust_file_mod_keys(mod_index: Dict[str, str]) -> Dict[str, str]:
+    """Invert `mod_index` (rel_path -> its first module key) for O(1) source-module lookups."""
+    file_mod_keys: Dict[str, str] = {}
+    for key, rel in mod_index.items():
+        file_mod_keys.setdefault(rel, key)
+    return file_mod_keys
+
+
 def resolve_rust_import(
     source_rel: str,
     raw_imp: RawImport,
     mod_index: Dict[str, str],
     file_to_crate: Dict[str, str],
+    file_mod_keys: Dict[str, str],
 ) -> List[str]:
-    """Resolve Rust use/mod paths to target repo files."""
+    """Resolve Rust use/mod paths to target repo files (`file_mod_keys` from `build_rust_file_mod_keys`)."""
     target = raw_imp.raw_target.lstrip(":")
     if not target:
         return []
     crate_name = file_to_crate.get(source_rel, "crate")
 
     # Find source module key
-    src_mod_key = crate_name
-    for k, v in mod_index.items():
-        if v == source_rel:
-            src_mod_key = k
-            break
+    src_mod_key = file_mod_keys.get(source_rel, crate_name)
 
     parts = [p for p in target.split("::") if p and p != "*"]
     if not parts:

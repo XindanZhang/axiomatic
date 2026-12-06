@@ -217,6 +217,19 @@ class TestExtractors(unittest.TestCase):
         self.assertIn("pub fn f<'a>(x: &'a str) -> char { '/' }", stripped)
         self.assertEqual(stripped.count("\n"), rust_src.count("\n"))
 
+        # Plain strings after a non-word char (`= "..."`, `("...")`) must be seen as strings, so `//` / `/*`
+        # inside them never start a comment and real comments between strings are still stripped.
+        rust_plain = (
+            'let url = "http://example.com"; if a { b(); }\n'
+            'f("/* no */", b"//", c"//"); let q = \'"\'; // gone 1\n'
+            'let s = "esc \\" // still"; x /* gone 2 */ y\n'
+        )
+        stripped = strip_c_style_comments(rust_plain, rust_lifetimes=True)
+        self.assertIn('let url = "http://example.com"; if a { b(); }', stripped)
+        self.assertIn('f("/* no */", b"//", c"//"); let q = \'"\';', stripped)
+        self.assertIn('let s = "esc \\" // still"; x  y', stripped)
+        self.assertNotIn("gone", stripped)
+
         hash_src = (
             'DOC = """\n# keep inside triple double\n"""\n'
             "S = '''# keep inside triple single''' # strip trailing\n"

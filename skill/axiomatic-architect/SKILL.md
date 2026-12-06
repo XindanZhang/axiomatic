@@ -67,6 +67,7 @@ Check BOTH matrices:
 Consult [references/design-laws.md](references/design-laws.md) and prioritize fixes by **Zero-Cycle Roadmap & Structural Pain**:
 
 1. **Break Pirate-Ship Cycles (Axis 1 & 2)** — Follow the **Zero-Cycle Minimal Cut Roadmap** (or top **What-If Cut**):
+   - The roadmap lists *every* cut needed for 0 cycles; `proven optimal` means no smaller-weight cut set exists, otherwise `optimum >= LB` bounds how much better any plan could be. Execute steps in order — early steps free the most modules.
    - *Dependency Inversion (DIP / Ports & Adapters)*: Own a tiny Protocol/Interface/Trait in the lower/stable layer; inject the concrete implementation from above.
    - *Extract Leaf Design Rule (Baldwin & Clark)*: Pull shared data contracts/DTOs/types into a zero-dependency L0 leaf module.
    - *Lift Orchestration (Coordinator)*: Instead of sibling modules calling each other, introduce a thin higher-layer orchestrator that calls both in sequence.

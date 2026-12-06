@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import ast
-from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from collections import deque
+from typing import Deque, Dict, Iterator, List, Set, Tuple, cast
 
 from axiomatic.extractors.common import check_god_file_smell, count_lines, is_test_path
 from axiomatic.models import CodeSmell, RawImport, SourceFile
@@ -38,42 +38,57 @@ def _positional_param_count(fn: ast.AST) -> int:
     return max(0, total)
 
 
+_ONE_BRANCH_TYPES = frozenset(
+    {
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.ExceptHandler,
+        ast.With,
+        ast.AsyncWith,
+        ast.IfExp,
+        ast.comprehension,
+    }
+)
+_MATCH_TYPE = getattr(ast, "Match", None)
+_FUNCTION_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
 def _branch_increment(node: ast.AST) -> int:
-    """Return cyclomatic branch increment for a single AST node."""
-    if isinstance(
-        node,
-        (
-            ast.If,
-            ast.For,
-            ast.AsyncFor,
-            ast.While,
-            ast.ExceptHandler,
-            ast.With,
-            ast.AsyncWith,
-            ast.IfExp,
-            ast.comprehension,
-        ),
-    ):
+    """Return cyclomatic branch increment for a single AST node (exact-type dispatch on parser output)."""
+    node_type = type(node)
+    if node_type in _ONE_BRANCH_TYPES:
         return 1
-    if isinstance(node, ast.BoolOp):
-        return max(0, len(node.values) - 1)
-    if hasattr(ast, "Match") and isinstance(node, getattr(ast, "Match")):
-        cases = getattr(node, "cases", [])
-        return max(0, len(cases) - 1)
+    if node_type is ast.BoolOp:
+        return max(0, len(cast(ast.BoolOp, node).values) - 1)
+    if node_type is _MATCH_TYPE:
+        return max(0, len(getattr(node, "cases", [])) - 1)
     return 0
 
 
-def _cyclomatic_own_scope(fn: ast.AST) -> int:
-    """Compute cyclomatic complexity of a function excluding nested def/class scopes."""
-    complexity = 1
-    stack: List[ast.AST] = list(ast.iter_child_nodes(fn))
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        complexity += _branch_increment(cur)
-        stack.extend(ast.iter_child_nodes(cur))
-    return complexity
+def _walk_with_scopes(tree: ast.AST) -> Iterator[Tuple[ast.AST, int, int]]:
+    """Breadth-first walk in exactly `ast.walk` order, yielding (node, branch_inc, scope).
+
+    `scope` indexes the innermost enclosing def whose own-scope complexity the node counts towards
+    (-1 when none: module level or directly in a class body), matching the former per-function
+    re-walk that skipped nested def/class subtrees, in a single pass over the tree.
+    """
+    next_scope = 0
+    todo: Deque[Tuple[ast.AST, int]] = deque([(tree, -1)])
+    while todo:
+        node, scope = todo.popleft()
+        yield node, _branch_increment(node), scope
+        if isinstance(node, _FUNCTION_TYPES):
+            scope, next_scope = next_scope, next_scope + 1
+        elif isinstance(node, ast.ClassDef):
+            scope = -1
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if isinstance(value, ast.AST):
+                todo.append((value, scope))
+            elif isinstance(value, list):
+                todo.extend((item, scope) for item in value if isinstance(item, ast.AST))
 
 
 def _is_abstract_class(cls: ast.ClassDef) -> bool:
@@ -199,7 +214,7 @@ def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
 
     try:
         tree = ast.parse(text, filename=rel_path)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):  # ValueError: NUL bytes (3.9-3.11)
         smells.extend(check_god_file_smell(rel_path, loc, 1))
         return SourceFile(
             rel_path=rel_path,
@@ -224,18 +239,21 @@ def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
         tree, rel_path, smells
     )
     total_cc = 1
-    max_fn_cc = 1
+    fn_scope_cc: List[int] = []
     max_params = 0
 
-    for node in ast.walk(tree):
-        total_cc += _branch_increment(node)
+    for node, branch_inc, scope in _walk_with_scopes(tree):
+        if branch_inc:
+            total_cc += branch_inc
+            if scope >= 0:
+                fn_scope_cc[scope] += branch_inc
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imports.append(RawImport(raw_target=alias.name, line=node.lineno, kind="import"))
         elif isinstance(node, ast.ImportFrom):
             _collect_import_from(node, rel_path, imports, smells)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            max_fn_cc = max(max_fn_cc, _cyclomatic_own_scope(node))
+        elif isinstance(node, _FUNCTION_TYPES):
+            fn_scope_cc.append(1)  # slot `scope` for this def's body (defs are numbered in walk order)
             pcount = _positional_param_count(node)
             max_params = max(max_params, pcount)
             if pcount >= 6:
@@ -250,6 +268,7 @@ def extract_python_file(rel_path: str, text: str, module_id: str) -> SourceFile:
                     )
                 )
 
+    max_fn_cc = max(fn_scope_cc, default=1)
     smells.extend(check_god_file_smell(rel_path, loc, total_cc, max_fn_complexity=max_fn_cc))
 
     return SourceFile(
@@ -276,8 +295,11 @@ def build_python_index(py_files: List[str]) -> Dict[str, str]:
     """Map dotted Python module names (including src/-stripped variants) to rel_path."""
     index: Dict[str, str] = {}
     for rel in py_files:
-        p = Path(rel)
-        parts = list(p.with_suffix("").parts)
+        parts = rel.split("/")  # normalised POSIX rel path: same as Path(rel).parts
+        name = parts[-1]
+        dot = name.rfind(".")
+        if 0 < dot < len(name) - 1:  # PurePath.with_suffix("") semantics
+            parts[-1] = name[:dot]
         candidates: List[List[str]] = [parts]
         # Strip common source roots like src/ or lib/ or python/
         for idx, part in enumerate(parts[:-1]):
@@ -331,7 +353,7 @@ def resolve_python_import(
     if target.startswith("."):
         dots = len(target) - len(target.lstrip("."))
         remainder = target[dots:]
-        pkg_parts = list(Path(source_rel).parts)[:-1]
+        pkg_parts = source_rel.split("/")[:-1]  # rel paths are normalised POSIX (== Path(...).parts)
         up = dots - 1
         if up > len(pkg_parts):
             return []

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Iterable, Optional, Sequence, Union
 
 from axiomatic import __version__
 from axiomatic.allowlist import compute_scan_diff, save_allowlist
@@ -143,9 +144,14 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _write_text_safe(path: Path, content: str) -> None:
+def _write_text_safe(path: Path, content: Union[str, Iterable[str]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+    if isinstance(content, str):
+        path.write_text(content, encoding="utf-8")
+        return
+    with path.open("w", encoding="utf-8") as fh:
+        for chunk in content:
+            fh.write(chunk)
 
 
 def _cmd_init_agents(args: argparse.Namespace) -> int:
@@ -257,7 +263,7 @@ def _cmd_scan_family(args: argparse.Namespace, use_color: bool) -> int:
     if args.json_out is not None:
         _write_text_safe(
             args.json_out,
-            json.dumps(result.to_dict(), indent=2, ensure_ascii=False) + "\n",
+            itertools.chain(result.iter_json(indent=2), ("\n",)),
         )
     if args.html_out is not None:
         _write_text_safe(args.html_out, render_html_dashboard(result))

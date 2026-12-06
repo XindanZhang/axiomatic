@@ -5,17 +5,18 @@ from __future__ import annotations
 import posixpath
 import re
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 
 from axiomatic.extractors.common import (
     check_god_file_smell,
     count_lines,
     estimate_branch_complexity,
     is_test_path,
-    line_number_at,
+    line_locator,
     strip_c_style_comments,
     strip_hash_comments,
 )
+from axiomatic.extractors.function_complexity import estimate_max_function_complexity
 from axiomatic.models import CodeSmell, RawImport, SourceFile
 
 _JAVA_IMPORT_RE = re.compile(r"""(?m)^[ \t]*import[ \t]+(?:static[ \t]+)?([A-Za-z0-9_.*]+)[ \t]*;?""")
@@ -25,10 +26,12 @@ _RUBY_REQ_RE = re.compile(r"""(?m)^[ \t]*(require_relative|require)[ \t]*\(?[ \t
 _PHP_USE_RE = re.compile(r"""(?m)^[ \t]*use[ \t]+([A-Za-z0-9_\\]+)[ \t]*(?:as[ \t]+\w+[ \t]*)?;""")
 _SWIFT_IMPORT_RE = re.compile(r"""(?m)^[ \t]*import[ \t]+(?:(?:struct|class|enum|protocol|func|var|let)[ \t]+)?([A-Za-z0-9_.]+)""")
 
-_PUBLIC_RE = re.compile(r"""(?m)\b(?:public|export|open)\s+(?:static\s+)?(?:final\s+)?(?:abstract\s+)?(?:class|interface|enum|record|struct|protocol|fun|func|def|function|\w+\s+\w+\s*\()""")
-_PRIVATE_RE = re.compile(r"""(?m)\b(?:private|protected|internal|fileprivate)\s+""")
-_ABSTRACT_RE = re.compile(r"""(?m)\b(?:interface|protocol|abstract\s+class)\s+\w+""")
-_CONCRETE_RE = re.compile(r"""(?m)\b(?:class|struct|enum|record)\s+\w+""")
+# Leading `\b(?:a|b)` alternations are written literal-first (`p(?<!\wp)ublic` == `\bpublic`) so sre
+# can prefix-scan instead of attempting a match at every offset; alternatives keep their order.
+_PUBLIC_RE = re.compile(r"""(?m)(?:p(?<!\wp)ublic|e(?<!\we)xport|o(?<!\wo)pen)\s+(?:static\s+)?(?:final\s+)?(?:abstract\s+)?(?:class|interface|enum|record|struct|protocol|fun|func|def|function|\w+\s+\w+\s*\()""")
+_PRIVATE_RE = re.compile(r"""(?m)(?:p(?<!\wp)r(?:ivate|otected)|i(?<!\wi)nternal|f(?<!\wf)ileprivate)\s+""")
+_ABSTRACT_RE = re.compile(r"""(?m)(?:i(?<!\wi)nterface|p(?<!\wp)rotocol|a(?<!\wa)bstract\s+class)\s+\w+""")
+_CONCRETE_RE = re.compile(r"""(?m)(?:c(?<!\wc)lass|s(?<!\ws)truct|e(?<!\we)num|r(?<!\wr)ecord)\s+\w+""")
 
 
 def extract_polyglot_file(rel_path: str, text: str, module_id: str, language: str) -> SourceFile:
@@ -36,6 +39,7 @@ def extract_polyglot_file(rel_path: str, text: str, module_id: str, language: st
     comment_prefix = "#" if language == "ruby" else "//"
     loc, blank, comment = count_lines(text, comment_prefix=comment_prefix)
     cleaned = strip_hash_comments(text) if language == "ruby" else strip_c_style_comments(text)
+    line_at = line_locator(cleaned)
 
     imports: List[RawImport] = []
     smells: List[CodeSmell] = []
@@ -43,7 +47,7 @@ def extract_polyglot_file(rel_path: str, text: str, module_id: str, language: st
     if language in ("java", "kotlin"):
         for m in _JAVA_IMPORT_RE.finditer(cleaned):
             tgt = m.group(1)
-            line = line_number_at(cleaned, m.start())
+            line = line_at(m.start())
             is_wild = tgt.endswith(".*")
             imports.append(RawImport(raw_target=tgt, line=line, kind="import", is_wildcard=is_wild))
             if is_wild:
@@ -59,28 +63,29 @@ def extract_polyglot_file(rel_path: str, text: str, module_id: str, language: st
                 )
     elif language == "csharp":
         for m in _CSHARP_USING_RE.finditer(cleaned):
-            imports.append(RawImport(raw_target=m.group(1), line=line_number_at(cleaned, m.start()), kind="use"))
+            imports.append(RawImport(raw_target=m.group(1), line=line_at(m.start()), kind="use"))
     elif language in ("c", "cpp"):
         for m in _C_INCLUDE_CLEAN_RE.finditer(cleaned):
-            imports.append(RawImport(raw_target=m.group(1), line=line_number_at(cleaned, m.start()), kind="include"))
+            imports.append(RawImport(raw_target=m.group(1), line=line_at(m.start()), kind="include"))
     elif language == "ruby":
         for m in _RUBY_REQ_RE.finditer(cleaned):
             imports.append(
-                RawImport(raw_target=m.group(2), line=line_number_at(cleaned, m.start()), kind=m.group(1))
+                RawImport(raw_target=m.group(2), line=line_at(m.start()), kind=m.group(1))
             )
     elif language == "php":
         for m in _PHP_USE_RE.finditer(cleaned):
-            imports.append(RawImport(raw_target=m.group(1), line=line_number_at(cleaned, m.start()), kind="use"))
+            imports.append(RawImport(raw_target=m.group(1), line=line_at(m.start()), kind="use"))
     elif language == "swift":
         for m in _SWIFT_IMPORT_RE.finditer(cleaned):
-            imports.append(RawImport(raw_target=m.group(1), line=line_number_at(cleaned, m.start()), kind="import"))
+            imports.append(RawImport(raw_target=m.group(1), line=line_at(m.start()), kind="import"))
 
     public_symbols = len(_PUBLIC_RE.findall(cleaned))
     private_symbols = len(_PRIVATE_RE.findall(cleaned))
     abstract_symbols = len(_ABSTRACT_RE.findall(cleaned))
     concrete_symbols = len(_CONCRETE_RE.findall(cleaned))
     complexity = estimate_branch_complexity(cleaned)
-    smells.extend(check_god_file_smell(rel_path, loc, complexity))
+    max_fn_cc = min(complexity, estimate_max_function_complexity(cleaned, language))
+    smells.extend(check_god_file_smell(rel_path, loc, complexity, max_fn_complexity=max_fn_cc))
 
     return SourceFile(
         rel_path=rel_path,
@@ -94,7 +99,7 @@ def extract_polyglot_file(rel_path: str, text: str, module_id: str, language: st
         abstract_symbols=abstract_symbols,
         concrete_symbols=concrete_symbols,
         cyclomatic_complexity=complexity,
-        max_function_complexity=complexity,
+        max_function_complexity=max_fn_cc,
         max_param_count=0,
         imports=tuple(imports),
         smells=tuple(smells),

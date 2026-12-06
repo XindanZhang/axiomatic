@@ -439,6 +439,7 @@ def _compute_code_penetration(
         if not mods_a:
             continue
         set_a = set(mods_a)
+        rows_a = [vis[mod_idx[ma]] for ma in mods_a]  # materialize each reachability row once per DP
         for dp_b in dp_ids:
             if dp_a == dp_b or not dp_to_mods[dp_b]:
                 continue
@@ -446,7 +447,7 @@ def _compute_code_penetration(
             shared = sorted(set_a.intersection(mods_b))
             if shared:
                 dp_reaches[(dp_a, dp_b)] = (f"shared:{shared[0]}",)
-            elif any(vis[mod_idx[ma]][mod_idx[mb]] == 1 for ma in mods_a for mb in mods_b):
+            elif any(row[mod_idx[mb]] == 1 for row in rows_a for mb in mods_b):
                 dp_reaches[(dp_a, dp_b)] = _shortest_code_path(mods_a, mods_b, code_adj)
 
     active_eff: Dict[Tuple[str, str], float] = {k: 1.0 for k, w in active_a.items() if w != 0.0}

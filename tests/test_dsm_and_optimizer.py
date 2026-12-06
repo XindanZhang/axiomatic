@@ -200,13 +200,17 @@ class TestDsmAndOptimizer(unittest.TestCase):
         plan = compute_zero_cycle_plan(ev)
         self.assertIsNotNone(plan)
         assert plan is not None
-        self.assertTrue(plan.reaches_zero_cycles)
         self.assertEqual(plan.initial_sccs, 2)
-        self.assertEqual(plan.final_sccs, 0)
-        self.assertEqual(plan.final_cyclic_modules, 0)
-        self.assertLessEqual(len(plan.steps), 3)
+        # Optimal: a->b (1) for {a,b}; f->c + f->d (1 + 1) beats e->f (3) for {c,d,e,f}.
+        self.assertTrue(plan.proven_optimal)
+        self.assertEqual(plan.total_cut_weight, 3)
+        self.assertEqual(plan.cut_weight_lower_bound, 3)
+        self.assertEqual({(c.source, c.target) for c in plan.cuts}, {("a", "b"), ("f", "c"), ("f", "d")})
+        self.assertEqual(len(plan.steps), 3)
+        self.assertEqual(plan.steps[-1].sccs_after, 0)
+        self.assertEqual(plan.steps[-1].modules_in_cycles_after, 0)
 
-        cut_pairs = {(st.edge_source, st.edge_target) for st in plan.steps}
+        cut_pairs = {(c.source, c.target) for c in plan.cuts}
         remaining = [e for e in edges if (e.source, e.target) not in cut_pairs]
         ev_after = evaluate_dsm(sfs, remaining, "file")
         self.assertEqual(ev_after.summary.matrix_classification, "DECOUPLED")
