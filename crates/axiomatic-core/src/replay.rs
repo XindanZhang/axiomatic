@@ -24,6 +24,8 @@ fn set_row_bit(bm: &mut BitMatrix, r: usize, bit: usize) {
 /// Global cut evaluation stats `(cyclic_sccs, modules_in_cycles, upper_edges, propagation_cost)`.
 pub type CutStats = (usize, usize, usize, f64);
 
+type AncestorPatches = (Vec<(usize, usize, u64)>, Vec<(usize, i64)>, i64);
+
 /// Complete native zero-cycle plan output ready for Python model construction.
 #[derive(Clone, Debug)]
 pub struct ZeroCyclePlanResult {
@@ -86,7 +88,8 @@ struct LocalOutcome {
     stats: CutStats,
     eval: LocalEval,
     sub_dep: BitMatrix,
-    changed_ancs: Vec<(usize, Vec<u64>)>,
+    changed_patches: Vec<(usize, usize, u64)>,
+    changed_pop_deltas: Vec<(usize, i64)>,
     delta_ones: i64,
 }
 
@@ -301,13 +304,14 @@ impl<'a> CondensedReplayer<'a> {
         sub_info: (&BitMatrix, &[usize], &[bool], &[usize]),
         scratch: &mut ReplayScratch,
         record_changes: bool,
-    ) -> (Vec<(usize, Vec<u64>)>, i64) {
+    ) -> AncestorPatches {
         let (sub_dep, sub_of, sub_changed, changed_ci) = sub_info;
         let num_anc = ctx.anc_cids.len();
         let m = ctx.cid_words.len();
         let gen = scratch.next_gen();
         let mut delta = 0i64;
-        let mut changed_ancs = Vec::new();
+        let mut patches = Vec::new();
+        let mut pop_deltas = Vec::new();
 
         for i in 0..num_anc {
             let de = &ctx.direct_entries[i];
@@ -323,7 +327,8 @@ impl<'a> CondensedReplayer<'a> {
             if !dirty {
                 continue;
             }
-            let base_row = self.dep_mask.row(ctx.anc_cids[i]);
+            let anc_cid = ctx.anc_cids[i];
+            let base_row = self.dep_mask.row(anc_cid);
             let static_base = i * m;
             let mut row_differs = false;
             let mut pop_delta = 0i64;
@@ -350,20 +355,20 @@ impl<'a> CondensedReplayer<'a> {
             }
             if row_differs {
                 for &ci in changed_ci {
-                    scratch.anc_cur[static_base + ci] = scratch.row_tmp[ci];
+                    let v = scratch.row_tmp[ci];
+                    scratch.anc_cur[static_base + ci] = v;
+                    if record_changes {
+                        patches.push((anc_cid, ctx.cid_words[ci], v));
+                    }
                 }
                 scratch.anc_gen[i] = gen;
                 delta += (ctx.anc_sizes[i] as i64) * pop_delta;
-                if record_changes {
-                    let mut full_row = base_row.to_vec();
-                    for &ci in changed_ci {
-                        full_row[ctx.cid_words[ci]] = scratch.row_tmp[ci];
-                    }
-                    changed_ancs.push((ctx.anc_cids[i], full_row));
+                if record_changes && pop_delta != 0 {
+                    pop_deltas.push((anc_cid, pop_delta));
                 }
             }
         }
-        (changed_ancs, delta)
+        (patches, pop_deltas, delta)
     }
 
     fn eval_local_cut(
@@ -391,7 +396,7 @@ impl<'a> CondensedReplayer<'a> {
             sub_dep.row_mut(0).copy_from_slice(self.dep_mask.row(cid));
             return LocalOutcome {
                 stats: (g_sccs, g_mods, g_upper, self.propagation_cost()),
-                eval, sub_dep, changed_ancs: Vec::new(), delta_ones: 0,
+                eval, sub_dep, changed_patches: Vec::new(), changed_pop_deltas: Vec::new(), delta_ones: 0,
             };
         }
 
@@ -418,7 +423,8 @@ impl<'a> CondensedReplayer<'a> {
         }
         let mut delta_ones = new_c_ones - (k as i64) * (self.dep_pop[cid] as i64);
 
-        let mut changed_ancs = Vec::new();
+        let mut changed_patches = Vec::new();
+        let mut changed_pop_deltas = Vec::new();
         if !ctx.anc_cids.is_empty() && !ctx.entry_lu.is_empty() {
             let mut entry_subs: Vec<usize> = ctx.entry_lu.iter().map(|&lu| sub_of[lu]).collect();
             entry_subs.sort_unstable();
@@ -439,11 +445,12 @@ impl<'a> CondensedReplayer<'a> {
                         srow[w] != old_mask[w]
                     });
                 }
-                let (ch, anc_delta) = self.propagate_ancestors(
+                let (p, pd, anc_delta) = self.propagate_ancestors(
                     ctx, (&sub_dep, &sub_of, &sub_changed, &changed_ci), scratch, record_changes,
                 );
                 delta_ones += anc_delta;
-                changed_ancs = ch;
+                changed_patches = p;
+                changed_pop_deltas = pd;
             }
         }
 
@@ -451,10 +458,7 @@ impl<'a> CondensedReplayer<'a> {
         let new_pc = round_propagation_cost(new_total, self.n);
         LocalOutcome {
             stats: (g_sccs, g_mods, g_upper, new_pc),
-            eval,
-            sub_dep,
-            changed_ancs,
-            delta_ones,
+            eval, sub_dep, changed_patches, changed_pop_deltas, delta_ones,
         }
     }
 
@@ -471,9 +475,11 @@ impl<'a> CondensedReplayer<'a> {
         self.cur_cyclic_mods = self.cur_cyclic_mods - ctx.members.len() + outcome.eval.cyc_mods;
         self.cur_upper_edges = self.cur_upper_edges - self.base_local_upper[cid] + outcome.eval.upper;
 
-        for (a, row) in &outcome.changed_ancs {
-            self.dep_mask.row_mut(*a).copy_from_slice(row);
-            self.dep_pop[*a] = popcount_slice(row);
+        for (a, w, val) in outcome.changed_patches {
+            self.dep_mask.row_mut(a)[w] = val;
+        }
+        for (a, pd) in outcome.changed_pop_deltas {
+            self.dep_pop[a] = (self.dep_pop[a] as i64 + pd) as usize;
         }
 
         let base_cid = self.comp_members.len();
@@ -521,8 +527,8 @@ impl<'a> CondensedReplayer<'a> {
         }
 
         for &nc in new_cids {
-            let members_nc = self.comp_members[nc].clone();
-            for u in members_nc {
+            for idx_m in 0..self.comp_members[nc].len() {
+                let u = self.comp_members[nc][idx_m];
                 for &v in self.graph.neighbors(u as usize) {
                     let cv = self.comp_of[v as usize];
                     if cv < base_cid {
@@ -534,8 +540,8 @@ impl<'a> CondensedReplayer<'a> {
         }
 
         for &a in &old_rdeps {
-            let members_a = self.comp_members[a].clone();
-            for u in members_a {
+            for idx_m in 0..self.comp_members[a].len() {
+                let u = self.comp_members[a][idx_m];
                 for &v in self.graph.neighbors(u as usize) {
                     let cv = self.comp_of[v as usize];
                     if cv >= base_cid {
@@ -562,8 +568,8 @@ impl<'a> CondensedReplayer<'a> {
         let slot = self.topo_pos[cid];
         let ordered_new: Vec<usize> = eval.ordered_cids.iter().map(|&sc_id| new_cids[sc_id]).collect();
         self.ordered_cids.splice(slot..=slot, ordered_new);
-        for (idx, &c) in self.ordered_cids.iter().enumerate() {
-            self.topo_pos[c] = idx;
+        for (offset, &c) in self.ordered_cids[slot..].iter().enumerate() {
+            self.topo_pos[c] = slot + offset;
         }
     }
 }

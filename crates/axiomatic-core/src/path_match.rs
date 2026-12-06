@@ -477,7 +477,7 @@ fn walk_dir_recursive(dir: &Path, rel_prefix: &str, ctx: &WalkCtx<'_>, depth: us
         }
     }
 
-    let child_results: Vec<RepoWalkResult> = if depth < 3 && subdirs.len() >= 2 {
+    let child_results: Vec<RepoWalkResult> = if depth < 3 && subdirs.len() >= 4 {
         subdirs
             .into_par_iter()
             .map(|(name, path)| walk_dir_recursive(&path, &format!("{rel_prefix}{name}/"), ctx, depth + 1))

@@ -574,16 +574,7 @@ pub fn evaluate_dsm(
         .map(|cid| popcount_slice(analysis.rdep_masks.row(cid)).saturating_sub(1))
         .collect();
 
-    let mut modules_metrics: HashMap<String, ModuleMetrics> = HashMap::with_capacity(n_mods);
-    let mut shallow_set: BTreeSet<String> = BTreeSet::new();
-    let mut zone_pain = 0usize;
-    let mut zone_useless = 0usize;
-    let mut shallow_count = 0usize;
-    let mut god_count = 0usize;
-    let mut total_smells = 0usize;
-    let mut main_seq_distances: Vec<f64> = Vec::new();
-
-    for &u in &analysis.order {
+    let eval_one_mod = |u: u32| {
         let ui = u as usize;
         let mod_name = &graph_names[ui];
         let cid = analysis.comp_of[ui];
@@ -602,6 +593,25 @@ pub fn evaluate_dsm(
             cycle_sccs: &cycle_sccs,
             layer: analysis.node_layer[ui] as usize,
         });
+        (mod_name.clone(), mm, is_sh, is_gd)
+    };
+    let computed: Vec<(String, ModuleMetrics, bool, bool)> = if n_mods >= 512 {
+        use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+        analysis.order.par_iter().map(|&u| eval_one_mod(u)).collect()
+    } else {
+        analysis.order.iter().map(|&u| eval_one_mod(u)).collect()
+    };
+
+    let mut modules_metrics: HashMap<String, ModuleMetrics> = HashMap::with_capacity(n_mods);
+    let mut shallow_set: BTreeSet<String> = BTreeSet::new();
+    let mut zone_pain = 0usize;
+    let mut zone_useless = 0usize;
+    let mut shallow_count = 0usize;
+    let mut god_count = 0usize;
+    let mut total_smells = 0usize;
+    let mut main_seq_distances: Vec<f64> = Vec::with_capacity(n_mods);
+
+    for (mod_name, mm, is_sh, is_gd) in computed {
         total_smells += mm.smell_count;
         if mm.fan_in + mm.fan_out > 0 {
             main_seq_distances.push(mm.main_seq_distance);
@@ -618,7 +628,7 @@ pub fn evaluate_dsm(
         if is_gd {
             god_count += 1;
         }
-        modules_metrics.insert(mod_name.clone(), mm);
+        modules_metrics.insert(mod_name, mm);
     }
 
     let coupled_blocks = build_coupled_blocks(

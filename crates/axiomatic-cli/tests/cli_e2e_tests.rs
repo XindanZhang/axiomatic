@@ -448,5 +448,23 @@ fn cli_snapshot_cache_invalidation_across_files_manifests_flags_allowlist_and_de
         assert_eq!(j_deslop["external_findings"].as_array().unwrap().len(), 1);
     }
 
+    // 11. Fast Section 1 terminal snapshot matches --no-cache stdout byte-for-byte (with matrix!)
+    let out_cold = Command::new(bin_path())
+        .args(["scan", repo.to_str().unwrap(), "--level", "file", "--no-cache", "--no-color", "--with-deslop", "off"])
+        .output()
+        .expect("cold terminal scan");
+    let out_warm1 = Command::new(bin_path())
+        .args(["scan", repo.to_str().unwrap(), "--level", "file", "--no-color", "--with-deslop", "off"])
+        .env("AXIOMATIC_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("warm populate terminal scan");
+    let out_warm2 = Command::new(bin_path())
+        .args(["scan", repo.to_str().unwrap(), "--level", "file", "--no-color", "--with-deslop", "off"])
+        .env("AXIOMATIC_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("warm fast-section terminal scan");
+    assert_eq!(out_cold.stdout, out_warm1.stdout);
+    assert_eq!(out_cold.stdout, out_warm2.stdout, "fast Section 1 snapshot stdout must match cold scan byte-for-byte");
+
     let _ = fs::remove_dir_all(&dir);
 }

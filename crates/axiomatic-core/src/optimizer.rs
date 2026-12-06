@@ -71,11 +71,6 @@ pub fn simulate_what_if_cuts(eval: &DsmEvaluation, max_candidates: usize) -> Vec
     if eval.coupled_blocks.is_empty() {
         return Vec::new();
     }
-    let mut order_idx: HashMap<&str, usize> = HashMap::with_capacity_and_hasher(eval.ordered_modules.len(), Default::default());
-    for (i, m) in eval.ordered_modules.iter().enumerate() {
-        order_idx.insert(m.as_str(), i);
-    }
-
     let mut mod_to_scc: HashMap<&str, usize> = HashMap::default();
     for cb in &eval.coupled_blocks {
         for m in &cb.modules {
@@ -97,8 +92,14 @@ pub fn simulate_what_if_cuts(eval: &DsmEvaluation, max_candidates: usize) -> Vec
         }
     }
     candidates.sort_by(|a, b| {
-        let a_up = u8::from(order_idx[a.source.as_str()] >= order_idx[a.target.as_str()]);
-        let b_up = u8::from(order_idx[b.source.as_str()] >= order_idx[b.target.as_str()]);
+        let a_up = u8::from(
+            eval.analysis.pos[eval.graph_index[&a.source] as usize]
+                >= eval.analysis.pos[eval.graph_index[&a.target] as usize],
+        );
+        let b_up = u8::from(
+            eval.analysis.pos[eval.graph_index[&b.source] as usize]
+                >= eval.analysis.pos[eval.graph_index[&b.target] as usize],
+        );
         let a_pain = eval.modules[&a.source].pain_score;
         let b_pain = eval.modules[&b.source].pain_score;
         a_up.cmp(&b_up)
@@ -152,10 +153,18 @@ pub fn compute_zero_cycle_plan(eval: &DsmEvaluation, max_steps: usize) -> Option
         return None;
     }
     let res = replay_zero_cycle(&eval.graph, &eval.analysis, max_steps, PlanConfig::default())?;
+    let wanted: HashSet<(&str, &str)> = res
+        .steps
+        .iter()
+        .map(|&(u, v, _, _, _, _, _)| (eval.graph_names[u as usize].as_str(), eval.graph_names[v as usize].as_str()))
+        .collect();
     let mut edge_lookup: HashMap<(&str, &str), &DependencyEdge> =
-        HashMap::with_capacity_and_hasher(eval.edges.len(), Default::default());
+        HashMap::with_capacity_and_hasher(wanted.len(), Default::default());
     for e in &eval.edges {
-        edge_lookup.insert((&e.source, &e.target), e);
+        let key = (e.source.as_str(), e.target.as_str());
+        if wanted.contains(&key) {
+            edge_lookup.insert(key, e);
+        }
     }
 
     let mut cur_pc = eval.summary.propagation_cost;
