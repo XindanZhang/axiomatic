@@ -23,6 +23,8 @@ pub mod extract_python;
 pub mod extract_python_decls;
 pub mod extract_python_syntax;
 pub mod extract_rust;
+pub mod extract_rust_decls;
+pub mod extract_rust_lex;
 pub mod extract_rust_syntax;
 pub mod extract_ts_js;
 pub mod extract_ts_syntax;

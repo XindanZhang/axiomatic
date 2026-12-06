@@ -75,16 +75,14 @@ impl RefDeduper {
     }
 }
 
-/// Supported tree-sitter AST languages in `axiomatic-core` (TS/TSX/JS use `oxc_parser`).
+/// Supported tree-sitter AST languages in `axiomatic-core` (Python uses `ruff`, TS/JS uses `oxc`, Rust uses `rustc_lexer`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TreeLang {
-    Rust,
     Go,
 }
 
 fn tree_language(lang: TreeLang) -> Language {
     match lang {
-        TreeLang::Rust => tree_sitter_rust::LANGUAGE.into(),
         TreeLang::Go => tree_sitter_go::LANGUAGE.into(),
     }
 }
