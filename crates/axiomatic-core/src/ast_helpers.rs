@@ -75,21 +75,15 @@ impl RefDeduper {
     }
 }
 
-/// Supported tree-sitter AST languages in `axiomatic-core`.
+/// Supported tree-sitter AST languages in `axiomatic-core` (TS/TSX/JS use `oxc_parser`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TreeLang {
-    TypeScript,
-    Tsx,
-    JavaScript,
     Rust,
     Go,
 }
 
 fn tree_language(lang: TreeLang) -> Language {
     match lang {
-        TreeLang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        TreeLang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        TreeLang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         TreeLang::Rust => tree_sitter_rust::LANGUAGE.into(),
         TreeLang::Go => tree_sitter_go::LANGUAGE.into(),
     }

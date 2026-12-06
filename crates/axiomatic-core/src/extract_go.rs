@@ -1,8 +1,7 @@
 //! True AST Go extractor powered by `tree-sitter-go` (Layer 2).
 
-use std::collections::HashSet;
-
-use tree_sitter::Node;
+use rustc_hash::FxHashSet as HashSet;
+use tree_sitter::{Node, TreeCursor};
 
 use crate::ast_helpers::{
     finalize_file_semantics, is_mutating_method, node_text, parse_tree, unwrap_type_name,
@@ -10,7 +9,7 @@ use crate::ast_helpers::{
 };
 use crate::extract_go_syntax::{
     check_go_pass_through, collect_go_import_specs, extract_go_params, extract_go_return_type,
-    go_selector_chain, infer_go_expr_type, is_go_pointer_receiver,
+    go_kind_ids, go_selector_chain, infer_go_expr_type, is_go_pointer_receiver, GoKindIds,
 };
 use crate::extract_types::{
     check_god_file_smell, is_test_path, CodeSmellData, ExtractedFileData, RawImportData,
@@ -36,6 +35,7 @@ struct GoWalkEnv<'a> {
 struct GoExtractor<'a> {
     rel_path: &'a str,
     src: &'a [u8],
+    ids: &'static GoKindIds,
     imports: Vec<RawImportData>,
     smells: Vec<CodeSmellData>,
     sem: FileSemantics,
@@ -57,6 +57,7 @@ impl<'a> GoExtractor<'a> {
         Self {
             rel_path,
             src,
+            ids: go_kind_ids(),
             imports: Vec::new(),
             smells: Vec::new(),
             sem: FileSemantics {
@@ -65,7 +66,7 @@ impl<'a> GoExtractor<'a> {
             },
             types: TypeEnv::default(),
             seen_refs: RefDeduper::default(),
-            stateful_types: HashSet::new(),
+            stateful_types: HashSet::default(),
             pub_s: 0,
             priv_s: 0,
             abst_s: 0,
@@ -527,142 +528,139 @@ impl<'a> GoExtractor<'a> {
     }
 
     fn walk_node(&mut self, node: Node<'_>, env: &GoWalkEnv<'_>) {
+        let mut cur = node.walk();
+        self.walk_node_cursor(&mut cur, env);
+    }
+
+    fn walk_node_cursor(&mut self, cur: &mut TreeCursor<'_>, env: &GoWalkEnv<'_>) {
         if env.depth > MAX_AST_DEPTH {
             return;
         }
-        match node.kind() {
-            "block" | "statement_list" => {
-                self.walk_block(node, env);
-                return;
-            }
-            "func_literal" => {
-                let new_scope = self.fn_scope_cc.len() as i32;
-                self.fn_scope_cc.push(1);
-                let next_env = GoWalkEnv {
-                    scope: new_scope,
-                    depth: env.depth + 1,
-                    ..*env
-                };
-                let mut cur = node.walk();
-                for ch in node.named_children(&mut cur) {
-                    self.walk_node(ch, &next_env);
-                }
-                return;
-            }
-            "if_statement" | "for_statement" | "expression_case" | "type_case" | "communication_case" => {
-                self.add_cc(env.scope);
-            }
-            "binary_expression" => {
-                if node
-                    .child_by_field_name("operator")
-                    .is_some_and(|op| matches!(self.text(op), "&&" | "||"))
-                {
-                    self.add_cc(env.scope);
-                }
-            }
-            "assignment_statement" => {
-                if let Some(left) = node.child_by_field_name("left") {
-                    let mut c = left.walk();
-                    for target in left.named_children(&mut c) {
-                        self.record_go_write(target, env, self.line_of(node));
-                    }
-                }
-            }
-            "inc_statement" | "dec_statement" => {
-                if let Some(target) = node.named_child(0) {
-                    self.record_go_write(target, env, self.line_of(node));
-                }
-            }
-            "call_expression" => self.handle_go_call(node, env),
-            "composite_literal" => {
-                if let Some(ty) = node.child_by_field_name("type") {
-                    let t = unwrap_type_name(self.text(ty));
-                    let (q, c) = split_dot(&t);
-                    self.record_ref(env.caller, q, c, "type_ref", self.line_of(node));
-                }
-            }
-            "qualified_type" => {
-                if let (Some(pkg), Some(nm)) = (node.child_by_field_name("package"), node.child_by_field_name("name")) {
-                    self.record_ref(env.caller, self.text(pkg), self.text(nm), "type_ref", self.line_of(node));
-                }
-                return;
-            }
-            "type_identifier" => {
-                let t = unwrap_type_name(self.text(node));
-                if !t.is_empty() {
-                    self.record_ref(env.caller, "", &t, "type_ref", self.line_of(node));
-                }
-            }
-            _ => {}
+        let node = cur.node();
+        let k = node.kind_id();
+        let ids = self.ids;
+        if k == ids.block || k == ids.statement_list {
+            self.walk_block(node, env);
+            return;
         }
+        if k == ids.func_literal {
+            let new_scope = self.fn_scope_cc.len() as i32;
+            self.fn_scope_cc.push(1);
+            let next_env = GoWalkEnv { scope: new_scope, depth: env.depth + 1, ..*env };
+            self.descend_cursor(cur, &next_env);
+            return;
+        }
+        if self.visit_go_node(node, k, env) {
+            return;
+        }
+        let child_env = GoWalkEnv { depth: env.depth + 1, ..*env };
+        self.descend_cursor(cur, &child_env);
+    }
 
-        let child_env = GoWalkEnv {
-            depth: env.depth + 1,
-            ..*env
-        };
-        let mut cur = node.walk();
-        for ch in node.named_children(&mut cur) {
-            self.walk_node(ch, &child_env);
+    fn descend_cursor(&mut self, cur: &mut TreeCursor<'_>, env: &GoWalkEnv<'_>) {
+        if cur.goto_first_child() {
+            loop {
+                if cur.node().is_named() {
+                    self.walk_node_cursor(cur, env);
+                }
+                if !cur.goto_next_sibling() { break; }
+            }
+            cur.goto_parent();
         }
     }
 
+    /// Inspect one Go AST node; returns true if children should be skipped.
+    fn visit_go_node(&mut self, node: Node<'_>, k: u16, env: &GoWalkEnv<'_>) -> bool {
+        let ids = self.ids;
+        if k == ids.if_statement || k == ids.for_statement || k == ids.expression_case || k == ids.type_case || k == ids.communication_case {
+            self.add_cc(env.scope);
+        } else if k == ids.binary_expression {
+            if node.child_by_field_id(ids.f_operator).is_some_and(|op| matches!(self.text(op), "&&" | "||")) {
+                self.add_cc(env.scope);
+            }
+        } else if k == ids.assignment_statement {
+            if let Some(left) = node.child_by_field_id(ids.f_left) {
+                let mut c = left.walk();
+                for target in left.named_children(&mut c) {
+                    self.record_go_write(target, env, self.line_of(node));
+                }
+            }
+        } else if k == ids.inc_statement || k == ids.dec_statement {
+            if let Some(target) = node.named_child(0) {
+                self.record_go_write(target, env, self.line_of(node));
+            }
+        } else if k == ids.call_expression {
+            self.handle_go_call(node, env);
+        } else if k == ids.composite_literal {
+            if let Some(ty) = node.child_by_field_id(ids.f_type) {
+                let t = unwrap_type_name(self.text(ty));
+                let (q, c) = split_dot(&t);
+                self.record_ref(env.caller, q, c, "type_ref", self.line_of(node));
+            }
+        } else if k == ids.qualified_type {
+            if let (Some(pkg), Some(nm)) = (node.child_by_field_id(ids.f_package), node.child_by_field_id(ids.f_name)) {
+                self.record_ref(env.caller, self.text(pkg), self.text(nm), "type_ref", self.line_of(node));
+            }
+            return true;
+        } else if k == ids.type_identifier {
+            let t = unwrap_type_name(self.text(node));
+            if !t.is_empty() {
+                self.record_ref(env.caller, "", &t, "type_ref", self.line_of(node));
+            }
+        }
+        false
+    }
+
     fn handle_go_call(&mut self, node: Node<'_>, env: &GoWalkEnv<'_>) {
-        let Some(func) = node.child_by_field_name("function") else {
-            return;
-        };
+        let ids = self.ids;
+        let Some(func) = node.child_by_field_id(ids.f_function) else { return };
         let line = self.line_of(node);
-        match func.kind() {
-            "identifier" => {
-                let fn_name = self.text(func);
-                if fn_name == "delete" {
-                    if let Some(first_arg) = node.child_by_field_name("arguments").and_then(|a| a.named_child(0)) {
-                        self.record_go_write(first_arg, env, line);
-                    }
-                } else {
-                    self.record_ref(env.caller, "", fn_name, "call", line);
+        let fk = func.kind_id();
+        if fk == ids.identifier {
+            let fn_name = self.text(func);
+            if fn_name == "delete" {
+                if let Some(first_arg) = node.child_by_field_id(ids.f_arguments).and_then(|a| a.named_child(0)) {
+                    self.record_go_write(first_arg, env, line);
                 }
+            } else {
+                self.record_ref(env.caller, "", fn_name, "call", line);
             }
-            "selector_expression" => {
-                if let Some((root, parts)) = go_selector_chain(func, self.src) {
-                    if parts.len() == 1 {
-                        let qual = self.types.get_concrete(&root).unwrap_or(&root).to_string();
-                        self.record_ref(env.caller, &qual, &parts[0], "call", line);
-                    } else if parts.len() >= 2 && !env.recv_var.is_empty() && root == env.recv_var {
-                        if is_mutating_method("go", parts.last().map(String::as_str).unwrap_or("")) {
-                            self.cur_method_mutates = true;
-                        } else if !env.owner.is_empty() && !env.caller.is_empty() {
-                            self.sem.field_accesses.push(FieldAccessSite {
-                                receiver: root, receiver_type: env.owner.to_string(),
-                                field: parts[0].clone(), chain: parts.join("."),
-                                access_kind: "self_field_call".to_string(),
-                                caller_symbol: env.caller.to_string(), caller_owner: env.owner.to_string(), line,
-                            });
-                        }
-                    } else if parts.len() >= 2 {
-                        if let Some(rty) = self.types.get(&root) {
-                            self.sem.field_accesses.push(FieldAccessSite {
-                                receiver: root,
-                                receiver_type: rty.to_string(),
-                                field: parts[0].clone(),
-                                chain: parts.join("."),
-                                access_kind: "field_call".to_string(),
-                                caller_symbol: env.caller.to_string(),
-                                caller_owner: env.owner.to_string(),
-                                line,
-                            });
-                        }
+        } else if fk == ids.selector_expression {
+            if let Some((root, parts)) = go_selector_chain(func, self.src) {
+                if parts.len() == 1 {
+                    let qual = self.types.get_concrete(&root).unwrap_or(&root).to_string();
+                    self.record_ref(env.caller, &qual, &parts[0], "call", line);
+                } else if parts.len() >= 2 && !env.recv_var.is_empty() && root == env.recv_var {
+                    if is_mutating_method("go", parts.last().map(String::as_str).unwrap_or("")) {
+                        self.cur_method_mutates = true;
+                    } else if !env.owner.is_empty() && !env.caller.is_empty() {
+                        self.sem.field_accesses.push(FieldAccessSite {
+                            receiver: root, receiver_type: env.owner.to_string(),
+                            field: parts[0].clone(), chain: parts.join("."),
+                            access_kind: "self_field_call".to_string(),
+                            caller_symbol: env.caller.to_string(), caller_owner: env.owner.to_string(), line,
+                        });
+                    }
+                } else if parts.len() >= 2 {
+                    if let Some(rty) = self.types.get(&root) {
+                        self.sem.field_accesses.push(FieldAccessSite {
+                            receiver: root, receiver_type: rty.to_string(),
+                            field: parts[0].clone(), chain: parts.join("."),
+                            access_kind: "field_call".to_string(),
+                            caller_symbol: env.caller.to_string(), caller_owner: env.owner.to_string(), line,
+                        });
                     }
                 }
             }
-            _ => {}
         }
     }
 
     fn record_go_write(&mut self, target: Node<'_>, env: &GoWalkEnv<'_>, line: usize) {
+        let ids = self.ids;
         if !env.recv_var.is_empty()
-            && target.kind() == "unary_expression"
+            && target.kind_id() == ids.unary_expression
             && self.text(target).trim_start().starts_with('*')
-            && target.child_by_field_name("operand").is_some_and(|op| self.text(op).trim() == env.recv_var)
+            && target.child_by_field_id(ids.f_operand).is_some_and(|op| self.text(op).trim() == env.recv_var)
         {
             self.cur_method_mutates = true;
             return;
