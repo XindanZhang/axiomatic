@@ -35,7 +35,7 @@ fn go_regexes() -> &'static GoRegexes {
         )
         .unwrap(),
         func_re: Regex::new(
-            r#"(?m)^[ \t]*func[ \t]+(?:\([^)]*\)[ \t]*)?([A-Za-z_]\w*)[ \t]*(?:\[[^\]\n]*\])?[ \t]*\(([^)]{0,400})\)"#,
+            r#"(?m)^[ \t]*func[ \t]+(?:\([^)]*\)[ \t]*)?([A-Za-z_]\w*)[ \t]*(?:\[[^\]\n]*\])?[ \t]*\(([^)]*)\)"#,
         )
         .unwrap(),
         type_re: Regex::new(r#"(?m)^[ \t]*type[ \t]+([A-Za-z_]\w*)[ \t]+(interface|struct|func|\w+)"#)
@@ -127,7 +127,11 @@ pub fn extract_go_file(rel_path: &str, text: &str, module_id: &str) -> Extracted
     for cap in re.func_re.captures_iter(&cleaned) {
         let m_all = cap.get(0).unwrap();
         let name = cap.get(1).unwrap().as_str();
-        let params = cap.get(2).unwrap().as_str().trim();
+        let raw_params = cap.get(2).unwrap().as_str();
+        if raw_params.chars().count() > 400 {
+            continue;
+        }
+        let params = raw_params.trim();
         if name.chars().next().is_some_and(char::is_uppercase) {
             public_symbols += 1;
         } else {
@@ -244,7 +248,7 @@ fn rust_regexes() -> &'static RustRegexes {
         )
         .unwrap(),
         fn_params: Regex::new(
-            r#"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?fn[ \t]+([a-zA-Z_]\w*)[ \t]*(?:<[^>\n]*>)?[ \t]*\(([^)]{0,400})\)"#,
+            r#"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?fn[ \t]+([a-zA-Z_]\w*)[ \t]*(?:<[^>\n]*>)?[ \t]*\(([^)]*)\)"#,
         )
         .unwrap(),
         ws_run: Regex::new(r"\s+").unwrap(),
@@ -505,7 +509,11 @@ pub fn extract_rust_file(
     for cap in re.fn_params.captures_iter(&cleaned) {
         let m_all = cap.get(0).unwrap();
         let fn_name = cap.get(1).unwrap().as_str();
-        let raw_p = cap.get(2).unwrap().as_str().trim();
+        let raw_untrimmed = cap.get(2).unwrap().as_str();
+        if raw_untrimmed.chars().count() > 400 {
+            continue;
+        }
+        let raw_p = raw_untrimmed.trim();
         if raw_p.is_empty() {
             continue;
         }

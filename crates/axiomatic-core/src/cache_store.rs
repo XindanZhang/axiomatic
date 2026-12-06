@@ -1,0 +1,388 @@
+//! Fast compact binary incremental extraction cache with strict corruption safety.
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::extract_types::{CodeSmellData, ExtractedFileData, RawImportData};
+
+const CACHE_MAGIC: &[u8; 4] = b"AXMC";
+const CACHE_SCHEMA_VERSION: u32 = 4;
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    mtime_ns: i64,
+    size: u64,
+    sf: ExtractedFileData,
+}
+
+/// Persistent `mtime_ns + size` keyed cache stored outside target repositories.
+pub struct ExtractionCache {
+    enabled: bool,
+    path: PathBuf,
+    entries: HashMap<String, CacheEntry>,
+    dirty: bool,
+}
+
+fn cache_file_for_repo(repo_root: &Path) -> PathBuf {
+    let cache_dir = if let Some(dir) = env::var_os("AXIOMATIC_CACHE_DIR").filter(|v| !v.is_empty()) {
+        PathBuf::from(dir)
+    } else if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("axiomatic")
+    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(home).join(".cache").join("axiomatic")
+    } else {
+        env::temp_dir().join("axiomatic-cache")
+    };
+    let canonical = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    cache_dir.join(format!("extract-native-v{CACHE_SCHEMA_VERSION}-{hex}.bin"))
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn read_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        Some(self.read_bytes(1)?[0])
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let b: [u8; 4] = self.read_bytes(4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let b: [u8; 8] = self.read_bytes(8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    fn read_i64(&mut self) -> Option<i64> {
+        let b: [u8; 8] = self.read_bytes(8)?.try_into().ok()?;
+        Some(i64::from_le_bytes(b))
+    }
+
+    fn read_str(&mut self) -> Option<String> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes).ok().map(str::to_string)
+    }
+}
+
+fn write_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    write_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn decode_cache(bytes: &[u8]) -> Option<HashMap<String, CacheEntry>> {
+    let mut r = Reader { buf: bytes, pos: 0 };
+    if r.read_bytes(4)? != CACHE_MAGIC {
+        return None;
+    }
+    if r.read_u32()? != CACHE_SCHEMA_VERSION {
+        return None;
+    }
+    let count = r.read_u32()? as usize;
+    let mut entries = HashMap::with_capacity(count.min(65_536));
+    for _ in 0..count {
+        let key = r.read_str()?;
+        let mtime_ns = r.read_i64()?;
+        let size = r.read_u64()?;
+        let rel_path = r.read_str()?;
+        let language = r.read_str()?;
+        let loc = r.read_u32()? as usize;
+        let blank_lines = r.read_u32()? as usize;
+        let comment_lines = r.read_u32()? as usize;
+        let public_symbols = r.read_u32()? as usize;
+        let private_symbols = r.read_u32()? as usize;
+        let abstract_symbols = r.read_u32()? as usize;
+        let concrete_symbols = r.read_u32()? as usize;
+        let cyclomatic_complexity = r.read_u32()? as usize;
+        let max_function_complexity = r.read_u32()? as usize;
+        let max_param_count = r.read_u32()? as usize;
+        let is_test = r.read_u8()? != 0;
+
+        let imp_count = r.read_u32()? as usize;
+        let mut imports = Vec::with_capacity(imp_count.min(4096));
+        for _ in 0..imp_count {
+            let raw_target = r.read_str()?;
+            let line = r.read_u32()? as usize;
+            let kind = r.read_str()?;
+            let is_wildcard = r.read_u8()? != 0;
+            let nm_count = r.read_u32()? as usize;
+            let mut imported_names = Vec::with_capacity(nm_count.min(1024));
+            for _ in 0..nm_count {
+                imported_names.push(r.read_str()?);
+            }
+            imports.push(RawImportData {
+                raw_target,
+                line,
+                kind,
+                is_wildcard,
+                imported_names,
+            });
+        }
+
+        let smell_count = r.read_u32()? as usize;
+        let mut smells = Vec::with_capacity(smell_count.min(4096));
+        for _ in 0..smell_count {
+            smells.push(CodeSmellData {
+                kind: r.read_str()?,
+                file: r.read_str()?,
+                line: r.read_u32()? as usize,
+                symbol: r.read_str()?,
+                detail: r.read_str()?,
+                connascence_level: r.read_str()?,
+            });
+        }
+
+        entries.insert(
+            key,
+            CacheEntry {
+                mtime_ns,
+                size,
+                sf: ExtractedFileData {
+                    rel_path,
+                    language,
+                    module_id: String::new(),
+                    loc,
+                    blank_lines,
+                    comment_lines,
+                    public_symbols,
+                    private_symbols,
+                    abstract_symbols,
+                    concrete_symbols,
+                    cyclomatic_complexity,
+                    max_function_complexity,
+                    max_param_count,
+                    imports,
+                    smells,
+                    is_test,
+                },
+            },
+        );
+    }
+    Some(entries)
+}
+
+fn encode_cache(entries: &HashMap<String, CacheEntry>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entries.len() * 96 + 16);
+    out.extend_from_slice(CACHE_MAGIC);
+    write_u32(&mut out, CACHE_SCHEMA_VERSION);
+    write_u32(&mut out, entries.len() as u32);
+    for (key, rec) in entries {
+        write_str(&mut out, key);
+        out.extend_from_slice(&rec.mtime_ns.to_le_bytes());
+        out.extend_from_slice(&rec.size.to_le_bytes());
+        let sf = &rec.sf;
+        write_str(&mut out, &sf.rel_path);
+        write_str(&mut out, &sf.language);
+        write_u32(&mut out, sf.loc as u32);
+        write_u32(&mut out, sf.blank_lines as u32);
+        write_u32(&mut out, sf.comment_lines as u32);
+        write_u32(&mut out, sf.public_symbols as u32);
+        write_u32(&mut out, sf.private_symbols as u32);
+        write_u32(&mut out, sf.abstract_symbols as u32);
+        write_u32(&mut out, sf.concrete_symbols as u32);
+        write_u32(&mut out, sf.cyclomatic_complexity as u32);
+        write_u32(&mut out, sf.max_function_complexity as u32);
+        write_u32(&mut out, sf.max_param_count as u32);
+        out.push(if sf.is_test { 1 } else { 0 });
+
+        write_u32(&mut out, sf.imports.len() as u32);
+        for imp in &sf.imports {
+            write_str(&mut out, &imp.raw_target);
+            write_u32(&mut out, imp.line as u32);
+            write_str(&mut out, &imp.kind);
+            out.push(if imp.is_wildcard { 1 } else { 0 });
+            write_u32(&mut out, imp.imported_names.len() as u32);
+            for nm in &imp.imported_names {
+                write_str(&mut out, nm);
+            }
+        }
+
+        write_u32(&mut out, sf.smells.len() as u32);
+        for sm in &sf.smells {
+            write_str(&mut out, &sm.kind);
+            write_str(&mut out, &sm.file);
+            write_u32(&mut out, sm.line as u32);
+            write_str(&mut out, &sm.symbol);
+            write_str(&mut out, &sm.detail);
+            write_str(&mut out, &sm.connascence_level);
+        }
+    }
+    out
+}
+
+impl ExtractionCache {
+    pub fn open(repo_root: &Path, enabled: bool) -> Self {
+        let path = cache_file_for_repo(repo_root);
+        let entries = if enabled {
+            fs::read(&path)
+                .ok()
+                .and_then(|bytes| decode_cache(&bytes))
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        Self {
+            enabled,
+            path,
+            entries,
+            dirty: false,
+        }
+    }
+
+    pub fn get(
+        &self,
+        rel_path: &str,
+        mtime_ns: i64,
+        size: u64,
+        include_tests: bool,
+        module_id: &str,
+    ) -> Option<ExtractedFileData> {
+        if !self.enabled {
+            return None;
+        }
+        let key = format!("{rel_path}|{}", if include_tests { 1 } else { 0 });
+        let rec = self.entries.get(&key)?;
+        if rec.mtime_ns != mtime_ns || rec.size != size {
+            return None;
+        }
+        let mut sf = rec.sf.clone();
+        sf.module_id = module_id.to_string();
+        Some(sf)
+    }
+
+    pub fn put(
+        &mut self,
+        rel_path: &str,
+        mtime_ns: i64,
+        size: u64,
+        include_tests: bool,
+        mut sf: ExtractedFileData,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let key = format!("{rel_path}|{}", if include_tests { 1 } else { 0 });
+        sf.module_id.clear();
+        self.entries.insert(key, CacheEntry { mtime_ns, size, sf });
+        self.dirty = true;
+    }
+
+    pub fn save(&mut self) {
+        if !self.enabled || !self.dirty {
+            return;
+        }
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let pid = std::process::id();
+        let tmp_name = format!(
+            "{}.{pid}.tmp",
+            self.path.file_name().and_then(|s| s.to_str()).unwrap_or("cache")
+        );
+        let tmp_path = parent.join(tmp_name);
+        let encoded = encode_cache(&self.entries);
+        if fs::write(&tmp_path, encoded).is_ok() && fs::rename(&tmp_path, &self.path).is_ok() {
+            self.dirty = false;
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_cache, encode_cache, CacheEntry};
+    use crate::extract_types::{CodeSmellData, ExtractedFileData, RawImportData};
+    use std::collections::HashMap;
+
+    #[test]
+    fn binary_cache_roundtrip_and_corruption_safety() {
+        let mut map = HashMap::new();
+        map.insert(
+            "a.py|0".to_string(),
+            CacheEntry {
+                mtime_ns: 123_456_789,
+                size: 42,
+                sf: ExtractedFileData {
+                    rel_path: "a.py".to_string(),
+                    language: "python".to_string(),
+                    module_id: String::new(),
+                    loc: 10,
+                    blank_lines: 2,
+                    comment_lines: 1,
+                    public_symbols: 3,
+                    private_symbols: 1,
+                    abstract_symbols: 0,
+                    concrete_symbols: 2,
+                    cyclomatic_complexity: 4,
+                    max_function_complexity: 2,
+                    max_param_count: 3,
+                    imports: vec![RawImportData {
+                        raw_target: "pkg.b".to_string(),
+                        line: 1,
+                        kind: "from_import".to_string(),
+                        is_wildcard: false,
+                        imported_names: vec!["x".to_string()],
+                    }],
+                    smells: vec![CodeSmellData {
+                        kind: "mutable-global".to_string(),
+                        file: "a.py".to_string(),
+                        line: 5,
+                        symbol: "g".to_string(),
+                        detail: "d".to_string(),
+                        connascence_level: "dynamic".to_string(),
+                    }],
+                    is_test: false,
+                },
+            },
+        );
+        let bytes = encode_cache(&map);
+        let decoded = decode_cache(&bytes).expect("valid cache decodes");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded["a.py|0"].sf.loc, 10);
+        assert_eq!(decoded["a.py|0"].sf.imports[0].imported_names, vec!["x"]);
+
+        // Truncated or bogus buffers must cleanly return None without panicking.
+        for cut in [0, 1, 4, 8, 12, bytes.len() / 2, bytes.len() - 1] {
+            assert!(decode_cache(&bytes[..cut]).is_none(), "cut={cut}");
+        }
+        assert!(decode_cache(b"BAD!garbage").is_none());
+        let mut huge_count = b"AXMC".to_vec();
+        huge_count.extend_from_slice(&4u32.to_le_bytes());
+        huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_cache(&huge_count).is_none());
+    }
+}
+

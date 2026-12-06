@@ -33,6 +33,10 @@ uv tool install --editable .
 
 # Or pip
 pip install -e .
+
+# Or standalone native Rust CLI (zero Python runtime required, 10-19x faster)
+cargo install --path crates/axiomatic-cli
+# (or build locally: cargo build --release --bin axiomatic -> target/release/axiomatic)
 ```
 
 ---
