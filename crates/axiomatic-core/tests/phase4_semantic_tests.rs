@@ -999,3 +999,66 @@ fn phase6_oxc_pass_through_parity_self_zero_arg_and_recv_param() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase7_pure_rust_and_go_edge_cases() {
+    let root = make_temp_dir("p7-pure-rs-go-edge");
+    // Rust: if!(a||b), |&&c| closure, match guard, macro_rules!, 1 + f(x).len() non-pass-through, turbofish, malformed tail
+    write_file(
+        &root,
+        "Cargo.toml",
+        "[package]\nname = \"p7edge\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &root,
+        "src/lib.rs",
+        concat!(
+            "macro_rules! skip_me { ($x:expr) => { if $x { 1 } else { 2 } }; }\n",
+            "pub fn not_pt(s: &str) -> usize { 1 + helper(s).len() }\n",
+            "fn helper(s: &str) -> Vec<u8> { s.as_bytes().iter().filter(|&&b| b != 0).copied().collect() }\n",
+            "pub fn conds(a: bool, b: bool, opt: Option<i32>) -> i32 {\n",
+            "    if !(a || b) { return 0; }\n",
+            "    match opt { Some(v) if v > 0 && a => v, _ => 1 }\n",
+            "}\n",
+            "#[cfg(test)]\nmod tests { use super::*; #[test] fn t() { if true && false {} } }\n",
+        ),
+    );
+    write_file(
+        &root,
+        "go.mod",
+        "module example.com/p7edge\n\ngo 1.22\n",
+    );
+    write_file(
+        &root,
+        "pkg/store.go",
+        concat!(
+            "package pkg\n",
+            "import (\n",
+            "  \"fmt\"\n",
+            ")\n",
+            "const RawDoc = `if a && b { return }`\n",
+            "type Store struct { items map[string]int; count int }\n",
+            "func (s *Store) Drop(k string) { delete(s.items, k) }\n",
+            "func (s *Store) Reset() { *s = Store{} }\n",
+            "func (s Store) ReadOnly(x int) int { if x > 0 { return s.count }; return 0 }\n",
+            "func UseAnon(x int) int {\n",
+            "  f := func(y int) int { if y > 0 && y < 10 { return y }; return 0 }\n",
+            "  _ = fmt.Sprint(x)\n",
+            "  return f(x)\n",
+            "}\n",
+        ),
+    );
+    let res = run_full_scan(&root, &default_file_cfg()).expect("p7 pure rs/go edge scan");
+    assert!(
+        !res.smells.iter().any(|s| s.kind == "pass-through-wrapper" && s.symbol == "not_pt"),
+        "`1 + helper(s).len()` must not be flagged as pass-through: {:?}",
+        res.smells
+    );
+    let rs_mod = &res.modules["src/lib"];
+    // conds: 1 + if(1) + ||(1) + match(1) + &&(1) = 5; helper: 1 (|&&b| is NOT &&); not_pt: 1 -> total_cc = 5
+    assert_eq!(rs_mod.cyclomatic_complexity, 5, "Rust CC mismatch: {rs_mod:?}");
+    let go_mod = &res.modules["pkg/store"];
+    // ReadOnly: +1 (if); UseAnon anon func: +1 (if), +1 (&&); RawDoc backtick ignored -> total_cc = 4
+    assert_eq!(go_mod.cyclomatic_complexity, 4, "Go CC mismatch: {go_mod:?}");
+    let _ = fs::remove_dir_all(&root);
+}

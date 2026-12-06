@@ -1,343 +1,628 @@
-//! Pure Go tree-sitter syntax helpers (selector chains, parameters, pass-through, type inference; Layer 1).
+//! Pure-Rust Go syntax/declaration helpers over `extract_go_lex` token streams (Layer 2).
 
 use rustc_hash::FxHashSet as HashSet;
 
-use tree_sitter::Node;
+use crate::ast_helpers::{
+    format_method_call_type, is_mutating_method, is_readonly_method, unwrap_type_name, TypeEnv,
+    CALL_TYPE_PREFIX,
+};
+pub use crate::extract_go_lex::{
+    go_can_end_stmt, go_slice_text, lex_go, strip_go_quotes, GoTok, GoTokKind,
+};
 
-use crate::ast_helpers::{node_text, unwrap_type_name};
-
-/// Strip surrounding double or raw backtick quotes from a Go import path literal.
-pub fn strip_go_quotes(s: &str) -> &str {
-    let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('`') && t.ends_with('`')))
-    {
-        &t[1..t.len() - 1]
-    } else {
-        t
+/// Parse a Go `import` declaration (single or grouped `import ( ... )`), returning `(specs, next_i)`.
+/// Each spec is `(path, alias, start_tok_idx)`.
+pub fn collect_go_import_entries(
+    toks: &[GoTok],
+    src: &str,
+    i: usize,
+    end: usize,
+) -> (Vec<(String, String, usize)>, usize) {
+    let mut specs = Vec::new();
+    let parse_one = |mut cur: usize, lim: usize, out: &mut Vec<(String, String, usize)>| -> usize {
+        while cur < lim && toks[cur].kind == GoTokKind::Semi { cur += 1; }
+        if cur >= lim { return lim; }
+        let start = cur;
+        let mut alias = String::new();
+        if cur + 1 < lim && matches!(toks[cur].kind, GoTokKind::Ident | GoTokKind::Dot) && toks[cur + 1].kind == GoTokKind::Str {
+            alias = toks[cur].text(src).to_string();
+            cur += 1;
+        }
+        if cur < lim && toks[cur].kind == GoTokKind::Str {
+            let path = strip_go_quotes(toks[cur].text(src)).to_string();
+            if !path.is_empty() { out.push((path, alias, start)); }
+            return cur + 1;
+        }
+        cur + 1
+    };
+    if i < end && toks[i].kind == GoTokKind::LParen {
+        let close = toks[i].close as usize;
+        if close < end {
+            let mut cur = i + 1;
+            while cur < close { cur = parse_one(cur, close, &mut specs); }
+            return (specs, close + 1);
+        }
+        return (specs, end);
     }
+    let next = parse_one(i, end, &mut specs);
+    (specs, next)
 }
 
-/// Decompose a Go selector/index chain (`q.Items[0].Buf`) into `(root_ident, [field1, ...])`.
-pub fn go_selector_chain(node: Node<'_>, src: &[u8]) -> Option<(String, Vec<String>)> {
-    let mut parts = Vec::new();
-    let mut cur = node;
-    for _ in 0..16 {
-        match cur.kind() {
-            "selector_expression" => {
-                let fld = cur.child_by_field_name("field")?;
-                parts.push(node_text(fld, src).to_string());
-                cur = cur.child_by_field_name("operand")?;
-            }
-            "index_expression" => cur = cur.child_by_field_name("operand")?,
-            "parenthesized_expression" | "unary_expression" => cur = cur.named_child(0)?,
-            "identifier" => {
-                parts.reverse();
-                return Some((node_text(cur, src).to_string(), parts));
-            }
-            _ => return None,
+/// Parse package-level `var` / `const` declarations (single or grouped), returning `(names_with_tok, next_i)`.
+pub fn collect_go_pkg_var_names(
+    toks: &[GoTok],
+    src: &str,
+    i: usize,
+    end: usize,
+) -> (Vec<(String, usize)>, usize) {
+    let mut names = Vec::new();
+    let parse_one = |mut cur: usize, lim: usize, out: &mut Vec<(String, usize)>| -> usize {
+        while cur < lim && toks[cur].kind == GoTokKind::Semi { cur += 1; }
+        if cur >= lim { return lim; }
+        let e = find_go_stmt_end(toks, cur, lim);
+        let mut k = cur;
+        while k < e && toks[k].kind == GoTokKind::Ident {
+            let nm = toks[k].text(src);
+            if nm != "_" { out.push((nm.to_string(), k)); }
+            k += 1;
+            if k < e && toks[k].kind == GoTokKind::Comma { k += 1; } else { break; }
         }
+        if e < lim && toks[e].kind == GoTokKind::Semi { e + 1 } else { e.max(cur + 1) }
+    };
+    if i < end && toks[i].kind == GoTokKind::LParen {
+        let close = toks[i].close as usize;
+        if close < end {
+            let mut cur = i + 1;
+            while cur < close { cur = parse_one(cur, close, &mut names); }
+            return (names, close + 1);
+        }
+        return (names, end);
     }
-    None
+    let next = parse_one(i, end, &mut names);
+    (names, next)
 }
 
-/// Extract individual `(param_name, unwrapped_type)` pairs from a Go `parameter_list`.
-pub fn extract_go_params(plist: Node<'_>, src: &[u8]) -> Vec<(String, String)> {
-    let mut params = Vec::new();
-    let mut cur = plist.walk();
-    for ch in plist.named_children(&mut cur) {
-        if !matches!(ch.kind(), "parameter_declaration" | "variadic_parameter_declaration") {
-            continue;
+fn skip_go_func_type(toks: &[GoTok], src: &str, mut i: usize, end: usize) -> usize {
+    if i < end && toks[i].kind == GoTokKind::LParen {
+        let c = toks[i].close as usize;
+        i = if c < end { c + 1 } else { return end };
+    }
+    if i < end && !toks[i].nl_before {
+        if toks[i].kind == GoTokKind::LParen {
+            let c = toks[i].close as usize;
+            return if c < end { c + 1 } else { end };
         }
-        let ty = ch
-            .child_by_field_name("type")
-            .map(|t| unwrap_type_name(node_text(t, src)))
-            .unwrap_or_default();
-        let mut names = Vec::new();
-        let mut ncur = ch.walk();
-        for sub in ch.children_by_field_name("name", &mut ncur) {
-            names.push(node_text(sub, src).to_string());
+        if !matches!(toks[i].kind, GoTokKind::Comma | GoTokKind::RParen | GoTokKind::LBrace | GoTokKind::Semi | GoTokKind::Eq) {
+            return skip_go_type(toks, src, i, end);
         }
+    }
+    i
+}
+
+/// Skip a Go type expression starting at `i` (up to `end`), returning the token index immediately after it.
+pub fn skip_go_type(toks: &[GoTok], src: &str, mut i: usize, end: usize) -> usize {
+    while i < end {
+        match toks[i].kind {
+            GoTokKind::Star | GoTokKind::Ellipsis => i += 1,
+            GoTokKind::LBracket => {
+                let c = toks[i].close as usize;
+                i = if c < end { c + 1 } else { return end };
+            }
+            GoTokKind::Other if toks[i].text(src) == "<" => i += 1,
+            GoTokKind::Ident => match toks[i].text(src) {
+                "map" => {
+                    i += 1;
+                    if i < end && toks[i].kind == GoTokKind::LBracket {
+                        let c = toks[i].close as usize;
+                        i = if c < end { c + 1 } else { return end };
+                    }
+                }
+                "chan" => i += 1,
+                "struct" | "interface" => {
+                    i += 1;
+                    if i < end && toks[i].kind == GoTokKind::LBrace {
+                        let c = toks[i].close as usize;
+                        return if c < end { c + 1 } else { end };
+                    }
+                    return i;
+                }
+                "func" => return skip_go_func_type(toks, src, i + 1, end),
+                _ => {
+                    i += 1;
+                    if i + 1 < end && toks[i].kind == GoTokKind::Dot && toks[i + 1].kind == GoTokKind::Ident {
+                        i += 2;
+                    }
+                    if i < end && toks[i].kind == GoTokKind::LBracket {
+                        let c = toks[i].close as usize;
+                        if c < end { i = c + 1; }
+                    }
+                    return i;
+                }
+            },
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Extract grouped `(param_name, unwrapped_type)` pairs from a Go `(open..close)` parameter list.
+pub fn extract_go_params_tokens(toks: &[GoTok], src: &str, open: usize, close: usize) -> Vec<(String, String)> {
+    let mut items: Vec<(Vec<String>, String)> = Vec::new();
+    let mut cur_names: Vec<String> = Vec::new();
+    let mut i = open + 1;
+    while i < close {
+        let p_start = i;
+        let mut p_end = i;
+        while p_end < close && toks[p_end].kind != GoTokKind::Comma {
+            if matches!(toks[p_end].kind, GoTokKind::LParen | GoTokKind::LBracket | GoTokKind::LBrace) {
+                let c = toks[p_end].close as usize;
+                if c < close { p_end = c + 1; continue; }
+            }
+            p_end += 1;
+        }
+        if p_start < p_end {
+            // Single ident without type -> grouped parameter name waiting for a following typed param (or unnamed type if last!)
+            if p_start + 1 == p_end && toks[p_start].kind == GoTokKind::Ident {
+                cur_names.push(toks[p_start].text(src).to_string());
+            } else if toks[p_start].kind == GoTokKind::Ident
+                && p_start + 1 < p_end
+                && !matches!(toks[p_start].text(src), "map" | "chan" | "func" | "struct" | "interface")
+                && toks[p_start + 1].kind != GoTokKind::Dot
+                && toks[p_start + 1].kind != GoTokKind::LBracket
+            {
+                cur_names.push(toks[p_start].text(src).to_string());
+                let ty = unwrap_type_name(go_slice_text(toks, src, p_start + 1, p_end));
+                items.push((std::mem::take(&mut cur_names), ty));
+            } else {
+                // Flush any preceding single-ident entries as unnamed types (e.g. `(int, *Foo)`)
+                for nm in cur_names.drain(..) {
+                    items.push((Vec::new(), unwrap_type_name(&nm)));
+                }
+                let ty = unwrap_type_name(go_slice_text(toks, src, p_start, p_end));
+                items.push((Vec::new(), ty));
+            }
+        }
+        i = if p_end < close && toks[p_end].kind == GoTokKind::Comma { p_end + 1 } else { p_end };
+    }
+    for nm in cur_names {
+        items.push((Vec::new(), unwrap_type_name(&nm)));
+    }
+    let mut out = Vec::new();
+    for (names, ty) in items {
         if names.is_empty() {
-            params.push((String::new(), ty));
+            out.push((String::new(), ty));
         } else {
             for nm in names {
-                params.push((nm, ty.clone()));
+                out.push((nm, ty.clone()));
             }
-        }
-    }
-    params
-}
-
-/// Extract declared return type from a Go function or method (`(*Queue, error)` -> `"Queue"`).
-pub fn extract_go_return_type(fn_node: Node<'_>, src: &[u8]) -> String {
-    let Some(res) = fn_node.child_by_field_name("result") else {
-        return String::new();
-    };
-    if res.kind() == "parameter_list" {
-        for (_, ty) in extract_go_params(res, src) {
-            if !ty.is_empty() {
-                return ty;
-            }
-        }
-        String::new()
-    } else {
-        unwrap_type_name(node_text(res, src))
-    }
-}
-
-/// Return true if a Go method receiver parameter list uses a pointer receiver (`(p *Type)`).
-pub fn is_go_pointer_receiver(recv: Node<'_>, src: &[u8]) -> bool {
-    let mut cur = recv.walk();
-    for ch in recv.named_children(&mut cur) {
-        if ch.kind() == "parameter_declaration" {
-            if let Some(ty) = ch.child_by_field_name("type") {
-                if ty.kind() == "pointer_type" || node_text(ty, src).trim_start().starts_with('*') {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Collect `(path, alias, line)` tuples from a Go `import_declaration` AST node.
-pub fn collect_go_import_specs(node: Node<'_>, src: &[u8]) -> Vec<(String, String, usize)> {
-    let mut out = Vec::new();
-    let mut stack = vec![node];
-    while let Some(cur) = stack.pop() {
-        if cur.kind() == "import_spec" {
-            let path = cur
-                .child_by_field_name("path")
-                .map(|p| strip_go_quotes(node_text(p, src)).to_string())
-                .unwrap_or_default();
-            if path.is_empty() {
-                continue;
-            }
-            let alias = cur
-                .child_by_field_name("name")
-                .map(|n| node_text(n, src).trim().to_string())
-                .unwrap_or_default();
-            out.push((path, alias, cur.start_position().row + 1));
-            continue;
-        }
-        let mut c = cur.walk();
-        let children: Vec<_> = cur.named_children(&mut c).collect();
-        for ch in children.into_iter().rev() {
-            stack.push(ch);
         }
     }
     out
 }
 
-/// Infer a Go expression's concrete type from composite literals (`&Queue{}`) or `@call:<target>` sentinel.
-pub fn infer_go_expr_type(
-    expr: Node<'_>,
-    src: &[u8],
-    types: &crate::ast_helpers::TypeEnv,
-    owner: &str,
-    recv_var: &str,
-) -> Option<String> {
-    let cur = if expr.kind() == "unary_expression" {
-        expr.child_by_field_name("operand")?
-    } else {
-        expr
-    };
-    match cur.kind() {
-        "composite_literal" => {
-            let t = unwrap_type_name(node_text(cur.child_by_field_name("type")?, src));
-            if t.is_empty() { None } else { Some(t) }
-        }
-        "call_expression" => {
-            let func = cur.child_by_field_name("function")?;
-            match func.kind() {
-                "identifier" => {
-                    let nm = node_text(func, src).trim();
-                    if nm.is_empty() {
-                        None
-                    } else {
-                        Some(format!("{}{nm}", crate::ast_helpers::CALL_TYPE_PREFIX))
-                    }
-                }
-                "selector_expression" => {
-                    let (root, parts) = go_selector_chain(func, src)?;
-                    if parts.len() == 1 {
-                        let own_ov = (!recv_var.is_empty() && root == recv_var).then_some(owner);
-                        crate::ast_helpers::format_method_call_type(types, &root, own_ov, (".", &parts[0]))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+/// Return true if a Go receiver parameter list `(open..close)` uses a pointer receiver (`*Type`).
+pub fn is_go_pointer_receiver_tokens(toks: &[GoTok], open: usize, close: usize) -> bool {
+    toks[open + 1..close].iter().any(|t| t.kind == GoTokKind::Star)
 }
 
-/// Detect whether a Go function/method body is a trivial 1:1 forwarding pass-through call.
-pub fn check_go_pass_through(
-    body: Node<'_>,
-    src: &[u8],
+/// Walk backwards from `idx` (inclusive) to parse a Go selector/index chain (`q.Items[0].Buf`); returns `(root, parts, start_idx)`.
+pub fn go_selector_chain_back(
+    toks: &[GoTok],
+    src: &str,
+    mut idx: usize,
+    min_idx: usize,
+) -> Option<(String, Vec<String>, usize)> {
+    let mut parts = Vec::new();
+    for _ in 0..24 {
+        while idx > min_idx && matches!(toks[idx].kind, GoTokKind::RBracket | GoTokKind::RParen) {
+            let open = toks[idx].close as usize;
+            if open < min_idx || open >= idx { return None; }
+            if toks[idx].kind == GoTokKind::RBracket {
+                if open == min_idx { return None; }
+                idx = open - 1;
+            } else {
+                if open > min_idx && toks[open - 1].kind == GoTokKind::Ident { return None; }
+                if idx > open + 1 { idx -= 1; } else { return None; }
+            }
+        }
+        if toks[idx].kind != GoTokKind::Ident { return None; }
+        let seg = toks[idx].text(src);
+        if idx >= min_idx + 2 && toks[idx - 1].kind == GoTokKind::Dot {
+            parts.push(seg.to_string());
+            idx -= 2;
+        } else {
+            let mut cs = idx;
+            while cs > min_idx && matches!(toks[cs - 1].kind, GoTokKind::Star | GoTokKind::LParen) { cs -= 1; }
+            parts.reverse();
+            return Some((seg.to_string(), parts, cs));
+        }
+    }
+    None
+}
+
+/// Infer a Go expression's concrete type (`&Queue{}`, `Queue{}`, `NewX()`, `recv.Get()`) from token range `(s, e)`.
+pub fn infer_go_expr_tokens(
+    toks: &[GoTok],
+    src: &str,
+    range: (usize, usize),
+    types: &TypeEnv,
+    owner_recv: (&str, &str),
+) -> Option<String> {
+    let (mut s, e) = range;
+    while s < e && matches!(toks[s].kind, GoTokKind::And | GoTokKind::Star) { s += 1; }
+    if s >= e { return None; }
+    if toks[e - 1].kind == GoTokKind::RBrace {
+        let open = toks[e - 1].close as usize;
+        if open > s && open < e {
+            let t = unwrap_type_name(go_slice_text(toks, src, s, open));
+            return (!t.is_empty()).then_some(t);
+        }
+    }
+    if toks[e - 1].kind != GoTokKind::RParen { return None; }
+    let open = toks[e - 1].close as usize;
+    if open <= s || open >= e { return None; }
+    if open == s + 1 && toks[s].kind == GoTokKind::Ident {
+        let nm = toks[s].text(src);
+        return (!nm.is_empty()).then(|| format!("{CALL_TYPE_PREFIX}{nm}"));
+    }
+    let (root, parts, cs) = go_selector_chain_back(toks, src, open - 1, s)?;
+    if cs == s && parts.len() == 1 {
+        let (owner, recv_var) = owner_recv;
+        let own_ov = (!recv_var.is_empty() && root == recv_var).then_some(owner);
+        return format_method_call_type(types, &root, own_ov, (".", &parts[0]));
+    }
+    None
+}
+
+/// Detect whether a Go function/method token body `{ open..close }` is a trivial 1:1 forwarding pass-through call.
+pub fn check_go_pass_through_tokens(
+    toks: &[GoTok],
+    src: &str,
+    body_range: (usize, usize),
     param_names: &HashSet<String>,
     recv_name: Option<&str>,
 ) -> Option<String> {
-    let mut stmts = Vec::new();
-    let mut cur = body.walk();
-    for ch in body.named_children(&mut cur) {
-        if ch.kind() != "comment" {
-            stmts.push(ch);
+    let (mut s, mut e) = (body_range.0 + 1, body_range.1);
+    while s < e && toks[s].kind == GoTokKind::Semi { s += 1; }
+    while e > s && toks[e - 1].kind == GoTokKind::Semi { e -= 1; }
+    if s >= e { return None; }
+    // Must be a single statement (no internal top-level `;` or ASI newline break)
+    let mut k = s;
+    while k < e {
+        if k > s && (toks[k].kind == GoTokKind::Semi || (toks[k].nl_before && go_can_end_stmt(toks[k - 1].kind))) {
+            return None;
         }
+        if matches!(toks[k].kind, GoTokKind::LParen | GoTokKind::LBracket | GoTokKind::LBrace) {
+            let c = toks[k].close as usize;
+            if c < e { k = c + 1; continue; } else { return None; }
+        }
+        k += 1;
     }
-    if stmts.len() != 1 {
+    if toks[s].kind == GoTokKind::Ident && toks[s].text(src) == "return" { s += 1; }
+    if s >= e || toks[e - 1].kind != GoTokKind::RParen { return None; }
+    let args_open = toks[e - 1].close as usize;
+    if args_open <= s || args_open >= e { return None; }
+
+    let (callee_txt, is_recv_field, recv_param) =
+        classify_go_pt_callee(toks, src, (s, args_open), param_names, recv_name)?;
+    let (total_args, seen_len) = verify_go_pt_args(toks, src, (args_open + 1, e - 1), param_names, recv_param)?;
+    let expected = param_names.len();
+    if (expected == 0 && !is_recv_field) || total_args != expected || seen_len != expected {
         return None;
     }
-    let expr = match stmts[0].kind() {
-        "return_statement" => {
-            let list = stmts[0].named_child(0)?;
-            if list.kind() == "expression_list" {
-                if list.named_child_count() != 1 {
-                    return None;
-                }
-                list.named_child(0)?
-            } else {
-                list
-            }
-        }
-        "call_expression" => stmts[0],
-        _ => return None,
-    };
-    if expr.kind() != "call_expression" {
-        return None;
+    Some(callee_txt)
+}
+
+fn classify_go_pt_callee(
+    toks: &[GoTok],
+    src: &str,
+    range: (usize, usize),
+    param_names: &HashSet<String>,
+    recv_name: Option<&str>,
+) -> Option<(String, bool, Option<String>)> {
+    let (s, args_open) = range;
+    let callee_txt = go_slice_text(toks, src, s, args_open).trim();
+    if callee_txt.is_empty() { return None; }
+    if args_open == s + 1 && toks[s].kind == GoTokKind::Ident {
+        return Some((callee_txt.to_string(), false, None));
     }
-    let callee = expr.child_by_field_name("function")?;
-    let callee_txt = node_text(callee, src).trim();
-    if callee_txt.is_empty() {
-        return None;
+    let (root, ps, cs) = go_selector_chain_back(toks, src, args_open - 1, s)?;
+    if cs != s || ps.is_empty() { return None; }
+    if recv_name == Some(root.as_str()) {
+        if ps.len() < 2 { return None; }
+        let method = ps.last().map(String::as_str).unwrap_or("");
+        if is_mutating_method("go", method) || is_readonly_method(method) { return None; }
+        return Some((callee_txt.to_string(), true, None));
     }
-    let mut is_recv_field = false;
-    let mut recv_param: Option<String> = None;
-    match callee.kind() {
-        "identifier" => {}
-        "selector_expression" => {
-            let (root, ps) = go_selector_chain(callee, src)?;
-            if recv_name == Some(root.as_str()) {
-                if ps.len() < 2 {
-                    return None;
-                }
-                let method = ps.last().map(String::as_str).unwrap_or("");
-                if crate::ast_helpers::is_mutating_method("go", method)
-                    || crate::ast_helpers::is_readonly_method(method)
-                {
-                    return None;
-                }
-                is_recv_field = true;
-            } else if param_names.contains(&root) && ps.len() == 1 {
-                recv_param = Some(root);
-            }
-        }
-        _ => return None,
-    }
-    let args = expr.child_by_field_name("arguments")?;
+    let recv_param = (param_names.contains(&root) && ps.len() == 1).then_some(root);
+    Some((callee_txt.to_string(), false, recv_param))
+}
+
+fn verify_go_pt_args(
+    toks: &[GoTok],
+    src: &str,
+    arg_range: (usize, usize),
+    param_names: &HashSet<String>,
+    recv_param: Option<String>,
+) -> Option<(usize, usize)> {
     let mut seen: HashSet<String> = HashSet::default();
     let mut total_args = 0usize;
     if let Some(rp) = recv_param {
         seen.insert(rp);
         total_args += 1;
     }
-    let mut acur = args.walk();
-    for arg in args.named_children(&mut acur) {
-        if arg.kind() == "comment" {
-            continue;
+    let (mut ai, end) = arg_range;
+    while ai < end {
+        let a_start = ai;
+        while ai < end && toks[ai].kind != GoTokKind::Comma {
+            if matches!(toks[ai].kind, GoTokKind::LParen | GoTokKind::LBracket | GoTokKind::LBrace) {
+                let c = toks[ai].close as usize;
+                if c < end { ai = c + 1; continue; } else { return None; }
+            }
+            ai += 1;
         }
-        let id = node_text(arg, src);
-        if arg.kind() != "identifier" || !param_names.contains(id) || !seen.insert(id.to_string()) {
-            return None;
-        }
+        let mut a_end = ai;
+        if ai < end && toks[ai].kind == GoTokKind::Comma { ai += 1; }
+        if a_start >= a_end { continue; }
+        if a_end > a_start + 1 && toks[a_end - 1].kind == GoTokKind::Ellipsis { a_end -= 1; }
+        if a_start + 1 != a_end || toks[a_start].kind != GoTokKind::Ident { return None; }
+        let id = toks[a_start].text(src);
+        if !param_names.contains(id) || !seen.insert(id.to_string()) { return None; }
         total_args += 1;
     }
-    let expected = param_names.len();
-    if (expected == 0 && !is_recv_field) || total_args != expected || seen.len() != expected {
-        return None;
-    }
-    Some(callee_txt.to_string())
+    Some((total_args, seen.len()))
 }
 
-/// Pre-cached `u16` tree-sitter-go node kind & field IDs (zero string FFI on hot AST walks).
-pub struct GoKindIds {
-    pub block: u16,
-    pub statement_list: u16,
-    pub func_literal: u16,
-    pub if_statement: u16,
-    pub for_statement: u16,
-    pub expression_case: u16,
-    pub type_case: u16,
-    pub communication_case: u16,
-    pub binary_expression: u16,
-    pub assignment_statement: u16,
-    pub inc_statement: u16,
-    pub dec_statement: u16,
-    pub call_expression: u16,
-    pub composite_literal: u16,
-    pub qualified_type: u16,
-    pub type_identifier: u16,
-    pub identifier: u16,
-    pub selector_expression: u16,
-    pub var_declaration: u16,
-    pub short_var_declaration: u16,
-    pub var_spec: u16,
-    pub unary_expression: u16,
-    pub f_left: u16,
-    pub f_right: u16,
-    pub f_operator: u16,
-    pub f_function: u16,
-    pub f_arguments: u16,
-    pub f_type: u16,
-    pub f_package: u16,
-    pub f_name: u16,
-    pub f_operand: u16,
-    pub f_value: u16,
+/// Parsed signature and body bounds of a Go top-level function or method.
+pub struct ParsedGoFunc {
+    pub is_method: bool,
+    pub owner: String,
+    pub recv_var: String,
+    pub is_ptr_recv: bool,
+    pub name: String,
+    pub params: Vec<(String, String)>,
+    pub res_range: (usize, usize),
+    pub body_bounds: Option<(usize, usize)>,
+    pub end_tok: usize,
+    pub next_i: usize,
 }
 
-pub fn go_kind_ids() -> &'static GoKindIds {
-    static IDS: std::sync::OnceLock<GoKindIds> = std::sync::OnceLock::new();
-    IDS.get_or_init(|| {
-        let lang: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
-        let k = |s: &str| lang.id_for_node_kind(s, true);
-        let f = |s: &str| lang.field_id_for_name(s).map(|n| n.get()).unwrap_or(0);
-        GoKindIds {
-            block: k("block"),
-            statement_list: k("statement_list"),
-            func_literal: k("func_literal"),
-            if_statement: k("if_statement"),
-            for_statement: k("for_statement"),
-            expression_case: k("expression_case"),
-            type_case: k("type_case"),
-            communication_case: k("communication_case"),
-            binary_expression: k("binary_expression"),
-            assignment_statement: k("assignment_statement"),
-            inc_statement: k("inc_statement"),
-            dec_statement: k("dec_statement"),
-            call_expression: k("call_expression"),
-            composite_literal: k("composite_literal"),
-            qualified_type: k("qualified_type"),
-            type_identifier: k("type_identifier"),
-            identifier: k("identifier"),
-            selector_expression: k("selector_expression"),
-            var_declaration: k("var_declaration"),
-            short_var_declaration: k("short_var_declaration"),
-            var_spec: k("var_spec"),
-            unary_expression: k("unary_expression"),
-            f_left: f("left"),
-            f_right: f("right"),
-            f_operator: f("operator"),
-            f_function: f("function"),
-            f_arguments: f("arguments"),
-            f_type: f("type"),
-            f_package: f("package"),
-            f_name: f("name"),
-            f_operand: f("operand"),
-            f_value: f("value"),
+/// Parse a Go `func [(recv)] Name[T](params) [result] { body }` header.
+pub fn parse_go_func_sig(toks: &[GoTok], src: &str, kw: usize, end: usize) -> Option<ParsedGoFunc> {
+    let mut i = kw + 1;
+    let (mut is_method, mut owner, mut recv_var, mut is_ptr_recv) = (false, String::new(), String::new(), false);
+    if i < end && toks[i].kind == GoTokKind::LParen {
+        let rc = toks[i].close as usize;
+        if rc >= end { return None; }
+        is_method = true;
+        is_ptr_recv = is_go_pointer_receiver_tokens(toks, i, rc);
+        if let Some((rn, rt)) = extract_go_params_tokens(toks, src, i, rc).into_iter().next() {
+            if !rt.is_empty() {
+                owner = rt;
+                recv_var = rn;
+            }
         }
+        i = rc + 1;
+    }
+    if i >= end || toks[i].kind != GoTokKind::Ident { return None; }
+    let name = toks[i].text(src).to_string();
+    i += 1;
+    if i < end && toks[i].kind == GoTokKind::LBracket {
+        let c = toks[i].close as usize;
+        if c < end { i = c + 1; } else { return None; }
+    }
+    let params = if i < end && toks[i].kind == GoTokKind::LParen {
+        let pc = toks[i].close as usize;
+        if pc >= end { return None; }
+        let p = extract_go_params_tokens(toks, src, i, pc);
+        i = pc + 1;
+        p
+    } else {
+        Vec::new()
+    };
+    let res_start = i;
+    while i < end && toks[i].kind != GoTokKind::LBrace && !toks[i].nl_before {
+        if matches!(toks[i].kind, GoTokKind::LParen | GoTokKind::LBracket) {
+            let c = toks[i].close as usize;
+            i = if c < end { c + 1 } else { end };
+        } else {
+            i += 1;
+        }
+    }
+    let res_end = i;
+    let body_bounds = (i < end && toks[i].kind == GoTokKind::LBrace)
+        .then(|| toks[i].close as usize)
+        .filter(|&bc| bc < end)
+        .map(|bc| (i, bc));
+    let end_tok = body_bounds.map(|(_, c)| c).unwrap_or_else(|| i.saturating_sub(1).max(kw));
+    let next_i = body_bounds.map(|(_, c)| c + 1).unwrap_or(i);
+    Some(ParsedGoFunc {
+        is_method, owner, recv_var, is_ptr_recv, name, params,
+        res_range: (res_start, res_end), body_bounds, end_tok, next_i,
     })
+}
+
+/// Find the end of a Go statement inside a block (respecting `;` and ASI newlines).
+pub fn find_go_stmt_end(toks: &[GoTok], start: usize, end: usize) -> usize {
+    let mut i = start;
+    while i < end {
+        if i > start && toks[i].nl_before && go_can_end_stmt(toks[i - 1].kind) { return i; }
+        match toks[i].kind {
+            GoTokKind::Semi => return i,
+            GoTokKind::LParen | GoTokKind::LBracket | GoTokKind::LBrace => {
+                let c = toks[i].close as usize;
+                i = if c < end { c + 1 } else { end };
+            }
+            _ => i += 1,
+        }
+    }
+    end
+}
+
+/// Find the first top-level token matching `target` in `s..e`.
+pub fn find_go_top_level(toks: &[GoTok], s: usize, e: usize, target: GoTokKind) -> Option<usize> {
+    let mut i = s;
+    while i < e {
+        if toks[i].kind == target { return Some(i); }
+        if matches!(toks[i].kind, GoTokKind::LParen | GoTokKind::LBracket | GoTokKind::LBrace) {
+            let c = toks[i].close as usize;
+            i = if c < e { c + 1 } else { e };
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Split `s..e` by top-level commas.
+pub fn split_go_commas(toks: &[GoTok], s: usize, e: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = s;
+    while i < e {
+        let cur_s = i;
+        while i < e && toks[i].kind != GoTokKind::Comma {
+            if matches!(toks[i].kind, GoTokKind::LParen | GoTokKind::LBracket | GoTokKind::LBrace) {
+                let c = toks[i].close as usize;
+                i = if c < e { c + 1 } else { e };
+            } else {
+                i += 1;
+            }
+        }
+        if cur_s < i { out.push((cur_s, i)); }
+        if i < e && toks[i].kind == GoTokKind::Comma { i += 1; }
+    }
+    out
+}
+
+/// Parsed field lines inside a Go `struct { ... }` block: `(field_names, type_start, type_end, unwrapped_type)`.
+pub fn parse_go_struct_fields(
+    toks: &[GoTok],
+    src: &str,
+    start: usize,
+    end: usize,
+) -> Vec<(Vec<String>, usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end {
+        while i < end && toks[i].kind == GoTokKind::Semi { i += 1; }
+        if i >= end { break; }
+        let fs = i;
+        let mut fe = i + 1;
+        while fe < end && toks[fe].kind != GoTokKind::Semi && !toks[fe].nl_before {
+            if matches!(toks[fe].kind, GoTokKind::LParen | GoTokKind::LBracket | GoTokKind::LBrace) {
+                let c = toks[fe].close as usize;
+                if c < end { fe = c + 1; continue; }
+            }
+            fe += 1;
+        }
+        let mut line_end = fe;
+        if line_end > fs && toks[line_end - 1].kind == GoTokKind::Str { line_end -= 1; }
+        let mut k = fs;
+        let mut fnames = Vec::new();
+        while k < line_end && toks[k].kind == GoTokKind::Ident {
+            if k + 1 < line_end && toks[k + 1].kind == GoTokKind::Comma {
+                fnames.push(toks[k].text(src).to_string());
+                k += 2;
+            } else {
+                break;
+            }
+        }
+        if k < line_end && toks[k].kind == GoTokKind::Ident && k + 1 < line_end
+            && !matches!(toks[k + 1].kind, GoTokKind::Dot | GoTokKind::LBracket)
+        {
+            fnames.push(toks[k].text(src).to_string());
+            let ty_s = k + 1;
+            let ty = unwrap_type_name(go_slice_text(toks, src, ty_s, line_end));
+            out.push((fnames, ty_s, line_end, ty));
+        } else {
+            out.push((Vec::new(), fs, line_end, String::new()));
+        }
+        i = fe;
+    }
+    out
+}
+
+/// Collect Go type reference spans `(qual, callee, tok_idx)` from a type token range `start..end`.
+pub fn collect_go_type_spans(toks: &[GoTok], src: &str, start: usize, end: usize) -> Vec<(String, String, usize)> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end {
+        if toks[i].kind == GoTokKind::Ident {
+            let w = toks[i].text(src);
+            if matches!(w, "map" | "chan" | "func" | "struct" | "interface") { i += 1; continue; }
+            if i + 2 < end && toks[i + 1].kind == GoTokKind::Dot && toks[i + 2].kind == GoTokKind::Ident {
+                let t = unwrap_type_name(go_slice_text(toks, src, i, i + 3));
+                let (q, c) = match t.rsplit_once('.') { Some((q, c)) => (q, c), None => ("", t.as_str()) };
+                out.push((q.to_string(), c.to_string(), i));
+                i += 3;
+                continue;
+            }
+            let t = unwrap_type_name(w);
+            if !t.is_empty() { out.push((String::new(), t, i)); }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Local `(var, type)` bindings and optional explicit type range from one Go statement.
+pub type GoLocalBindings = (Vec<(String, String)>, Option<(usize, usize)>);
+
+/// Extract local variable `(name, inferred_type)` bindings and optional explicit type range from a Go statement.
+pub fn parse_go_local_bindings(
+    toks: &[GoTok],
+    src: &str,
+    range: (usize, usize),
+    types: &TypeEnv,
+    owner_recv: (&str, &str),
+) -> GoLocalBindings {
+    let (s, e) = range;
+    let mut out = Vec::new();
+    if s >= e { return (out, None); }
+    if toks[s].kind == GoTokKind::Ident && toks[s].text(src) == "var" {
+        let mut k = s + 1;
+        let mut names = Vec::new();
+        while k < e && toks[k].kind == GoTokKind::Ident {
+            names.push(toks[k].text(src).to_string());
+            k += 1;
+            if k < e && toks[k].kind == GoTokKind::Comma { k += 1; } else { break; }
+        }
+        let eq = (k..e).find(|&idx| toks[idx].kind == GoTokKind::Eq);
+        let ty_end = eq.unwrap_or(e);
+        let explicit = (k < ty_end).then_some((k, ty_end));
+        let mut ty = if k < ty_end { unwrap_type_name(go_slice_text(toks, src, k, ty_end)) } else { String::new() };
+        if ty.is_empty() {
+            if let Some(eq_i) = eq {
+                ty = infer_go_expr_tokens(toks, src, (eq_i + 1, e), types, owner_recv).unwrap_or_default();
+            }
+        }
+        if !ty.is_empty() { for nm in names { out.push((nm, ty.clone())); } }
+        return (out, explicit);
+    }
+    if let Some(ce) = find_go_top_level(toks, s, e, GoTokKind::ColonEq) {
+        let lhs: Vec<&str> = (s..ce).filter(|&k| toks[k].kind == GoTokKind::Ident).map(|k| toks[k].text(src)).collect();
+        for (l, (rs, re)) in lhs.into_iter().zip(split_go_commas(toks, ce + 1, e)) {
+            if let Some(ty) = infer_go_expr_tokens(toks, src, (rs, re), types, owner_recv) {
+                out.push((l.to_string(), ty));
+            }
+        }
+    }
+    (out, None)
+}
+
+/// Locate the `{ open, close }` block of an anonymous Go `func(...) { ... }` literal starting after `func`.
+pub fn find_go_func_lit_body(toks: &[GoTok], mut j: usize, end: usize) -> Option<(usize, usize)> {
+    while j < end && toks[j].kind != GoTokKind::LBrace {
+        if matches!(toks[j].kind, GoTokKind::LParen | GoTokKind::LBracket) {
+            let c = toks[j].close as usize;
+            j = if c < end { c + 1 } else { end };
+        } else {
+            j += 1;
+        }
+    }
+    if j < end && toks[j].kind == GoTokKind::LBrace {
+        let c = toks[j].close as usize;
+        if c < end { return Some((j, c)); }
+    }
+    None
 }

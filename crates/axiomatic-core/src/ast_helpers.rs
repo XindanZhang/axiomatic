@@ -1,9 +1,6 @@
-//! Shared tree-sitter parsing pool, scoped type environment, and AST helpers (Layer 1).
-
-use std::cell::RefCell;
+//! Shared scoped type environment, symbol deduplicator, and pure-Rust AST helpers (Layer 1).
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::semantic_types::FileSemantics;
 
@@ -73,45 +70,6 @@ impl RefDeduper {
         }
         self.seen.insert(self.buf.clone())
     }
-}
-
-/// Supported tree-sitter AST languages in `axiomatic-core` (Python uses `ruff`, TS/JS uses `oxc`, Rust uses `rustc_lexer`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum TreeLang {
-    Go,
-}
-
-fn tree_language(lang: TreeLang) -> Language {
-    match lang {
-        TreeLang::Go => tree_sitter_go::LANGUAGE.into(),
-    }
-}
-
-thread_local! {
-    static TL_PARSER: RefCell<(Option<TreeLang>, Parser)> = RefCell::new((None, Parser::new()));
-}
-
-/// Parse `text` with a reusable thread-local `tree-sitter::Parser` (panic-safe on malformed input).
-pub fn parse_tree(lang: TreeLang, text: &str) -> Option<Tree> {
-    if text.is_empty() {
-        return None;
-    }
-    TL_PARSER.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.0 != Some(lang) {
-            if slot.1.set_language(&tree_language(lang)).is_err() {
-                return None;
-            }
-            slot.0 = Some(lang);
-        }
-        slot.1.parse(text, None)
-    })
-}
-
-/// Extract UTF-8 slice for a tree-sitter AST node without panicking.
-#[inline]
-pub fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
-    node.utf8_text(src).unwrap_or("")
 }
 
 /// Return true if `method` is a known state-mutating method called on an interior field container.

@@ -17,6 +17,7 @@ pub mod dsm_eval;
 pub mod dsm_types;
 pub mod extract_batch;
 pub mod extract_go;
+pub mod extract_go_lex;
 pub mod extract_go_syntax;
 pub mod extract_polyglot;
 pub mod extract_python;
