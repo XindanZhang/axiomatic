@@ -9,11 +9,10 @@ use crate::semantic_types::SemanticReport;
 
 const INTRA_MODULE_TANGLE_MIN_SYMBOLS: usize = 8;
 
-struct SymNode {
+#[derive(Copy, Clone)]
+struct SymNodeRef {
     file_idx: usize,
-    rel_path: String,
-    module_id: String,
-    display: String,
+    sym_idx: usize,
     line: usize,
 }
 
@@ -63,10 +62,12 @@ fn resolve_unqualified_sym(
     if let Some(&si) = index.top_sym_by_file[src_fi].get(callee) {
         return sym_id_map.get(&(src_fi, si)).copied();
     }
-    if let Some(pkg_k) = go_pkg_key(src_sf) {
-        if let Some(&tfi) = index.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(callee)) {
-            if let Some(&si) = index.top_sym_by_file[tfi].get(callee) {
-                return sym_id_map.get(&(tfi, si)).copied();
+    if !index.go_pkg_syms.is_empty() {
+        if let Some(pkg_k) = go_pkg_key(src_sf) {
+            if let Some(&tfi) = index.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(callee)) {
+                if let Some(&si) = index.top_sym_by_file[tfi].get(callee) {
+                    return sym_id_map.get(&(tfi, si)).copied();
+                }
             }
         }
     }
@@ -83,10 +84,12 @@ fn resolve_self_member_sym(
     if let Some(&si) = index.member_sym_by_file[src_fi].get(member) {
         return sym_id_map.get(&(src_fi, si)).copied();
     }
-    if let Some(pkg_k) = go_pkg_key(&source_files[src_fi]) {
-        if let Some(&tfi) = index.go_pkg_members.get(&pkg_k).and_then(|m| m.get(member)) {
-            if let Some(&si) = index.member_sym_by_file[tfi].get(member) {
-                return sym_id_map.get(&(tfi, si)).copied();
+    if !index.go_pkg_members.is_empty() {
+        if let Some(pkg_k) = go_pkg_key(&source_files[src_fi]) {
+            if let Some(&tfi) = index.go_pkg_members.get(&pkg_k).and_then(|m| m.get(member)) {
+                if let Some(&si) = index.member_sym_by_file[tfi].get(member) {
+                    return sym_id_map.get(&(tfi, si)).copied();
+                }
             }
         }
     }
@@ -127,9 +130,11 @@ fn resolve_qualified_sym(
         }
     }
     if let Some((tfi, tsi)) = index.resolve_type_in_file(source_files, src_fi, qualifier) {
-        let member = format!("{}.{callee}", source_files[tfi].semantics.symbols[tsi].name);
-        if let Some(id) = resolve_self_member_sym(source_files, index, sym_id_map, tfi, &member) {
-            return Some(id);
+        if !index.member_sym_by_file[tfi].is_empty() || !index.go_pkg_members.is_empty() {
+            let member = format!("{}.{callee}", source_files[tfi].semantics.symbols[tsi].name);
+            if let Some(id) = resolve_self_member_sym(source_files, index, sym_id_map, tfi, &member) {
+                return Some(id);
+            }
         }
         return sym_id_map.get(&(tfi, tsi)).copied();
     }
@@ -154,52 +159,75 @@ fn resolve_target_sym(
     resolve_qualified_sym(source_files, index, sym_id_map, src_fi, (qualifier, callee))
 }
 
+fn sym_display(sf: &ExtractedFileData, sym_idx: usize) -> String {
+    let sym = &sf.semantics.symbols[sym_idx];
+    if sym.owner.is_empty() {
+        sym.name.clone()
+    } else {
+        format!("{}.{}", sym.owner, sym.name)
+    }
+}
+
 /// Build the cross-file symbol dependency graph, run Tarjan SCC, and emit `symbol-tangle` smells.
 pub fn analyze_symbol_tangles(
     source_files: &mut [ExtractedFileData],
     index: &SemanticIndex,
     report: &mut SemanticReport,
 ) {
-    let mut nodes: Vec<SymNode> = Vec::new();
-    let mut sym_id_map: HashMap<(usize, usize), u32> = HashMap::new();
-    let mut caller_lookup: HashMap<(usize, String), (u32, String)> = HashMap::new();
-
-    for (fi, sf) in source_files.iter().enumerate() {
-        if !sf.semantics.has_ast_semantics {
-            continue;
-        }
-        for (si, sym) in sf.semantics.symbols.iter().enumerate() {
-            let id = nodes.len() as u32;
-            let display = if sym.owner.is_empty() {
-                sym.name.clone()
-            } else {
-                format!("{}.{}", sym.owner, sym.name)
-            };
-            sym_id_map.insert((fi, si), id);
-            caller_lookup
-                .entry((fi, display.clone()))
-                .or_insert_with(|| (id, sym.owner.clone()));
-            nodes.push(SymNode {
-                file_idx: fi,
-                rel_path: sf.rel_path.clone(),
-                module_id: sf.module_id.clone(),
-                display,
-                line: sym.line,
-            });
-        }
-    }
-
-    if nodes.is_empty() {
+    let total_syms: usize = source_files
+        .iter()
+        .filter(|sf| sf.semantics.has_ast_semantics)
+        .map(|sf| sf.semantics.symbols.len())
+        .sum();
+    if total_syms == 0 {
         return;
     }
 
-    let mut edges: Vec<(u32, u32, i64)> = Vec::new();
+    let mut nodes: Vec<SymNodeRef> = Vec::with_capacity(total_syms);
+    let mut sym_id_map: HashMap<(usize, usize), u32> = HashMap::with_capacity(total_syms);
+    let mut caller_top: Vec<HashMap<&str, u32>> = Vec::with_capacity(source_files.len());
+    let mut caller_mem: Vec<HashMap<(&str, &str), u32>> = Vec::with_capacity(source_files.len());
+
     for (fi, sf) in source_files.iter().enumerate() {
         if !sf.semantics.has_ast_semantics {
+            caller_top.push(HashMap::new());
+            caller_mem.push(HashMap::new());
             continue;
         }
+        let mut top_m = HashMap::with_capacity(sf.semantics.symbols.len());
+        let mut mem_m = HashMap::new();
+        for (si, sym) in sf.semantics.symbols.iter().enumerate() {
+            let id = nodes.len() as u32;
+            sym_id_map.insert((fi, si), id);
+            if sym.owner.is_empty() {
+                top_m.entry(sym.name.as_str()).or_insert(id);
+            } else {
+                mem_m.entry((sym.owner.as_str(), sym.name.as_str())).or_insert(id);
+            }
+            nodes.push(SymNodeRef {
+                file_idx: fi,
+                sym_idx: si,
+                line: sym.line,
+            });
+        }
+        caller_top.push(top_m);
+        caller_mem.push(mem_m);
+    }
+
+    let mut edges: Vec<(u32, u32, i64)> = Vec::with_capacity(total_syms);
+    for (fi, sf) in source_files.iter().enumerate() {
+        if !sf.semantics.has_ast_semantics || sf.semantics.symbol_refs.is_empty() {
+            continue;
+        }
+        let top_m = &caller_top[fi];
+        let mem_m = &caller_mem[fi];
         for sr in &sf.semantics.symbol_refs {
-            let Some(&(src_id, ref caller_owner)) = caller_lookup.get(&(fi, sr.caller.clone())) else {
+            let found = if let Some((own, meth)) = sr.caller.split_once('.') {
+                mem_m.get(&(own, meth)).map(|&id| (id, own))
+            } else {
+                top_m.get(sr.caller.as_str()).map(|&id| (id, ""))
+            };
+            let Some((src_id, caller_owner)) = found else {
                 continue;
             };
             if let Some(tgt_id) = resolve_target_sym(
@@ -224,45 +252,57 @@ pub fn analyze_symbol_tangles(
         if comp.len() < 2 {
             continue;
         }
-        let mut comp_nodes: Vec<&SymNode> = comp.iter().map(|&u| &nodes[u as usize]).collect();
+        let mut comp_nodes: Vec<(usize, &str, &str, String, usize)> = comp
+            .iter()
+            .map(|&u| {
+                let nr = nodes[u as usize];
+                let sf = &source_files[nr.file_idx];
+                (
+                    nr.file_idx,
+                    sf.rel_path.as_str(),
+                    sf.module_id.as_str(),
+                    sym_display(sf, nr.sym_idx),
+                    nr.line,
+                )
+            })
+            .collect();
         comp_nodes.sort_by(|a, b| {
-            a.rel_path
-                .cmp(&b.rel_path)
-                .then_with(|| a.line.cmp(&b.line))
-                .then_with(|| a.display.cmp(&b.display))
+            a.1.cmp(b.1)
+                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| a.3.cmp(&b.3))
         });
 
         let files: Vec<String> = comp_nodes
             .iter()
-            .map(|n| n.rel_path.clone())
+            .map(|n| n.1.to_string())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         let modules: Vec<String> = comp_nodes
             .iter()
-            .map(|n| n.module_id.clone())
+            .map(|n| n.2.to_string())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         let labels: Vec<String> = comp_nodes
             .iter()
-            .map(|n| format!("{}:{}", n.module_id, n.display))
+            .map(|n| format!("{}:{}", n.2, n.3))
             .collect();
         let preview: Vec<&str> = labels.iter().take(4).map(String::as_str).collect();
         let ellipsis = if labels.len() > 4 { " <-> ..." } else { "" };
         let sym_label = format!("{}{ellipsis}", preview.join(" <-> "));
-        let anchor = comp_nodes[0];
+        let anchor = &comp_nodes[0];
 
         if files.len() > 1 {
             report
                 .symbol_cycles
                 .push((modules.clone(), files.clone(), labels));
             tangle_smells.push((
-                anchor.file_idx,
+                anchor.0,
                 CodeSmellData {
                     kind: "symbol-tangle".to_string(),
-                    file: anchor.rel_path.clone(),
-                    line: anchor.line,
+                    file: anchor.1.to_string(),
+                    line: anchor.4,
                     symbol: sym_label.clone(),
                     detail: format!(
                         "Cross-file symbol cycle ({} mutually dependent symbols across {} files): {sym_label}. Break with Dependency Inversion, leaf contract, or coordinator.",
@@ -274,16 +314,16 @@ pub fn analyze_symbol_tangles(
             ));
         } else if comp_nodes.len() >= INTRA_MODULE_TANGLE_MIN_SYMBOLS {
             tangle_smells.push((
-                anchor.file_idx,
+                anchor.0,
                 CodeSmellData {
                     kind: "symbol-tangle".to_string(),
-                    file: anchor.rel_path.clone(),
-                    line: anchor.line,
+                    file: anchor.1.to_string(),
+                    line: anchor.4,
                     symbol: sym_label.clone(),
                     detail: format!(
                         "Intra-module symbol tangle ({} mutually cyclic symbols in `{}`): {sym_label}. Extract cohesive sub-layers to break mutual coupling.",
                         comp_nodes.len(),
-                        anchor.rel_path
+                        anchor.1
                     ),
                     connascence_level: "structural".to_string(),
                 },

@@ -128,7 +128,7 @@ fn build_resolved_import_map(
 
     let mut resolved = Vec::with_capacity(source_files.len());
     for sf in source_files {
-        let mut by_target: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_target: HashMap<String, Vec<usize>> = HashMap::with_capacity(sf.imports.len());
         for imp in &sf.imports {
             let targets = resolve_import_for_file(sf, imp, idx);
             if targets.is_empty() {
@@ -168,24 +168,31 @@ pub fn scan_repository(
     let (granularity, file_to_module) = resolve_granularity(&paths, &config.level);
 
     let mut cache = ExtractionCache::open(repo_root, config.use_cache);
-    let mut by_rel: HashMap<String, ExtractedFileData> = HashMap::with_capacity(walk.source_files.len());
     let mut uncached_tasks: Vec<(String, String, String)> = Vec::new();
+    let mut cached_indices: Vec<usize> = Vec::new();
 
-    for disc in &walk.source_files {
-        let mod_id = &file_to_module[&disc.rel_path];
-        if config.use_cache {
-            if let Some(hit) = cache.get(
-                &disc.rel_path,
-                disc.mtime_ns,
-                disc.size,
-                config.include_tests,
-                mod_id,
-            ) {
-                by_rel.insert(disc.rel_path.clone(), hit);
-                continue;
-            }
+    for (i, disc) in walk.source_files.iter().enumerate() {
+        if config.use_cache && cache.matches(&disc.rel_path, disc.mtime_ns, disc.size, config.include_tests) {
+            cached_indices.push(i);
+        } else {
+            let mod_id = &file_to_module[&disc.rel_path];
+            uncached_tasks.push((disc.rel_path.clone(), disc.language.clone(), mod_id.clone()));
         }
-        uncached_tasks.push((disc.rel_path.clone(), disc.language.clone(), mod_id.clone()));
+    }
+
+    let mut by_rel: HashMap<String, ExtractedFileData> = HashMap::with_capacity(walk.source_files.len());
+    let all_warm = uncached_tasks.is_empty();
+    for i in cached_indices {
+        let disc = &walk.source_files[i];
+        let mod_id = &file_to_module[&disc.rel_path];
+        let hit = if all_warm {
+            cache.take(&disc.rel_path, config.include_tests, mod_id)
+        } else {
+            cache.get(&disc.rel_path, disc.mtime_ns, disc.size, config.include_tests, mod_id)
+        };
+        if let Some(sf) = hit {
+            by_rel.insert(disc.rel_path.clone(), sf);
+        }
     }
 
     if !uncached_tasks.is_empty() {
@@ -201,15 +208,18 @@ pub fn scan_repository(
             }
             by_rel.insert(item.rel_path, item.file);
         }
+        cache.save();
     }
-    cache.save();
 
     let mut source_files: Vec<ExtractedFileData> = walk
         .source_files
         .iter()
         .filter_map(|d| by_rel.remove(&d.rel_path))
         .collect();
-    let all_files: HashSet<String> = source_files.iter().map(|sf| sf.rel_path.clone()).collect();
+    let mut all_files: HashSet<String> = HashSet::with_capacity(source_files.len());
+    for sf in &source_files {
+        all_files.insert(sf.rel_path.clone());
+    }
     let mut idx = build_resolution_indexes(repo_root, &source_files, &all_files, &walk);
     let resolved_map = build_resolved_import_map(&source_files, &mut idx);
 

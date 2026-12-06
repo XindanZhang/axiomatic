@@ -47,9 +47,11 @@ fn check_single_field_access(
     if !sym.is_stateful || sym.is_dto || sym.is_abstract {
         return None;
     }
-    let method_key = format!("{}.{}", sym.name, site.field);
-    if index.member_sym_by_file[owner_fi].contains_key(&method_key) {
-        return None;
+    if !index.member_sym_by_file[owner_fi].is_empty() {
+        let method_key = format!("{}.{}", sym.name, site.field);
+        if index.member_sym_by_file[owner_fi].contains_key(&method_key) {
+            return None;
+        }
     }
     if !sym.fields.is_empty() && !sym.fields.contains(&site.field) && !site.field.starts_with('_') {
         return None;
@@ -78,19 +80,18 @@ pub fn run_field_leak_and_wrapper_checks(
     let mut new_smells: Vec<(usize, CodeSmellData)> = Vec::new();
     let mut seen_leaks: HashSet<(usize, usize, String)> = HashSet::new();
 
-    for src_fi in 0..source_files.len() {
-        if !source_files[src_fi].semantics.has_ast_semantics {
+    for (src_fi, sf) in source_files.iter().enumerate() {
+        if !sf.semantics.has_ast_semantics || sf.semantics.field_accesses.is_empty() {
             continue;
         }
-        let accesses = source_files[src_fi].semantics.field_accesses.clone();
-        for site in &accesses {
+        for site in &sf.semantics.field_accesses {
             if let Some((_, owner_mod, smell)) =
                 check_single_field_access(source_files, index, src_fi, site)
             {
                 if seen_leaks.insert((src_fi, site.line, smell.symbol.clone())) {
                     report
                         .field_leak_edges
-                        .insert((source_files[src_fi].module_id.clone(), owner_mod));
+                        .insert((sf.module_id.clone(), owner_mod));
                     new_smells.push((src_fi, smell));
                 }
             }
@@ -98,12 +99,12 @@ pub fn run_field_leak_and_wrapper_checks(
     }
 
     let mut clear_pt: Vec<(usize, usize)> = Vec::new();
-    for fi in 0..source_files.len() {
-        if !source_files[fi].semantics.has_ast_semantics {
+    for (fi, sf) in source_files.iter().enumerate() {
+        if !sf.semantics.has_ast_semantics {
             continue;
         }
-        let rel = &source_files[fi].rel_path;
-        for (si, sym) in source_files[fi].semantics.symbols.iter().enumerate() {
+        let rel = &sf.rel_path;
+        for (si, sym) in sf.semantics.symbols.iter().enumerate() {
             if !sym.is_public || !sym.is_pass_through {
                 continue;
             }
@@ -151,7 +152,7 @@ pub fn run_field_leak_and_wrapper_checks(
         source_files[fi].smells.push(smell);
     }
 
-    let mut mod_all_ast: HashMap<String, bool> = HashMap::new();
+    let mut mod_all_ast: HashMap<&str, bool> = HashMap::with_capacity(source_files.len());
     for sf in source_files.iter_mut() {
         let pt_cnt = sf
             .semantics
@@ -164,13 +165,13 @@ pub fn run_field_leak_and_wrapper_checks(
             *report.module_pass_throughs.entry(sf.module_id.clone()).or_insert(0) += pt_cnt;
         }
         mod_all_ast
-            .entry(sf.module_id.clone())
+            .entry(sf.module_id.as_str())
             .and_modify(|v| *v &= sf.semantics.has_ast_semantics)
             .or_insert(sf.semantics.has_ast_semantics);
     }
     for (m, covered) in mod_all_ast {
         if covered {
-            report.covered_modules.insert(m);
+            report.covered_modules.insert(m.to_string());
         }
     }
 }
@@ -216,19 +217,12 @@ fn is_import_site_contract_only(
     if !tgt_sf.semantics.has_ast_semantics {
         return tgt_sf.abstract_symbols > 0 && tgt_sf.concrete_symbols == 0;
     }
-    let bindings: Vec<_> = source_files[src_fi]
-        .semantics
-        .import_bindings
-        .iter()
-        .filter(|ib| ib.line == imp.line && ib.raw_target == imp.raw_target)
-        .collect();
-    if bindings.is_empty() {
-        return tgt_sf.semantics.is_schema_file;
-    }
-    if bindings.iter().all(|ib| ib.is_type_only) {
-        return true;
-    }
-    for ib in bindings {
+    let mut matched_any = false;
+    for ib in &source_files[src_fi].semantics.import_bindings {
+        if ib.line != imp.line || ib.raw_target != imp.raw_target {
+            continue;
+        }
+        matched_any = true;
         if ib.is_type_only {
             continue;
         }
@@ -257,11 +251,15 @@ fn is_import_site_contract_only(
             return false;
         }
     }
+    if !matched_any {
+        return tgt_sf.semantics.is_schema_file;
+    }
     true
 }
 
-struct SemEdgeAccum {
-    sites: HashMap<(String, usize, String, String), String>,
+struct SemEdgeAccum<'a> {
+    sites: HashMap<(&'a str, usize, &'a str, &'a str), &'a str>,
+    owned_sites: Vec<DependencyEvidence>,
     intrusive: bool,
     contract_only: bool,
 }
@@ -273,7 +271,7 @@ pub fn build_semantic_module_edges(
     go_same_pkg: Vec<(usize, usize, DependencyEvidence, String)>,
     report: &SemanticReport,
 ) -> Vec<DependencyEdge> {
-    let mut pairs: BTreeMap<(String, String), SemEdgeAccum> = BTreeMap::new();
+    let mut pairs: BTreeMap<(&str, &str), SemEdgeAccum<'_>> = BTreeMap::new();
 
     for (src_fi, sf) in source_files.iter().enumerate() {
         for imp in &sf.imports {
@@ -289,15 +287,16 @@ pub fn build_semantic_module_edges(
                 let contract =
                     !intr && is_import_site_contract_only(source_files, index, src_fi, tgt_fi, imp);
                 let acc = pairs
-                    .entry((sf.module_id.clone(), tgt_sf.module_id.clone()))
+                    .entry((sf.module_id.as_str(), tgt_sf.module_id.as_str()))
                     .or_insert_with(|| SemEdgeAccum {
                         sites: HashMap::with_capacity(1),
+                        owned_sites: Vec::new(),
                         intrusive: false,
                         contract_only: true,
                     });
                 acc.sites.insert(
-                    (sf.rel_path.clone(), imp.line, tgt_sf.rel_path.clone(), imp.raw_target.clone()),
-                    imp.kind.clone(),
+                    (sf.rel_path.as_str(), imp.line, tgt_sf.rel_path.as_str(), imp.raw_target.as_str()),
+                    imp.kind.as_str(),
                 );
                 acc.intrusive |= intr;
                 acc.contract_only &= contract;
@@ -306,35 +305,49 @@ pub fn build_semantic_module_edges(
     }
 
     for (src_fi, tgt_fi, ev, sym_name) in go_same_pkg {
-        let src_mod = source_files[src_fi].module_id.clone();
-        let tgt_mod = source_files[tgt_fi].module_id.clone();
+        let src_mod = source_files[src_fi].module_id.as_str();
+        let tgt_mod = source_files[tgt_fi].module_id.as_str();
         let is_contract = index.top_sym_by_file[tgt_fi]
             .get(&sym_name)
             .is_some_and(|&si| is_contract_symbol(&source_files[tgt_fi].semantics.symbols[si]));
         let acc = pairs.entry((src_mod, tgt_mod)).or_insert_with(|| SemEdgeAccum {
             sites: HashMap::with_capacity(1),
+            owned_sites: Vec::new(),
             intrusive: false,
             contract_only: true,
         });
-        acc.sites
-            .entry((ev.source_file, ev.line, ev.target_file, ev.raw_import))
-            .or_insert(ev.kind);
+        let dup = acc.sites.contains_key(&(
+            ev.source_file.as_str(),
+            ev.line,
+            ev.target_file.as_str(),
+            ev.raw_import.as_str(),
+        )) || acc.owned_sites.iter().any(|o| {
+            o.source_file == ev.source_file
+                && o.line == ev.line
+                && o.target_file == ev.target_file
+                && o.raw_import == ev.raw_import
+        });
+        if !dup {
+            acc.owned_sites.push(ev);
+        }
         acc.contract_only &= is_contract;
     }
 
+    let has_any_leaks = !report.field_leak_edges.is_empty();
     let mut edges = Vec::with_capacity(pairs.len());
     for ((src, dst), acc) in pairs {
-        let mut evidences: Vec<DependencyEvidence> = acc
-            .sites
-            .into_iter()
-            .map(|((source_file, line, target_file, raw_import), kind)| DependencyEvidence {
-                source_file,
-                target_file,
+        let mut evidences: Vec<DependencyEvidence> =
+            Vec::with_capacity(acc.sites.len() + acc.owned_sites.len());
+        for ((source_file, line, target_file, raw_import), kind) in acc.sites {
+            evidences.push(DependencyEvidence {
+                source_file: source_file.to_string(),
+                target_file: target_file.to_string(),
                 line,
-                raw_import,
-                kind,
-            })
-            .collect();
+                raw_import: raw_import.to_string(),
+                kind: kind.to_string(),
+            });
+        }
+        evidences.extend(acc.owned_sites);
         if evidences.len() > 1 {
             evidences.sort_by(|a, b| {
                 a.source_file
@@ -344,7 +357,8 @@ pub fn build_semantic_module_edges(
                     .then_with(|| a.raw_import.cmp(&b.raw_import))
             });
         }
-        let has_leak = report.field_leak_edges.contains(&(src.clone(), dst.clone()));
+        let has_leak =
+            has_any_leaks && report.field_leak_edges.contains(&(src.to_string(), dst.to_string()));
         let strength = if acc.intrusive || has_leak {
             "intrusive"
         } else if acc.contract_only {
@@ -353,10 +367,10 @@ pub fn build_semantic_module_edges(
             "model"
         };
         let weight = evidences.len();
-        let distance = tree_distance(&src, &dst);
+        let distance = tree_distance(src, dst);
         edges.push(DependencyEdge {
-            source: src,
-            target: dst,
+            source: src.to_string(),
+            target: dst.to_string(),
             weight,
             evidences,
             is_upper_triangle: false,

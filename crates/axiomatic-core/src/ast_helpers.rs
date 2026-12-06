@@ -1,10 +1,79 @@
-//! Shared tree-sitter parsing pool and AST semantic classification helpers (Layer 1).
+//! Shared tree-sitter parsing pool, scoped type environment, and AST helpers (Layer 1).
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::semantic_types::FileSemantics;
+
+/// Sentinel prefix stored in `FieldAccessSite.receiver_type` for single-hop call-assigned locals.
+pub const CALL_TYPE_PREFIX: &str = "@call:";
+
+/// Scoped variable-to-type map using an undo log (zero `HashMap::clone()` per block/function).
+#[derive(Default)]
+pub struct TypeEnv {
+    map: HashMap<String, String>,
+    undo: Vec<(String, Option<String>)>,
+}
+
+impl TypeEnv {
+    #[inline]
+    pub fn mark(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn insert(&mut self, key: String, val: String) {
+        let prev = self.map.insert(key.clone(), val);
+        self.undo.push((key, prev));
+    }
+
+    pub fn rollback(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            if let Some((k, prev)) = self.undo.pop() {
+                if let Some(v) = prev {
+                    self.map.insert(k, v);
+                } else {
+                    self.map.remove(&k);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.map.get(key).map(String::as_str)
+    }
+
+    /// Return concrete receiver type only (excluding deferred `"@call:..."` targets).
+    #[inline]
+    pub fn get_concrete(&self, key: &str) -> Option<&str> {
+        self.get(key).filter(|v| !v.starts_with(CALL_TYPE_PREFIX))
+    }
+}
+
+/// Allocation-light deduplicator for `(caller, qualifier, callee)` symbol references.
+#[derive(Default)]
+pub struct RefDeduper {
+    seen: HashSet<String>,
+    buf: String,
+}
+
+impl RefDeduper {
+    pub fn insert(&mut self, caller: &str, qual: &str, callee: &str) -> bool {
+        self.buf.clear();
+        self.buf.reserve(caller.len() + qual.len() + callee.len() + 2);
+        self.buf.push_str(caller);
+        self.buf.push('\0');
+        self.buf.push_str(qual);
+        self.buf.push('\0');
+        self.buf.push_str(callee);
+        if self.seen.contains(&self.buf) {
+            return false;
+        }
+        self.seen.insert(self.buf.clone())
+    }
+}
 
 /// Supported tree-sitter AST languages in `axiomatic-core`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -303,20 +372,54 @@ fn strip_leading_rust_ref(mut s: &str) -> &str {
     }
 }
 
+fn find_top_level_char(s: &str, target: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        match b {
+            b'<' | b'[' | b'(' => depth += 1,
+            b'>' | b']' | b')' => depth = depth.saturating_sub(1),
+            c if c == target && depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn pick_non_null_union_arm(s: &str) -> Option<&str> {
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut found_pipe = false;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' | b'[' | b'(' => depth += 1,
+            b'>' | b']' | b')' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 => {
+                found_pipe = true;
+                let part = s[start..i].trim();
+                if !part.is_empty() && !matches!(part, "None" | "null" | "undefined" | "void") {
+                    return Some(part);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if found_pipe {
+        let part = s[start..].trim();
+        if !part.is_empty() && !matches!(part, "None" | "null" | "undefined" | "void") {
+            return Some(part);
+        }
+    }
+    None
+}
+
 fn unwrap_wrapper_generic(s: &str) -> Option<&str> {
     let (open, close) = if let Some(i) = s.find('[') {
-        if s.ends_with(']') {
-            (i, s.len() - 1)
-        } else {
-            return None;
-        }
+        if s.ends_with(']') { (i, s.len() - 1) } else { return None }
     } else {
         let i = s.find('<')?;
-        if s.ends_with('>') {
-            (i, s.len() - 1)
-        } else {
-            return None;
-        }
+        if s.ends_with('>') { (i, s.len() - 1) } else { return None }
     };
     let outer = s[..open].trim();
     let short_outer = outer.rsplit(['.', ':']).next().unwrap_or(outer);
@@ -324,7 +427,10 @@ fn unwrap_wrapper_generic(s: &str) -> Option<&str> {
         short_outer,
         "Optional"
             | "Annotated"
+            | "ClassVar"
+            | "Final"
             | "Option"
+            | "Result"
             | "Box"
             | "Arc"
             | "Rc"
@@ -338,13 +444,17 @@ fn unwrap_wrapper_generic(s: &str) -> Option<&str> {
             | "RwLockReadGuard"
             | "Pin"
             | "Promise"
+            | "Awaitable"
             | "Readonly"
             | "Partial"
             | "Required"
             | "NonNullable"
     ) {
         let inner = s[open + 1..close].trim();
-        let first = inner.split(',').next().unwrap_or("").trim();
+        let first = match find_top_level_char(inner, b',') {
+            Some(c) => inner[..c].trim(),
+            None => inner,
+        };
         if !first.is_empty() {
             return Some(first);
         }
@@ -352,18 +462,15 @@ fn unwrap_wrapper_generic(s: &str) -> Option<&str> {
     None
 }
 
-/// Normalize a type annotation (`&mut Box<TaskQueue>`, `Optional[store.Queue]`, `*pkg.Svc`) to its core type name.
-pub fn unwrap_type_name(raw: &str) -> String {
-    let mut cur = raw.trim().trim_matches(|c| c == '"' || c == '\'');
-    for _ in 0..5 {
+/// Normalize a type annotation (`Result<&mut Box<TaskQueue>, Err>`, `Promise<Queue | null>`) to its core type name,
+/// optionally substituting `Self` with `self_owner`.
+pub fn unwrap_type_name_with_self(raw: &str, self_owner: &str) -> String {
+    let mut cur = raw.trim().trim_start_matches("->").trim().trim_matches(|c| c == '"' || c == '\'');
+    for _ in 0..6 {
         cur = strip_leading_rust_ref(cur);
-        // Handle Python/TS union with None/null/undefined: `TaskQueue | None`
-        if cur.contains('|') && !cur.contains('<') && !cur.contains('[') {
-            if let Some(non_null) = cur.split('|').map(str::trim).find(|p| {
-                !p.is_empty() && !matches!(*p, "None" | "null" | "undefined" | "void")
-            }) {
-                cur = non_null;
-            }
+        if let Some(non_null) = pick_non_null_union_arm(cur) {
+            cur = non_null;
+            continue;
         }
         if let Some(inner) = unwrap_wrapper_generic(cur) {
             cur = inner;
@@ -371,75 +478,34 @@ pub fn unwrap_type_name(raw: &str) -> String {
         }
         break;
     }
-    // Strip trailing generic parameters on the concrete type itself (`Queue<T>` -> `Queue`)
     let base = cur
         .split(['<', '[', '(', '{', ' ', '\t', '\n'])
         .next()
         .unwrap_or("")
         .trim_end_matches('?');
+    if base == "Self" && !self_owner.is_empty() {
+        return self_owner.to_string();
+    }
     if base.is_empty()
         || matches!(
             base,
-            "int"
-                | "str"
-                | "float"
-                | "bool"
-                | "bytes"
-                | "None"
-                | "Any"
-                | "object"
-                | "dict"
-                | "list"
-                | "set"
-                | "tuple"
-                | "string"
-                | "number"
-                | "boolean"
-                | "void"
-                | "any"
-                | "unknown"
-                | "never"
-                | "null"
-                | "undefined"
-                | "usize"
-                | "isize"
-                | "i8"
-                | "i16"
-                | "i32"
-                | "i64"
-                | "i128"
-                | "u8"
-                | "u16"
-                | "u32"
-                | "u64"
-                | "u128"
-                | "f32"
-                | "f64"
-                | "char"
-                | "String"
-                | "Vec"
-                | "HashMap"
-                | "HashSet"
-                | "BTreeMap"
-                | "BTreeSet"
-                | "Result"
-                | "Option"
-                | "Self"
-                | "error"
-                | "byte"
-                | "rune"
-                | "uint"
-                | "int64"
-                | "int32"
-                | "uint64"
-                | "uint32"
-                | "float64"
-                | "float32"
+            "int" | "str" | "float" | "bool" | "bytes" | "None" | "Any" | "object" | "dict" | "list"
+                | "set" | "tuple" | "string" | "number" | "boolean" | "void" | "any" | "unknown"
+                | "never" | "null" | "undefined" | "usize" | "isize" | "i8" | "i16" | "i32" | "i64"
+                | "i128" | "u8" | "u16" | "u32" | "u64" | "u128" | "f32" | "f64" | "char" | "String"
+                | "Vec" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "Result" | "Option"
+                | "Self" | "error" | "byte" | "rune" | "uint" | "int64" | "int32" | "uint64"
+                | "uint32" | "float64" | "float32"
         )
     {
         return String::new();
     }
     base.to_string()
+}
+
+/// Normalize a type annotation (`&mut Box<TaskQueue>`, `Optional[store.Queue]`, `*pkg.Svc`) to its core type name.
+pub fn unwrap_type_name(raw: &str) -> String {
+    unwrap_type_name_with_self(raw, "")
 }
 
 /// Compute `op_public_symbols`, `pass_through_count`, and `is_schema_file` from `sem.symbols`.

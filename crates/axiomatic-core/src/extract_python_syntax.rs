@@ -1,56 +1,44 @@
-//! Pure Python AST semantic syntax helpers (annotations, decorators, class flags, pass-through; Layer 1).
+//! Pure Python AST syntax helpers (annotations, decorators, class flags, pass-through, line lookup; Layer 1).
 
 use std::collections::HashSet;
 
-use ruff_python_ast::{Expr, ParameterWithDefault, Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_python_ast::visitor::{walk_expr, Visitor};
+use ruff_python_ast::{
+    self as ast, Comprehension, Expr, ParameterWithDefault, Stmt, StmtClassDef, StmtFunctionDef,
+};
 
 use crate::ast_helpers::unwrap_type_name;
+use crate::line_scan::LineLocator;
+
+/// Return true if `name` is a Python dunder (`__init__`, `__all__`).
+#[inline]
+pub fn is_dunder(name: &str) -> bool {
+    name.starts_with("__") && name.ends_with("__")
+}
+
+/// Return true if `s` has at least one cased char and all cased chars are uppercase (`CONST_MAP`).
+pub fn py_is_upper(s: &str) -> bool {
+    let mut has_cased = false;
+    for ch in s.chars() {
+        if ch.is_lowercase() {
+            return false;
+        }
+        if ch.is_uppercase() {
+            has_cased = true;
+        }
+    }
+    has_cased
+}
 
 /// Return true if `name` is a Python built-in function/type (excluded from symbol-graph calls).
 pub fn is_py_builtin(name: &str) -> bool {
     matches!(
         name,
-        "len"
-            | "str"
-            | "int"
-            | "float"
-            | "bool"
-            | "bytes"
-            | "list"
-            | "dict"
-            | "set"
-            | "frozenset"
-            | "tuple"
-            | "sorted"
-            | "reversed"
-            | "enumerate"
-            | "zip"
-            | "map"
-            | "filter"
-            | "sum"
-            | "min"
-            | "max"
-            | "abs"
-            | "round"
-            | "all"
-            | "any"
-            | "isinstance"
-            | "issubclass"
-            | "hasattr"
-            | "getattr"
-            | "setattr"
-            | "delattr"
-            | "repr"
-            | "hash"
-            | "iter"
-            | "next"
-            | "open"
-            | "print"
-            | "super"
-            | "type"
-            | "range"
-            | "object"
-            | "cast"
+        "len" | "str" | "int" | "float" | "bool" | "bytes" | "list" | "dict" | "set" | "frozenset"
+            | "tuple" | "sorted" | "reversed" | "enumerate" | "zip" | "map" | "filter" | "sum"
+            | "min" | "max" | "abs" | "round" | "all" | "any" | "isinstance" | "issubclass"
+            | "hasattr" | "getattr" | "setattr" | "delattr" | "repr" | "hash" | "iter" | "next"
+            | "open" | "print" | "super" | "type" | "range" | "object" | "cast"
     )
 }
 
@@ -79,7 +67,7 @@ pub fn annotation_type_name(expr: &Expr) -> String {
         Expr::Subscript(sub) => {
             let outer = expr_to_dotted(&sub.value).unwrap_or_default();
             let short = outer.rsplit('.').next().unwrap_or(&outer);
-            if matches!(short, "Optional" | "Annotated" | "ClassVar" | "Final") {
+            if matches!(short, "Optional" | "Annotated" | "ClassVar" | "Final" | "Awaitable" | "Result") {
                 match sub.slice.as_ref() {
                     Expr::Tuple(t) => t.elts.first().map(annotation_type_name).unwrap_or_default(),
                     other => annotation_type_name(other),
@@ -113,6 +101,75 @@ pub fn py_attr_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
     None
 }
 
+/// Find the 1-based line of `def`/`async`/`class` after any preceding decorators.
+pub fn def_keyword_line(
+    range_start: usize,
+    name_start: usize,
+    last_dec_end: Option<usize>,
+    text: &str,
+    locator: &LineLocator,
+) -> usize {
+    let Some(after_dec) = last_dec_end else {
+        return locator.line_at(range_start);
+    };
+    if after_dec < name_start && name_start <= text.len() {
+        let bytes = text.as_bytes();
+        let mut i = after_dec;
+        while i < name_start {
+            match bytes[i] {
+                b' ' | b'\t' | b'\r' | b'\n' | b'\\' => i += 1,
+                b'#' => {
+                    while i < name_start && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                _ => return locator.line_at(i),
+            }
+        }
+    }
+    locator.line_at(name_start)
+}
+
+/// Count positional parameters excluding leading `self`/`cls`.
+pub fn positional_param_count(fn_def: &StmtFunctionDef) -> usize {
+    let params = &fn_def.parameters;
+    let total = params.posonlyargs.len() + params.args.len();
+    if total == 0 {
+        return 0;
+    }
+    let first_name = params
+        .posonlyargs
+        .first()
+        .or_else(|| params.args.first())
+        .map(|p| p.parameter.name.as_str());
+    if matches!(first_name, Some("self" | "cls")) {
+        total.saturating_sub(1)
+    } else {
+        total
+    }
+}
+
+/// Expression/pattern branch counter used for non-body headers (decorators, params, match patterns).
+pub struct ExprBranchCounter {
+    pub count: usize,
+}
+
+impl<'a> Visitor<'a> for ExprBranchCounter {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::If(_) => self.count += 1,
+            Expr::BoolOp(b) => self.count += b.values.len().saturating_sub(1),
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+
+    fn visit_comprehension(&mut self, comprehension: &'a Comprehension) {
+        self.count += 1;
+        ast::visitor::walk_comprehension(self, comprehension);
+    }
+}
+
 fn has_decorator(f: &StmtFunctionDef, target: &str) -> bool {
     for dec in &f.decorator_list {
         match &dec.expression {
@@ -138,13 +195,24 @@ pub fn is_exempt_py_decorator(f: &StmtFunctionDef) -> bool {
         || has_decorator(f, "deleter")
 }
 
-/// Classify a Python class's `(is_dc, is_frozen_dc, is_abstract, is_dto_base, base_names)`.
-pub fn classify_py_class(cls: &StmtClassDef) -> (bool, bool, bool, bool, Vec<String>) {
+/// Classification flags extracted from a Python class definition.
+pub struct PyClassFlags {
+    pub is_dc: bool,
+    pub is_frozen_dc: bool,
+    pub is_abstract: bool,
+    pub is_abstract_metric: bool,
+    pub is_dto_base: bool,
+    pub bases: Vec<String>,
+}
+
+/// Classify a Python class's dataclass, abstract, DTO-base flags, and base type names.
+pub fn classify_py_class(cls: &StmtClassDef) -> PyClassFlags {
     let mut is_dc = false;
     let mut is_frozen = false;
     for dec in &cls.decorator_list {
         match &dec.expression {
             Expr::Name(n) if n.id.as_str() == "dataclass" => is_dc = true,
+            Expr::Attribute(a) if a.attr.as_str() == "dataclass" => is_dc = true,
             Expr::Call(call) => {
                 let matched = match call.func.as_ref() {
                     Expr::Name(n) => n.id.as_str() == "dataclass",
@@ -166,6 +234,7 @@ pub fn classify_py_class(cls: &StmtClassDef) -> (bool, bool, bool, bool, Vec<Str
         }
     }
     let mut is_abs = false;
+    let mut is_abs_metric = false;
     let mut is_dto_b = false;
     let mut bases = Vec::new();
     if let Some(args) = &cls.arguments {
@@ -174,18 +243,14 @@ pub fn classify_py_class(cls: &StmtClassDef) -> (bool, bool, bool, bool, Vec<Str
             let short = bname.rsplit('.').next().unwrap_or(&bname);
             if matches!(short, "ABC" | "ABCMeta" | "Protocol" | "Generic" | "Interface") {
                 is_abs = true;
+                is_abs_metric = true;
             }
-            if matches!(
+            if matches!(short, "TypedDict" | "NamedTuple") {
+                is_abs_metric = true;
+                is_dto_b = true;
+            } else if matches!(
                 short,
-                "TypedDict"
-                    | "NamedTuple"
-                    | "Enum"
-                    | "IntEnum"
-                    | "StrEnum"
-                    | "Flag"
-                    | "IntFlag"
-                    | "Exception"
-                    | "BaseException"
+                "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag" | "Exception" | "BaseException"
             ) {
                 is_dto_b = true;
             }
@@ -199,6 +264,7 @@ pub fn classify_py_class(cls: &StmtClassDef) -> (bool, bool, bool, bool, Vec<Str
                 let short = mname.rsplit('.').next().unwrap_or(&mname);
                 if matches!(short, "ABC" | "ABCMeta" | "Protocol" | "Generic" | "Interface") {
                     is_abs = true;
+                    is_abs_metric = true;
                 }
             }
         }
@@ -207,20 +273,79 @@ pub fn classify_py_class(cls: &StmtClassDef) -> (bool, bool, bool, bool, Vec<Str
         if let Stmt::FunctionDef(f) = stmt {
             if has_decorator(f, "abstractmethod") {
                 is_abs = true;
+                is_abs_metric = true;
             }
         }
     }
-    (is_dc, is_frozen, is_abs, is_dto_b, bases)
+    PyClassFlags {
+        is_dc,
+        is_frozen_dc: is_frozen,
+        is_abstract: is_abs,
+        is_abstract_metric: is_abs_metric,
+        is_dto_base: is_dto_b,
+        bases,
+    }
 }
 
-/// Extract `(params, vararg, kwarg)` and detect trivial 1:1 Python pass-through wrappers.
+/// Collect string names listed in top-level `__all__ = [...]`.
+pub fn collect_dunder_all(body: &[Stmt]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for stmt in body {
+        if let Stmt::Assign(a) = stmt {
+            if a.targets
+                .iter()
+                .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == "__all__"))
+            {
+                let elts: &[Expr] = match a.value.as_ref() {
+                    Expr::List(l) => &l.elts,
+                    Expr::Tuple(t) => &t.elts,
+                    _ => &[],
+                };
+                for e in elts {
+                    if let Expr::StringLiteral(s) = e {
+                        out.insert(s.value.to_str().to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collect field names declared in `__slots__ = (...)`.
+pub fn collect_slots_fields(a: &ast::StmtAssign, field_set: &mut HashSet<String>, fields: &mut Vec<String>) {
+    if !a
+        .targets
+        .iter()
+        .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == "__slots__"))
+    {
+        return;
+    }
+    let elts: &[Expr] = match a.value.as_ref() {
+        Expr::Tuple(t) => &t.elts,
+        Expr::List(l) => &l.elts,
+        _ => &[],
+    };
+    for e in elts {
+        if let Expr::StringLiteral(s) = e {
+            let fnm = s.value.to_str().to_string();
+            if field_set.insert(fnm.clone()) {
+                fields.push(fnm);
+            }
+        }
+    }
+}
+
+/// Extract `(param_name, unwrapped_type)` pairs and detect trivial 1:1 Python pass-through wrappers.
 pub fn inspect_py_fn_signature(
     fn_def: &StmtFunctionDef,
     is_method: bool,
     check_pass_through: bool,
 ) -> (Vec<(String, String)>, Option<String>) {
     let params = &fn_def.parameters;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(
+        params.posonlyargs.len() + params.args.len() + params.kwonlyargs.len(),
+    );
     let push_p = |p: &ParameterWithDefault, out: &mut Vec<(String, String)>| {
         let nm = p.parameter.name.as_str().to_string();
         let ty = p.parameter.annotation.as_deref().map(annotation_type_name).unwrap_or_default();
@@ -246,7 +371,7 @@ pub fn inspect_py_fn_signature(
 }
 
 fn collect_py_forwarded_args<'a>(
-    call: &'a ruff_python_ast::ExprCall,
+    call: &'a ast::ExprCall,
     param_names: &HashSet<&str>,
     variadics: (Option<&str>, Option<&str>),
     seen: &mut HashSet<&'a str>,
@@ -311,7 +436,7 @@ fn detect_py_pass_through(
     };
     let callee_str = expr_to_dotted(&call.func)?;
     let last_seg = callee_str.rsplit('.').next().unwrap_or(&callee_str);
-    if is_py_builtin(last_seg) || (last_seg.starts_with("__") && last_seg.ends_with("__")) {
+    if is_py_builtin(last_seg) || is_dunder(last_seg) {
         return None;
     }
     let is_self_field = if is_method && callee_str.starts_with("self.") {

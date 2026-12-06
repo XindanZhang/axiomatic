@@ -1,12 +1,12 @@
 //! True AST Go extractor powered by `tree-sitter-go` (Layer 2).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use tree_sitter::Node;
 
 use crate::ast_helpers::{
     finalize_file_semantics, is_mutating_method, is_readonly_method, node_text, parse_tree,
-    unwrap_type_name, TreeLang,
+    unwrap_type_name, RefDeduper, TreeLang, TypeEnv,
 };
 use crate::extract_go_syntax::{
     check_go_pass_through, extract_go_params, go_selector_chain, infer_go_expr_type, strip_go_quotes,
@@ -23,12 +23,12 @@ fn is_go_exported(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_uppercase)
 }
 
+#[derive(Copy, Clone)]
 struct GoWalkEnv<'a> {
     scope: i32,
     caller: &'a str,
     owner: &'a str,
     recv_var: &'a str,
-    types: &'a HashMap<String, String>,
     depth: usize,
 }
 
@@ -38,7 +38,8 @@ struct GoExtractor<'a> {
     imports: Vec<RawImportData>,
     smells: Vec<CodeSmellData>,
     sem: FileSemantics,
-    seen_refs: HashSet<(String, String, String)>,
+    types: TypeEnv,
+    seen_refs: RefDeduper,
     stateful_types: HashSet<String>,
     pub_s: usize,
     priv_s: usize,
@@ -60,7 +61,8 @@ impl<'a> GoExtractor<'a> {
                 has_ast_semantics: true,
                 ..FileSemantics::default()
             },
-            seen_refs: HashSet::new(),
+            types: TypeEnv::default(),
+            seen_refs: RefDeduper::default(),
             stateful_types: HashSet::new(),
             pub_s: 0,
             priv_s: 0,
@@ -91,8 +93,7 @@ impl<'a> GoExtractor<'a> {
         if caller.is_empty() || callee.is_empty() {
             return;
         }
-        let key = (caller.to_string(), qual.to_string(), callee.to_string());
-        if self.seen_refs.insert(key) {
+        if self.seen_refs.insert(caller, qual, callee) {
             self.sem.symbol_refs.push(SymbolRef {
                 caller: caller.to_string(),
                 qualifier: qual.to_string(),
@@ -310,7 +311,7 @@ impl<'a> GoExtractor<'a> {
 
         let mut owner = String::new();
         let mut recv_var = String::new();
-        let mut local_types: HashMap<String, String> = HashMap::new();
+        let mark = self.types.mark();
         if is_method {
             if let Some(recv) = node.child_by_field_name("receiver") {
                 let rparams = extract_go_params(recv, self.src);
@@ -320,7 +321,7 @@ impl<'a> GoExtractor<'a> {
                         self.stateful_types.insert(rt.clone());
                         if !rn.is_empty() {
                             recv_var = rn.clone();
-                            local_types.insert(rn, rt.clone());
+                            self.types.insert(rn, rt);
                         }
                     }
                 }
@@ -359,7 +360,7 @@ impl<'a> GoExtractor<'a> {
         for (pn, pt) in &params {
             if !pt.is_empty() {
                 if !pn.is_empty() {
-                    local_types.insert(pn.clone(), pt.clone());
+                    self.types.insert(pn.clone(), pt.clone());
                 }
                 let (q, c) = split_dot(pt);
                 self.record_ref(&full_caller, q, c, "type_ref", line);
@@ -377,11 +378,11 @@ impl<'a> GoExtractor<'a> {
                 caller: &full_caller,
                 owner: &owner,
                 recv_var: &recv_var,
-                types: &local_types,
                 depth: 0,
             };
             self.walk_block(body, &env);
         }
+        self.types.rollback(mark);
         let own_cc = self.fn_scope_cc[new_scope as usize];
         let pnames: HashSet<String> = params.into_iter().map(|(n, _)| n).filter(|n| !n.is_empty()).collect();
         let pt = if is_pub
@@ -445,20 +446,20 @@ impl<'a> GoExtractor<'a> {
         if env.depth > MAX_AST_DEPTH {
             return;
         }
-        let mut next_types = env.types.clone();
+        let mark = self.types.mark();
         let mut cur = block.walk();
         for ch in block.named_children(&mut cur) {
-            self.collect_local_go_types(ch, &mut next_types);
+            self.collect_local_go_types(ch);
             let child_env = GoWalkEnv {
-                types: &next_types,
                 depth: env.depth + 1,
                 ..*env
             };
             self.walk_node(ch, &child_env);
         }
+        self.types.rollback(mark);
     }
 
-    fn collect_local_go_types(&self, stmt: Node<'_>, types: &mut HashMap<String, String>) {
+    fn collect_local_go_types(&mut self, stmt: Node<'_>) {
         match stmt.kind() {
             "var_declaration" => {
                 let mut cur = stmt.walk();
@@ -475,7 +476,7 @@ impl<'a> GoExtractor<'a> {
                         if !ty.is_empty() {
                             let mut ncur = ch.walk();
                             for nm in ch.children_by_field_name("name", &mut ncur) {
-                                types.insert(self.text(nm).to_string(), ty.clone());
+                                self.types.insert(self.text(nm).to_string(), ty.clone());
                             }
                         }
                     }
@@ -496,7 +497,7 @@ impl<'a> GoExtractor<'a> {
                 for (l, r) in lhs.into_iter().zip(rhs) {
                     if l.kind() == "identifier" {
                         if let Some(ty) = infer_go_expr_type(r, self.src) {
-                            types.insert(self.text(l).to_string(), ty);
+                            self.types.insert(self.text(l).to_string(), ty);
                         }
                     }
                 }
@@ -604,10 +605,10 @@ impl<'a> GoExtractor<'a> {
             "selector_expression" => {
                 if let Some((root, parts)) = go_selector_chain(func, self.src) {
                     if parts.len() == 1 {
-                        let qual = env.types.get(&root).map(String::as_str).unwrap_or(&root);
-                        self.record_ref(env.caller, qual, &parts[0], "call", line);
+                        let qual = self.types.get_concrete(&root).unwrap_or(&root).to_string();
+                        self.record_ref(env.caller, &qual, &parts[0], "call", line);
                     } else if parts.len() >= 2 && root != env.recv_var {
-                        if let Some(rty) = env.types.get(&root) {
+                        if let Some(rty) = self.types.get(&root) {
                             let method = parts.last().map(String::as_str).unwrap_or("");
                             let ak = if is_mutating_method("go", method) {
                                 Some("mutate_call")
@@ -619,7 +620,7 @@ impl<'a> GoExtractor<'a> {
                             if let Some(kind) = ak {
                                 self.sem.field_accesses.push(FieldAccessSite {
                                     receiver: root,
-                                    receiver_type: rty.clone(),
+                                    receiver_type: rty.to_string(),
                                     field: parts[0].clone(),
                                     chain: parts.join("."),
                                     access_kind: kind.to_string(),
@@ -643,10 +644,10 @@ impl<'a> GoExtractor<'a> {
         if parts.is_empty() || root == env.recv_var {
             return;
         }
-        if let Some(rty) = env.types.get(&root) {
+        if let Some(rty) = self.types.get(&root) {
             self.sem.field_accesses.push(FieldAccessSite {
                 receiver: root,
-                receiver_type: rty.clone(),
+                receiver_type: rty.to_string(),
                 field: parts[0].clone(),
                 chain: parts.join("."),
                 access_kind: "write".to_string(),

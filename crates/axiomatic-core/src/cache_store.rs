@@ -466,6 +466,31 @@ impl ExtractionCache {
         }
     }
 
+    pub fn matches(&self, rel_path: &str, mtime_ns: i64, size: u64, include_tests: bool) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let key = format!("{rel_path}|{}", u8::from(include_tests));
+        self.entries
+            .get(&key)
+            .is_some_and(|rec| rec.mtime_ns == mtime_ns && rec.size == size)
+    }
+
+    pub fn take(
+        &mut self,
+        rel_path: &str,
+        include_tests: bool,
+        module_id: &str,
+    ) -> Option<ExtractedFileData> {
+        if !self.enabled {
+            return None;
+        }
+        let key = format!("{rel_path}|{}", u8::from(include_tests));
+        let mut sf = self.entries.remove(&key)?.sf;
+        sf.module_id = module_id.to_string();
+        Some(sf)
+    }
+
     pub fn get(
         &self,
         rel_path: &str,
@@ -477,7 +502,7 @@ impl ExtractionCache {
         if !self.enabled {
             return None;
         }
-        let key = format!("{rel_path}|{}", if include_tests { 1 } else { 0 });
+        let key = format!("{rel_path}|{}", u8::from(include_tests));
         let rec = self.entries.get(&key)?;
         if rec.mtime_ns != mtime_ns || rec.size != size {
             return None;
@@ -498,7 +523,7 @@ impl ExtractionCache {
         if !self.enabled {
             return;
         }
-        let key = format!("{rel_path}|{}", if include_tests { 1 } else { 0 });
+        let key = format!("{rel_path}|{}", u8::from(include_tests));
         sf.module_id.clear();
         self.entries.insert(key, CacheEntry { mtime_ns, size, sf });
         self.dirty = true;

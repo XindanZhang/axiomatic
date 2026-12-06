@@ -9,6 +9,8 @@ use crate::semantic_types::SymbolDef;
 /// Resolved import edge map per file: `file_idx -> (raw_target -> target file indices)`.
 pub type ResolvedImportMap = Vec<HashMap<String, Vec<usize>>>;
 
+type UniqueStatefulMap = HashMap<&'static str, HashMap<String, Option<(usize, usize)>>>;
+
 /// Precomputed cross-file symbol, re-export, and Go-package lookup index.
 pub struct SemanticIndex {
     pub file_idx_by_rel: HashMap<String, usize>,
@@ -17,7 +19,7 @@ pub struct SemanticIndex {
     pub bindings_by_local: Vec<HashMap<String, Vec<usize>>>,
     pub go_pkg_syms: HashMap<(String, String), HashMap<String, usize>>,
     pub go_pkg_members: HashMap<(String, String), HashMap<String, usize>>,
-    pub unique_stateful_type: HashMap<(String, String), Option<(usize, usize)>>,
+    pub unique_stateful_type: UniqueStatefulMap,
     pub resolved_imports: ResolvedImportMap,
 }
 
@@ -64,6 +66,9 @@ fn promote_go_cross_file_receivers(source_files: &mut [ExtractedFileData]) {
             }
         }
     }
+    if go_receivers.is_empty() {
+        return;
+    }
     for sf in source_files.iter_mut() {
         if let Some(key) = go_pkg_key(sf) {
             if let Some(recv_set) = go_receivers.get(&key) {
@@ -90,40 +95,52 @@ impl SemanticIndex {
 
         let n = source_files.len();
         let mut file_idx_by_rel = HashMap::with_capacity(n);
-        let mut top_sym_by_file = vec![HashMap::new(); n];
-        let mut member_sym_by_file = vec![HashMap::new(); n];
-        let mut bindings_by_local: Vec<HashMap<String, Vec<usize>>> = vec![HashMap::new(); n];
+        let mut top_sym_by_file = Vec::with_capacity(n);
+        let mut member_sym_by_file = Vec::with_capacity(n);
+        let mut bindings_by_local: Vec<HashMap<String, Vec<usize>>> = Vec::with_capacity(n);
         let mut go_pkg_syms: HashMap<(String, String), HashMap<String, usize>> = HashMap::new();
         let mut go_pkg_members: HashMap<(String, String), HashMap<String, usize>> = HashMap::new();
-        let mut unique_stateful_type: HashMap<(String, String), Option<(usize, usize)>> = HashMap::new();
+        let mut unique_stateful_type: UniqueStatefulMap = HashMap::with_capacity(4);
 
         for (fi, sf) in source_files.iter().enumerate() {
             file_idx_by_rel.insert(sf.rel_path.clone(), fi);
             let pkg_k = go_pkg_key(sf);
-            let fam = lang_family(&sf.language).to_string();
-            for (si, sym) in sf.semantics.symbols.iter().enumerate() {
+            let fam = lang_family(&sf.language);
+            let syms = &sf.semantics.symbols;
+            let mut top_map = HashMap::with_capacity(syms.len());
+            let mut mem_map = HashMap::new();
+
+            for (si, sym) in syms.iter().enumerate() {
                 if sym.owner.is_empty() {
-                    top_sym_by_file[fi].entry(sym.name.clone()).or_insert(si);
+                    top_map.entry(sym.name.clone()).or_insert(si);
                     if let Some(ref k) = pkg_k {
                         go_pkg_syms.entry(k.clone()).or_default().entry(sym.name.clone()).or_insert(fi);
                     }
                     if sym.is_stateful && !sym.is_dto && !sym.is_abstract {
                         unique_stateful_type
-                            .entry((fam.clone(), sym.name.clone()))
+                            .entry(fam)
+                            .or_default()
+                            .entry(sym.name.clone())
                             .and_modify(|slot| *slot = None)
                             .or_insert(Some((fi, si)));
                     }
                 } else {
                     let full = format!("{}.{}", sym.owner, sym.name);
-                    member_sym_by_file[fi].entry(full.clone()).or_insert(si);
+                    mem_map.entry(full.clone()).or_insert(si);
                     if let Some(ref k) = pkg_k {
                         go_pkg_members.entry(k.clone()).or_default().entry(full).or_insert(fi);
                     }
                 }
             }
-            for (bi, ib) in sf.semantics.import_bindings.iter().enumerate() {
-                bindings_by_local[fi].entry(ib.local_name.clone()).or_default().push(bi);
+            top_sym_by_file.push(top_map);
+            member_sym_by_file.push(mem_map);
+
+            let ibs = &sf.semantics.import_bindings;
+            let mut bind_map: HashMap<String, Vec<usize>> = HashMap::with_capacity(ibs.len());
+            for (bi, ib) in ibs.iter().enumerate() {
+                bind_map.entry(ib.local_name.clone()).or_default().push(bi);
             }
+            bindings_by_local.push(bind_map);
         }
 
         Self {
@@ -152,10 +169,12 @@ impl SemanticIndex {
         if let Some(&si) = self.top_sym_by_file[file_idx].get(name) {
             return Some((file_idx, si));
         }
-        if let Some(pkg_k) = go_pkg_key(&source_files[file_idx]) {
-            if let Some(&sib_fi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(name)) {
-                if let Some(&si) = self.top_sym_by_file[sib_fi].get(name) {
-                    return Some((sib_fi, si));
+        if !self.go_pkg_syms.is_empty() {
+            if let Some(pkg_k) = go_pkg_key(&source_files[file_idx]) {
+                if let Some(&sib_fi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(name)) {
+                    if let Some(&si) = self.top_sym_by_file[sib_fi].get(name) {
+                        return Some((sib_fi, si));
+                    }
                 }
             }
         }
@@ -218,14 +237,36 @@ impl SemanticIndex {
         if src_fi == tgt_fi {
             return true;
         }
-        let tgt_pkg = go_pkg_key(&source_files[tgt_fi]);
+        let tgt_pkg = if self.go_pkg_syms.is_empty() {
+            None
+        } else {
+            go_pkg_key(&source_files[tgt_fi])
+        };
         if tgt_pkg.is_some() && go_pkg_key(&source_files[src_fi]) == tgt_pkg {
             return true;
         }
-        let mut visited: HashSet<usize> = HashSet::new();
+        // Fast 1-hop check without HashSet allocation
+        for targets in self.resolved_imports[src_fi].values() {
+            for &nxt in targets {
+                if nxt == tgt_fi || (tgt_pkg.is_some() && go_pkg_key(&source_files[nxt]) == tgt_pkg) {
+                    return true;
+                }
+            }
+        }
+        let mut visited: HashSet<usize> = HashSet::with_capacity(16);
         visited.insert(src_fi);
-        let mut frontier: Vec<usize> = vec![src_fi];
-        for _ in 0..8 {
+        let mut frontier: Vec<usize> = Vec::with_capacity(16);
+        for targets in self.resolved_imports[src_fi].values() {
+            for &nxt in targets {
+                if visited.insert(nxt) {
+                    frontier.push(nxt);
+                }
+            }
+        }
+        for _ in 1..8 {
+            if frontier.is_empty() {
+                break;
+            }
             let mut next = Vec::new();
             for cur in frontier {
                 for targets in self.resolved_imports[cur].values() {
@@ -238,9 +279,6 @@ impl SemanticIndex {
                         }
                     }
                 }
-            }
-            if next.is_empty() {
-                break;
             }
             frontier = next;
         }
@@ -301,8 +339,6 @@ impl SemanticIndex {
         if hit.is_some() {
             return hit;
         }
-        // Explicit unresolved binding (e.g. external `from requests import Session` or `import { Cache } from "ext"`):
-        // never fall through to unrelated internal types.
         if has_explicit {
             return None;
         }
@@ -317,10 +353,12 @@ impl SemanticIndex {
                 }
             }
         }
-        if let Some(pkg_k) = go_pkg_key(&source_files[src_fi]) {
-            if let Some(&tfi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(base_name)) {
-                if let Some(&si) = self.top_sym_by_file[tfi].get(base_name) {
-                    return Some((tfi, si));
+        if !self.go_pkg_syms.is_empty() {
+            if let Some(pkg_k) = go_pkg_key(&source_files[src_fi]) {
+                if let Some(&tfi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(base_name)) {
+                    if let Some(&si) = self.top_sym_by_file[tfi].get(base_name) {
+                        return Some((tfi, si));
+                    }
                 }
             }
         }
@@ -331,8 +369,8 @@ impl SemanticIndex {
                 }
             }
         }
-        let key = (lang_family(&source_files[src_fi].language).to_string(), base_name.to_string());
-        if let Some(Some((ofi, osi))) = self.unique_stateful_type.get(&key) {
+        let fam = lang_family(&source_files[src_fi].language);
+        if let Some(Some((ofi, osi))) = self.unique_stateful_type.get(fam).and_then(|m| m.get(base_name)) {
             if self.is_import_reachable(source_files, src_fi, *ofi) {
                 return Some((*ofi, *osi));
             }
@@ -346,6 +384,9 @@ pub fn collect_go_same_package_edges(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
 ) -> Vec<(usize, usize, DependencyEvidence, String)> {
+    if index.go_pkg_syms.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut seen: HashSet<(usize, usize, usize, String)> = HashSet::new();
 
