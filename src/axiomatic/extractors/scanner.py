@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import importlib
+import multiprocessing
 import os
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from axiomatic.extractors.cache import ExtractionCache
 from axiomatic.extractors.common import (
@@ -49,7 +51,7 @@ from axiomatic.extractors.ts_js_lang import (
     make_candidate_resolver,
     resolve_ts_js_import,
 )
-from axiomatic.models import DependencyEdge, DependencyEvidence, RawImport, SourceFile, tree_distance
+from axiomatic.models import CodeSmell, DependencyEdge, DependencyEvidence, RawImport, SourceFile, tree_distance
 
 _MANIFEST_NAMES: Dict[str, str] = {
     "tsconfig.json": "tsconfig",
@@ -320,13 +322,85 @@ def _available_cpus() -> int:
     return os.cpu_count() or 1
 
 
-def _run_extraction(
+_NATIVE_EXTRACTOR_LOADED = False
+_NATIVE_EXTRACTOR_MOD: Optional[Any] = None
+_RAYON_ACTIVE = False
+
+
+def _load_native_extractor() -> Optional[Any]:
+    global _NATIVE_EXTRACTOR_LOADED, _NATIVE_EXTRACTOR_MOD
+    if os.environ.get("AXIOMATIC_DISABLE_NATIVE", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    if not _NATIVE_EXTRACTOR_LOADED:
+        _NATIVE_EXTRACTOR_LOADED = True
+        try:
+            _NATIVE_EXTRACTOR_MOD = importlib.import_module("axiomatic._native")
+        except Exception:
+            _NATIVE_EXTRACTOR_MOD = None
+    return _NATIVE_EXTRACTOR_MOD
+
+
+def _extract_native_batch(
+    nat: Any,
+    root_str: str,
+    include_tests: bool,
+    tasks: List[_Task],
+) -> List[_Extracted]:
+    global _RAYON_ACTIVE
+    if len(tasks) >= 16:
+        _RAYON_ACTIVE = True
+    raw_items = nat.extract_files_batch(root_str, include_tests, tasks)
+    out: List[_Extracted] = []
+    for rel, mtime_ns, size, f_tup in raw_items:
+        f_rel, lang, mod_id, metrics, raw_imports, raw_smells, is_test = f_tup
+        loc, blank, comment, pub_s, priv_s, abst_s, conc_s, cc, max_fn_cc, max_params = metrics
+        imports = (
+            tuple(
+                RawImport(raw_target=rt, line=ln, kind=kd, is_wildcard=iw, imported_names=tuple(nms))
+                for rt, ln, kd, iw, nms in raw_imports
+            )
+            if raw_imports
+            else ()
+        )
+        smells = (
+            tuple(
+                CodeSmell(kind=kd, file=fl, line=ln, symbol=sym, detail=det, connascence_level=lvl)
+                for kd, fl, ln, sym, det, lvl in raw_smells
+            )
+            if raw_smells
+            else ()
+        )
+        sf = SourceFile(
+            rel_path=f_rel,
+            language=lang,
+            module_id=mod_id,
+            loc=loc,
+            blank_lines=blank,
+            comment_lines=comment,
+            public_symbols=pub_s,
+            private_symbols=priv_s,
+            abstract_symbols=abst_s,
+            concrete_symbols=conc_s,
+            cyclomatic_complexity=cc,
+            max_function_complexity=max_fn_cc,
+            max_param_count=max_params,
+            imports=imports,
+            smells=smells,
+            is_test=is_test,
+        )
+        out.append((rel, mtime_ns, size, sf))
+    return out
+
+
+def _run_python_extraction(
     root_str: str,
     include_tests: bool,
     tasks: List[_Task],
     sizes: Optional[List[int]],
 ) -> List[_Extracted]:
     """Extract tasks serially or on a process pool, depending on the estimated amount of work."""
+    if not tasks:
+        return []
     workers = min(_available_cpus(), _MAX_WORKERS)
     go_parallel = workers > 1 and len(tasks) >= _PARALLEL_ALWAYS_FILES
     if workers > 1 and 1 < len(tasks) < _PARALLEL_ALWAYS_FILES:
@@ -336,8 +410,9 @@ def _run_extraction(
         go_parallel = work >= _PARALLEL_MIN_WORK
     if go_parallel:
         batches = _plan_batches(tasks, sizes, workers)
+        mp_ctx = multiprocessing.get_context("spawn") if _RAYON_ACTIVE else None
         try:
-            with ProcessPoolExecutor(max_workers=min(workers, len(batches))) as pool:
+            with ProcessPoolExecutor(max_workers=min(workers, len(batches)), mp_context=mp_ctx) as pool:
                 out: List[_Extracted] = []
                 for batch_res in pool.map(_extract_batch_worker, [(root_str, include_tests, b) for b in batches]):
                     out.extend(batch_res)
@@ -345,6 +420,36 @@ def _run_extraction(
         except (OSError, NotImplementedError, BrokenProcessPool):
             pass  # no usable multiprocessing here (sandbox, no sem_open, killed worker): run serially
     return _extract_batch_worker((root_str, include_tests, tasks))
+
+
+def _run_extraction(
+    root_str: str,
+    include_tests: bool,
+    tasks: List[_Task],
+    sizes: Optional[List[int]],
+) -> List[_Extracted]:
+    """Extract tasks using native Rayon workers for non-Python files and stdlib AST for Python."""
+    if not tasks:
+        return []
+    nat = _load_native_extractor()
+    if nat is None:
+        return _run_python_extraction(root_str, include_tests, tasks, sizes)
+    py_tasks: List[_Task] = []
+    py_sizes: Optional[List[int]] = [] if sizes is not None else None
+    native_tasks: List[_Task] = []
+    for i, task in enumerate(tasks):
+        if task[1] == "python":
+            py_tasks.append(task)
+            if py_sizes is not None and sizes is not None:
+                py_sizes.append(sizes[i])
+        else:
+            native_tasks.append(task)
+    out: List[_Extracted] = []
+    if native_tasks:
+        out.extend(_extract_native_batch(nat, root_str, include_tests, native_tasks))
+    if py_tasks:
+        out.extend(_run_python_extraction(root_str, include_tests, py_tasks, py_sizes))
+    return out
 
 
 def _extract_source_files(

@@ -1,0 +1,15 @@
+[package]
+name = "axiomatic-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Thin PyO3 native extension binding axiomatic-core to Python as axiomatic._native."
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+axiomatic-core = { path = "../axiomatic-core" }
+pyo3 = { version = "0.30", features = ["extension-module"] }

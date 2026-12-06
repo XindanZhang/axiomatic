@@ -1,0 +1,11 @@
+[package]
+name = "axiomatic-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust CSR digraph engine, feedback-arc-set planner, and multi-language static extractor for Axiomatic."
+
+[dependencies]
+rayon = "1.12"
+regex = "1.13"

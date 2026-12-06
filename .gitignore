@@ -12,3 +12,6 @@ venv/
 before.json
 after.json
 .DS_Store
+target/
+*.so
+*.pyd

@@ -13,14 +13,18 @@ without rebuilding the graph each time.
 from __future__ import annotations
 
 import heapq
+import importlib
 import math
-from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import os
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 # src index -> set of removed dst indices
 RemovedEdges = Dict[int, Set[int]]
 
 _EXACT_ORDER_MAX_NODES = 10
+_NATIVE_LOADED = False
+_NATIVE_MOD: Optional[Any] = None
 
 
 def _popcount_fallback(x: int) -> int:
@@ -29,6 +33,35 @@ def _popcount_fallback(x: int) -> int:
 
 # Python 3.10+ C-level int.bit_count with Python 3.9 fallback.
 popcount: Callable[[int], int] = getattr(int, "bit_count", _popcount_fallback)
+
+
+def get_native_module() -> Optional[Any]:
+    """Return the optional compiled `axiomatic._native` module unless disabled via AXIOMATIC_DISABLE_NATIVE."""
+    global _NATIVE_LOADED, _NATIVE_MOD
+    if os.environ.get("AXIOMATIC_DISABLE_NATIVE", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    if not _NATIVE_LOADED:
+        _NATIVE_LOADED = True
+        try:
+            _NATIVE_MOD = importlib.import_module("axiomatic._native")
+        except Exception:
+            _NATIVE_MOD = None
+    return _NATIVE_MOD
+
+
+def _bytes_to_masks(raw: bytes, stride: int, count: int) -> List[int]:
+    if count == 0 or stride == 0:
+        return [0] * count
+    mv = memoryview(raw)
+    from_b = int.from_bytes
+    return [from_b(mv[i : i + stride], "little") for i in range(0, count * stride, stride)]
+
+
+def _removed_pairs(removed: Optional[RemovedEdges]) -> Optional[List[Tuple[int, int]]]:
+    if not removed:
+        return None
+    pairs = [(u, v) for u, vs in removed.items() for v in vs]
+    return pairs or None
 
 
 @dataclass(frozen=True)
@@ -47,6 +80,7 @@ class DsmGraphAnalysis:
     dep_masks: List[int]
     rdep_masks: List[int]
     propagation_cost: float
+    native_handle: Optional[Any] = field(default=None, repr=False, compare=False)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -380,7 +414,7 @@ class IndexedDigraph:
     simulations never rebuild the graph.
     """
 
-    __slots__ = ("names", "index", "succ", "wsucc")
+    __slots__ = ("names", "index", "succ", "wsucc", "_native_cache")
 
     def __init__(self, nodes: Iterable[str], weighted_edges: Iterable[Tuple[str, str, int]]) -> None:
         self.names: List[str] = sorted(set(nodes))
@@ -396,6 +430,7 @@ class IndexedDigraph:
             wu[vi] = wu.get(vi, 0) + wt
         self.wsucc: List[List[Tuple[int, int]]] = [sorted(wu.items()) for wu in wmap]
         self.succ: List[List[int]] = [[v for v, _ in pairs] for pairs in self.wsucc]
+        self._native_cache: Optional[Any] = None
 
     def __len__(self) -> int:
         return len(self.names)
@@ -411,6 +446,16 @@ class IndexedDigraph:
         self.names, self.wsucc = state
         self.index = {u: i for i, u in enumerate(self.names)}
         self.succ = [[v for v, _ in pairs] for pairs in self.wsucc]
+        self._native_cache = None
+
+    def native_graph(self) -> Optional[Any]:
+        """Lazily build and cache the Rust CSR `NativeDigraph` handle when native mode is active."""
+        nat = get_native_module()
+        if nat is None:
+            return None
+        if self._native_cache is None:
+            self._native_cache = nat.NativeDigraph.from_wsucc(len(self.names), self.wsucc)
+        return self._native_cache
 
     def subgraph(self, members: Sequence[int]) -> "IndexedDigraph":
         """Induced subgraph over ascending node indices (zero string hashing or sorting)."""
@@ -425,6 +470,7 @@ class IndexedDigraph:
         g.index = {u: i for i, u in enumerate(sub_names)}
         g.wsucc = sub_wsucc
         g.succ = [[v for v, _ in pairs] for pairs in sub_wsucc]
+        g._native_cache = None
         return g
 
     def _views(
@@ -447,12 +493,16 @@ class IndexedDigraph:
         self, removed: Optional[RemovedEdges] = None
     ) -> Tuple[List[int], List[List[int]], List[int]]:
         """Return (ordered_nodes, cyclic_sccs_in_order, node_layer) as int indices."""
+        ng = self.native_graph()
+        if ng is not None:
+            order, cycles, node_layer = ng.lower_triangular_order(_removed_pairs(removed))
+            return order, cycles, node_layer
         n = len(self.names)
         succ, wsucc = self._views(removed)
         sccs = _tarjan_idx(range(n), succ, n)
         ordered_cids, layer, _, _ = _condense_idx(sccs, enumerate(succ), n)
-        order: List[int] = []
-        cycles: List[List[int]] = []
+        order = []
+        cycles = []
         node_layer = [0] * n
         for cid in ordered_cids:
             comp = sccs[cid]
@@ -470,6 +520,21 @@ class IndexedDigraph:
         n = len(self.names)
         if n == 0:
             return DsmGraphAnalysis([], [], [], [], [], [], [], [], [], [], [], 0.0)
+        if not removed:
+            ng = self.native_graph()
+            if ng is not None:
+                na = ng.analyze_dsm()
+                sccs = na.sccs()
+                dep_raw, stride = na.dep_bytes()
+                rdep_raw, _ = na.rdep_bytes()
+                return DsmGraphAnalysis(
+                    order=na.order(), pos=na.pos(), cycles=na.cycles(), node_layer=na.node_layer(),
+                    sccs=sccs, ordered_cids=na.ordered_cids(), comp_of=na.comp_of(),
+                    comp_deps=[set(d) for d in na.comp_deps()], comp_rdeps=[set(r) for r in na.comp_rdeps()],
+                    dep_masks=_bytes_to_masks(dep_raw, stride, len(sccs)),
+                    rdep_masks=_bytes_to_masks(rdep_raw, stride, len(sccs)),
+                    propagation_cost=na.propagation_cost(), native_handle=na,
+                )
         succ, wsucc = self._views(removed)
         sccs = _tarjan_idx(range(n), succ, n)
         ordered_cids, layer, comp_deps, comp_rdeps = _condense_idx(sccs, enumerate(succ), n)
@@ -496,18 +561,9 @@ class IndexedDigraph:
             n, sccs, ordered_cids, comp_deps=comp_deps, comp_rdeps=comp_rdeps, bit_of=pos
         )
         return DsmGraphAnalysis(
-            order=order,
-            pos=pos,
-            cycles=cycles,
-            node_layer=node_layer,
-            sccs=sccs,
-            ordered_cids=ordered_cids,
-            comp_of=comp_of,
-            comp_deps=comp_deps,
-            comp_rdeps=comp_rdeps,
-            dep_masks=dep_masks,
-            rdep_masks=rdep_masks,
-            propagation_cost=pc,
+            order=order, pos=pos, cycles=cycles, node_layer=node_layer, sccs=sccs,
+            ordered_cids=ordered_cids, comp_of=comp_of, comp_deps=comp_deps,
+            comp_rdeps=comp_rdeps, dep_masks=dep_masks, rdep_masks=rdep_masks, propagation_cost=pc,
         )
 
     def local_cut_eval(
@@ -517,6 +573,12 @@ class IndexedDigraph:
         count_upper: bool = True,
     ) -> Tuple[List[List[int]], List[int], List[Set[int]], int, int, int]:
         """Single-pass Tarjan + condensation + local cyclic/upper stats under `removed`."""
+        ng = self.native_graph()
+        if ng is not None:
+            sccs, ordered_cids, deps_l, cyc_sccs, cyc_mods, upper = ng.local_cut_eval(
+                _removed_pairs(removed), count_upper
+            )
+            return sccs, ordered_cids, [set(d) for d in deps_l], cyc_sccs, cyc_mods, upper
         n = len(self.names)
         succ, wsucc = self._views(removed)
         sccs = _tarjan_idx(range(n), succ, n)
@@ -536,6 +598,10 @@ class IndexedDigraph:
         with_pc: bool = False,
     ) -> Tuple[int, int, int, float]:
         """Single-pass (cyclic_sccs, modules_in_cycles, upper_triangle_edges, propagation_cost or -1.0)."""
+        ng = self.native_graph()
+        if ng is not None:
+            cs, cm, up, pc = ng.cut_stats(_removed_pairs(removed), with_pc)
+            return int(cs), int(cm), int(up), float(pc)
         n = len(self.names)
         sccs, ordered_cids, comp_deps, cyc_sccs, cyc_mods, upper = self.local_cut_eval(removed, count_upper=True)
         if not with_pc:
@@ -549,11 +615,17 @@ class IndexedDigraph:
 
     def components(self, removed: Optional[RemovedEdges] = None) -> List[List[int]]:
         """Strongly connected components (each ascending) under the cuts, in Tarjan completion order."""
+        ng = self.native_graph()
+        if ng is not None:
+            return list(ng.components(_removed_pairs(removed)))
         n = len(self.names)
         return _tarjan_idx(range(n), self.successors(removed), n)
 
     def exact_feedback_order(self, members: Sequence[int]) -> List[int]:
         """Provably optimal min-weight feedback ordering of `members` via O(k * 2^k) DP (keep k small)."""
+        ng = self.native_graph()
+        if ng is not None:
+            return list(ng.exact_feedback_order(list(members)))
         k = len(members)
         local = {u: i for i, u in enumerate(members)}
         weight = [[0] * k for _ in range(k)]
@@ -598,6 +670,9 @@ class IndexedDigraph:
         n = len(self.names)
         if n == 0:
             return 0.0
+        ng = self.native_graph()
+        if ng is not None:
+            return float(ng.propagation_cost(_removed_pairs(removed)))
         succ = self.successors(removed)
         sccs = _tarjan_idx(range(n), succ, n)
         ordered_cids, _, deps, _ = _condense_idx(sccs, enumerate(succ), n)

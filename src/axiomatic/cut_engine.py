@@ -271,6 +271,12 @@ def _order_for_early_release(graph: ModuleGraph, cuts: Sequence[Cut]) -> List[Cu
 
 def plan_scc_cuts(graph: ModuleGraph) -> SccCutPlan:
     """Complete zero-cycle cut plan for a graph that is one strongly connected component."""
+    ng = graph.native_graph()
+    if ng is not None:
+        cuts_raw, weight, bound, proven = ng.plan_scc_cuts(
+            (EXACT_FAS_MAX_NODES, REVERSE_INSERTION_BUDGET, LOWER_BOUND_BUDGET)
+        )
+        return SccCutPlan(cuts=tuple(cuts_raw), weight=weight, lower_bound=bound, proven_optimal=proven)
     n = len(graph)
     if n <= EXACT_FAS_MAX_NODES:
         order = graph.exact_feedback_order(list(range(n)))

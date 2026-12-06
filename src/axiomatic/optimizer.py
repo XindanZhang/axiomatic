@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from axiomatic import cut_engine
 from axiomatic.cut_engine import (
     CondensedCutReplayer,
     CutStats,
@@ -13,7 +14,7 @@ from axiomatic.cut_engine import (
     plan_scc_cuts,
     with_cut,
 )
-from axiomatic.dsm import DsmEvaluation, DsmGraphAnalysis, ModuleGraph, build_module_graph
+from axiomatic.dsm import DsmEvaluation, DsmGraphAnalysis, ModuleGraph, build_module_graph, get_native_module
 from axiomatic.models import (
     CodeSmell,
     CoupledBlock,
@@ -67,6 +68,32 @@ def _scc_edge_groups(eval_res: DsmEvaluation) -> Tuple[Dict[str, CoupledBlock], 
     return mod_to_cb, edges_by_scc
 
 
+def _make_what_if_step(
+    cut_edge: DependencyEdge,
+    eval_res: DsmEvaluation,
+    before: Tuple[float, int, int, int],
+    after: Tuple[int, int, int, float],
+) -> WhatIfCut:
+    cur_pc, cur_sccs, cur_cyc, cur_upper = before
+    new_sccs, new_cyc, new_upper, new_pc = after
+    return WhatIfCut(
+        edge_source=cut_edge.source,
+        edge_target=cut_edge.target,
+        edge_weight=cut_edge.weight,
+        evidences=cut_edge.evidences[:5],
+        propagation_cost_before=cur_pc,
+        propagation_cost_after=new_pc,
+        propagation_cost_delta=round(cur_pc - new_pc, 4),
+        modules_in_cycles_before=cur_cyc,
+        modules_in_cycles_after=new_cyc,
+        sccs_before=cur_sccs,
+        sccs_after=new_sccs,
+        upper_edges_before=cur_upper,
+        upper_edges_after=new_upper,
+        suggested_pattern=_suggest_cut_pattern(cut_edge, eval_res),
+    )
+
+
 def simulate_what_if_cuts(
     eval_res: DsmEvaluation,
     max_candidates: int = 8,
@@ -96,50 +123,33 @@ def simulate_what_if_cuts(
     )[:35]
 
     graph, analysis = _graph_state(eval_res)
-    replayer = CondensedCutReplayer(graph, analysis, mutable=False)
     gi = graph.index
-
-    by_scc: Dict[int, List[int]] = {}
-    for ci, cand in enumerate(candidates):
-        by_scc.setdefault(mod_to_cb[cand.source].scc_id, []).append(ci)
-
-    stats_by_cand: List[CutStats] = [(0, 0, 0, base_pc)] * len(candidates)
-    for cand_ids in by_scc.values():
-        cid = replayer.comp_of[gi[candidates[cand_ids[0]].source]]
-        ctx = replayer.prepare_scc(cid)
-        sub_idx = ctx.sub.index
-        for ci in cand_ids:
-            cand = candidates[ci]
-            outcome = replayer.eval_local_cut(
-                ctx,
-                {sub_idx[cand.source]: {sub_idx[cand.target]}},
-                with_pc=True,
-                count_upper=True,
-            )
-            stats_by_cand[ci] = outcome.stats
-
-    cuts: List[WhatIfCut] = []
-    for ci, cand in enumerate(candidates):
-        new_sccs, new_cyc_mods, new_upper, new_pc = stats_by_cand[ci]
-        cuts.append(
-            WhatIfCut(
-                edge_source=cand.source,
-                edge_target=cand.target,
-                edge_weight=cand.weight,
-                evidences=cand.evidences[:5],
-                propagation_cost_before=base_pc,
-                propagation_cost_after=new_pc,
-                propagation_cost_delta=round(base_pc - new_pc, 4),
-                modules_in_cycles_before=base_cyc_mods,
-                modules_in_cycles_after=new_cyc_mods,
-                sccs_before=base_sccs,
-                sccs_after=new_sccs,
-                upper_edges_before=base_upper,
-                upper_edges_after=new_upper,
-                suggested_pattern=_suggest_cut_pattern(cand, eval_res),
-            )
+    if analysis.native_handle is not None and get_native_module() is not None:
+        stats_by_cand: List[CutStats] = list(
+            analysis.native_handle.simulate_what_if([(gi[c.source], gi[c.target]) for c in candidates])
         )
+    else:
+        replayer = CondensedCutReplayer(graph, analysis, mutable=False)
+        by_scc: Dict[int, List[int]] = {}
+        for ci, cand in enumerate(candidates):
+            by_scc.setdefault(mod_to_cb[cand.source].scc_id, []).append(ci)
+        stats_by_cand = [(0, 0, 0, base_pc)] * len(candidates)
+        for cand_ids in by_scc.values():
+            cid = replayer.comp_of[gi[candidates[cand_ids[0]].source]]
+            ctx = replayer.prepare_scc(cid)
+            sub_idx = ctx.sub.index
+            for ci in cand_ids:
+                cand = candidates[ci]
+                outcome = replayer.eval_local_cut(
+                    ctx,
+                    {sub_idx[cand.source]: {sub_idx[cand.target]}},
+                    with_pc=True,
+                    count_upper=True,
+                )
+                stats_by_cand[ci] = outcome.stats
 
+    before = (base_pc, base_sccs, base_cyc_mods, base_upper)
+    cuts = [_make_what_if_step(cand, eval_res, before, stats_by_cand[ci]) for ci, cand in enumerate(candidates)]
     cuts.sort(
         key=lambda c: (
             -(c.modules_in_cycles_before - c.modules_in_cycles_after),
@@ -152,6 +162,45 @@ def simulate_what_if_cuts(
         )
     )
     return tuple(cuts[:max_candidates])
+
+
+def _native_zero_cycle_plan(
+    eval_res: DsmEvaluation,
+    graph: ModuleGraph,
+    native_handle: Any,
+    max_steps: int,
+) -> Optional[ZeroCyclePlan]:
+    budgets = (
+        cut_engine.EXACT_FAS_MAX_NODES,
+        cut_engine.REVERSE_INSERTION_BUDGET,
+        cut_engine.LOWER_BOUND_BUDGET,
+    )
+    res = native_handle.compute_zero_cycle_plan(max_steps, budgets)
+    if res is None:
+        return None
+    raw_cuts, total_weight, lower_bound, proven_optimal, raw_steps, final_pc = res
+    names = graph.names
+    edge_lookup = {(e.source, e.target): e for e in eval_res.edges}
+    cur_pc = eval_res.summary.propagation_cost
+    cur_sccs = eval_res.summary.scc_count
+    cur_cyc = eval_res.summary.modules_in_cycles
+    cur_upper = eval_res.summary.upper_triangle_edges
+    steps: List[WhatIfCut] = []
+    for u, v, _, ns, nc, nu, npc in raw_steps:
+        cut_edge = edge_lookup[(names[u], names[v])]
+        steps.append(_make_what_if_step(cut_edge, eval_res, (cur_pc, cur_sccs, cur_cyc, cur_upper), (ns, nc, nu, npc)))
+        cur_pc, cur_sccs, cur_cyc, cur_upper = npc, ns, nc, nu
+    return ZeroCyclePlan(
+        steps=tuple(steps),
+        cuts=tuple(CutEdge(source=names[u], target=names[v], weight=w) for u, v, w in raw_cuts),
+        total_cut_weight=total_weight,
+        cut_weight_lower_bound=lower_bound,
+        proven_optimal=proven_optimal,
+        initial_cyclic_modules=eval_res.summary.modules_in_cycles,
+        initial_sccs=eval_res.summary.scc_count,
+        initial_propagation_cost=eval_res.summary.propagation_cost,
+        final_propagation_cost=final_pc,
+    )
 
 
 def compute_zero_cycle_plan(
@@ -168,6 +217,9 @@ def compute_zero_cycle_plan(
         return None
 
     graph, analysis = _graph_state(eval_res)
+    if analysis.native_handle is not None and get_native_module() is not None:
+        return _native_zero_cycle_plan(eval_res, graph, analysis.native_handle, max_steps)
+
     replayer = CondensedCutReplayer(graph, analysis)
     gi = graph.index
     edge_lookup = {(e.source, e.target): e for e in eval_res.edges}
@@ -204,26 +256,10 @@ def compute_zero_cycle_plan(
             if len(steps) < max_steps:
                 outcome = replayer.eval_local_cut(ctx, local_removed, with_pc=True, count_upper=True)
                 last_outcome = outcome
-                new_sccs, new_cyc, new_upper, new_pc = outcome.stats
                 steps.append(
-                    WhatIfCut(
-                        edge_source=cut_edge.source,
-                        edge_target=cut_edge.target,
-                        edge_weight=cut_edge.weight,
-                        evidences=cut_edge.evidences[:5],
-                        propagation_cost_before=cur_pc,
-                        propagation_cost_after=new_pc,
-                        propagation_cost_delta=round(cur_pc - new_pc, 4),
-                        modules_in_cycles_before=cur_cyc,
-                        modules_in_cycles_after=new_cyc,
-                        sccs_before=cur_sccs,
-                        sccs_after=new_sccs,
-                        upper_edges_before=cur_upper,
-                        upper_edges_after=new_upper,
-                        suggested_pattern=_suggest_cut_pattern(cut_edge, eval_res),
-                    )
+                    _make_what_if_step(cut_edge, eval_res, (cur_pc, cur_sccs, cur_cyc, cur_upper), outcome.stats)
                 )
-                cur_pc, cur_sccs, cur_cyc, cur_upper = new_pc, new_sccs, new_cyc, new_upper
+                cur_sccs, cur_cyc, cur_upper, cur_pc = outcome.stats
             else:
                 all_replayed = False
 

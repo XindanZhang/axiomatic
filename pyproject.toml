@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68.0"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "axiomatic-code"
@@ -41,8 +41,11 @@ Issues = "https://github.com/XindanZhang/axiomatic/issues"
 [project.scripts]
 axiomatic = "axiomatic.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.maturin]
+python-source = "src"
+manifest-path = "crates/axiomatic-py/Cargo.toml"
+module-name = "axiomatic._native"
+features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

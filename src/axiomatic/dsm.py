@@ -11,6 +11,7 @@ from axiomatic.graph_math import (
     DsmGraphAnalysis,
     IndexedDigraph,
     compute_scc_reachability_bitmasks,
+    get_native_module,
     popcount,
 )
 from axiomatic.models import (
@@ -38,6 +39,7 @@ __all__ = [
     "compute_propagation_cost_fast",
     "compute_visibility_matrix",
     "evaluate_dsm",
+    "get_native_module",
     "popcount",
 ]
 
