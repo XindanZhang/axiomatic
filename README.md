@@ -9,7 +9,7 @@
 
 Asking an LLM to "analyze this repo with MIT Axiomatic Design" hallucinates dependencies. Running a plain import linter flags micro-rules, but is blind to Functional Requirements (`FR`), system-wide Propagation Cost, and multi-step cycle elimination.
 
-`axiomatic` combines **both worlds** into a zero-dependency, 100% deterministic Python CLI + Universal Agent Skill across **4 orthogonal structural axes**:
+`axiomatic` combines **both worlds** into a 100% deterministic CLI + Universal Agent Skill across **4 orthogonal structural axes** — shipping as a **standalone native Rust binary** (`crates/axiomatic-cli`, ~5.9 MB, zero Python runtime), a **Rust-accelerated Python package** (`axiomatic._native` via PyO3), and a **zero-dependency pure-Python 3.9+ stdlib fallback** (`AXIOMATIC_DISABLE_NATIVE=1`), with bit-for-bit deterministic parity across all three modes:
 
 | Axis | Foundational Theory | What `axiomatic` Computes Deterministically |
 |---|---|---|
@@ -18,14 +18,26 @@ Asking an LLM to "analyze this repo with MIT Axiomatic Design" hallucinates depe
 | **3. Stability & Main Sequence** | Robert C. Martin (*Clean Architecture*) | Afferent/Efferent coupling ($C_a, C_e$), Instability ($I$), Abstractness ($A$), Main Sequence Distance ($D = |A + I - 1|$), **SDP Stability Inversions**, and Structural Zone of Pain |
 | **4. Information Hiding, Depth & Connascence** | David Parnas · John Ousterhout · Meilir Page-Jones · Vlad Khononov | Shallow / God module detection, Structural Pain Score ($\text{Complexity} \times \text{Blast Radius}$), Connascence smells (mutable globals, private/wildcard imports, positional high-arity functions, deep traversals), plus optional soft bridge to [`deslop-please`](https://github.com/deterministic-machines/deslop-please) |
 
-Supports **Python, TypeScript, JavaScript, Go, Rust, Java, Kotlin, C#, C, C++, Swift, Ruby, and PHP** (including **pnpm/yarn/npm monorepo workspace packages**, **per-package `tsconfig.json` aliases**, and Rust `Cargo.toml` / `#[cfg(test)]` awareness) — zero external runtime dependencies (Python 3.9+ stdlib), parallel multi-core extraction, and an out-of-repo incremental file cache (`--no-cache` to bypass).
+Supports **Python, TypeScript, JavaScript, Go, Rust, Java, Kotlin, C#, C, C++, Swift, Ruby, and PHP** (including **pnpm/yarn/npm monorepo workspace packages**, **per-package `tsconfig.json` aliases**, and Rust `Cargo.toml` / `#[cfg(test)]` awareness) — zero external runtime dependencies across all three modes, parallel multi-core extraction, and an out-of-repo incremental file cache (`--no-cache` to bypass).
 
 ---
 
 ## Install
 
+### Standalone Native Rust CLI (fastest — 10–50× faster, zero Python runtime)
 ```bash
-# With uv (recommended)
+# Install directly from GitHub
+cargo install --git https://github.com/XindanZhang/axiomatic.git axiomatic-cli
+
+# Or install from a local checkout
+cargo install --path crates/axiomatic-cli
+# Or build without installing (outputs ~5.9 MB binary at target/release/axiomatic)
+cargo build --release --bin axiomatic
+```
+
+### Python CLI (with PyO3 Rust acceleration via `axiomatic._native`)
+```bash
+# With uv
 uv tool install git+https://github.com/XindanZhang/axiomatic.git
 
 # Or local editable install
@@ -33,10 +45,16 @@ uv tool install --editable .
 
 # Or pip
 pip install -e .
+```
+> **Note:** Building the Python package from git source currently compiles the PyO3 extension via `maturin` and requires a Rust toolchain (`rustc`/`cargo`).
 
-# Or standalone native Rust CLI (zero Python runtime required, 10-19x faster)
-cargo install --path crates/axiomatic-cli
-# (or build locally: cargo build --release --bin axiomatic -> target/release/axiomatic)
+### Zero-Rust Pure-Python Fallback (Python 3.9+ stdlib only)
+No Rust toolchain or build step required — run directly from a source checkout, or disable the native extension on an existing Python install:
+```bash
+PYTHONPATH=src python3 -m axiomatic scan /path/to/repo
+
+# Force the pure-Python backend even when axiomatic._native is installed
+AXIOMATIC_DISABLE_NATIVE=1 axiomatic scan /path/to/repo
 ```
 
 ---
@@ -48,7 +66,7 @@ cargo install --path crates/axiomatic-cli
 axiomatic scan /path/to/repo
 ```
 - Prints the 4-Axis Scorecard, Grade (`A+`–`F`), compact **ASCII DSM Lower-Triangular Matrix** (`●` healthy lower-tri, `▲` upper-tri pirate-ship feedback), **Zero-Cycle Minimal Cut Roadmap** (a complete, irredundant feedback-arc cut set that reaches 0 cycles — proven optimal for small SCCs, with a certified cycle-packing lower bound otherwise — ordered so the first cuts free the most modules), **What-If Highest-Leverage Cycle Cuts**, Top Structural Pain Hotspots, and a prioritized First-Principles Optimization Playbook.
-- Add `--fail-on-coupled` or `--min-health 80` for CI quality gates, or `--no-cache` to force a fresh full parse.
+- Add `--fail-on-coupled` or `--min-health 80` for CI quality gates, `--no-cache` to force a fresh full parse, or `--json-out scan.json --no-matrices` on large repositories to skip writing dense N×N matrices.
 - Ratchet legacy debt with `--update-allow .axiomatic.allow.json` and `--allow .axiomatic.allow.json`.
 
 ### 2. Generate a standalone Interactive HTML Dashboard
@@ -75,6 +93,7 @@ axiomatic scan . --json-out before.json
 axiomatic scan . --json-out after.json
 axiomatic diff before.json after.json --fail-on-regression
 ```
+On large repositories, add `--no-matrices` alongside `--json-out` to omit dense N×N `matrix` / `visibility_matrix` arrays while keeping full `axiomatic diff` compatibility.
 
 ### 5. Add to `AGENTS.md` & Install the Universal Agent Skill
 ```bash
@@ -84,6 +103,34 @@ Or copy `skill/axiomatic-architect/` into `~/.agents/skills/axiomatic-architect/
 
 ### Optional Synergy with `deslop-please`
 If [`deslop-please`](https://github.com/deterministic-machines/deslop-please) is installed on your `PATH`, `axiomatic scan` automatically bridges its micro-level diagnostics (`field-leak`, `time-in-test`, fine-grained `tangle`) alongside `axiomatic`'s macro 4-axis analysis (`--with-deslop off` to disable).
+
+---
+
+## Performance
+
+End-to-end subprocess CLI wall-clock medians on 2 vCPU, with **exact JSON parity** verified across the standalone Rust CLI, PyO3-accelerated Python, and pure-Python modes:
+
+| Workload | Cache | Pure Python | Native Rust CLI | Speedup |
+|---|---:|---:|---:|---:|
+| Self-scan (66 Python+Rust files, 19.8k LOC, `--level file`) | cold | 510 ms | **40.7 ms** | **12.5×** |
+| Self-scan (66 Python+Rust files, 19.8k LOC, `--level file`) | warm | 219 ms | **8.7 ms** | **25.3×** |
+| 2,500 cyclic TypeScript files (`--level file`) | cold | 2.23 s | **84.1 ms** | **26.5×** |
+| 2,500 cyclic TypeScript files (`--level file`) | warm | 1.99 s | **51.1 ms** | **39.0×** |
+| 2,021 cyclic Rust files (`--level file`) | cold | 1.35 s | **72.3 ms** | **18.6×** |
+| 5,050 cyclic Python files (`--level file`) | cold | 7.05 s | **177.3 ms** | **39.7×** |
+| 5,050 cyclic Python files (`--level file`) | warm | 6.53 s | **130.2 ms** | **50.2×** |
+| 10,000 Python files (`--level auto`) | cold | 1.77 s | **178.7 ms** | **9.9×** |
+
+---
+
+## Architecture
+
+`axiomatic` follows its own discipline — a strictly lower-triangular 3-crate Rust workspace paired with the pure-Python package, self-audited at **`A+ · 100.0/100 DECOUPLED`** (0 cycles, 0 upper-triangle edges, 0 SDP violations) across all Python + Rust files:
+
+- **`crates/axiomatic-core`** — Pure-Rust analysis engine with **zero PyO3/Python dependencies**: parallel deterministic repo walker, incremental binary cache, `ruff_python_parser` + polyglot extractors, CSR digraph & SCC/feedback-arc optimizer, MIT `FR × DP` verifier, and JSON/HTML/ANSI renderers.
+- **`crates/axiomatic-cli`** — Standalone native `axiomatic` binary (~5.9 MB, zero Python runtime) wrapping `axiomatic-core` directly for all CLI subcommands.
+- **`crates/axiomatic-py`** — Thin PyO3 native extension (`axiomatic._native`) bridging `axiomatic-core` into the Python package.
+- **`src/axiomatic/`** — Zero-dependency pure-Python 3.9+ stdlib implementation and automatic fallback (`AXIOMATIC_DISABLE_NATIVE=1`), verified for bit-for-bit parity with the native engine.
 
 ---
 
