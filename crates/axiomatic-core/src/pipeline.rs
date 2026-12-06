@@ -29,7 +29,7 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
         ));
     }
 
-    let (granularity, source_files, raw_edges) = scan_repository(&root, config);
+    let (granularity, source_files, raw_edges, semantic_report) = scan_repository(&root, config);
     let eval = evaluate_dsm(&source_files, raw_edges, &granularity);
 
     let mut all_smells: Vec<CodeSmellData> = Vec::new();
@@ -56,7 +56,13 @@ pub fn run_full_scan(repo_root: &Path, config: &ScanConfig) -> Result<ScanResult
 
     let what_if_cuts = simulate_what_if_cuts(&eval, 8);
     let zero_cycle_plan = compute_zero_cycle_plan(&eval, 32);
-    let mut actions = build_optimization_playbook(&eval, &all_smells, &what_if_cuts, &ext_findings);
+    let mut actions = build_optimization_playbook(
+        &eval,
+        &all_smells,
+        &what_if_cuts,
+        &ext_findings,
+        Some(&semantic_report),
+    );
 
     let mut suppressed: Vec<String> = Vec::new();
     if let Some(allow_path) = &config.allowlist_path {

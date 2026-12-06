@@ -181,5 +181,6 @@ pub fn extract_polyglot_file(
         imports,
         smells,
         is_test: is_test_path(rel_path),
+        semantics: crate::semantic_types::FileSemantics::default(),
     }
 }

@@ -1,6 +1,6 @@
 //! First-principles optimization advisor, what-if cycle cut simulator, and zero-cycle planner (`optimizer.py`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::cut_plan::PlanConfig;
 use crate::dsm_eval::DsmEvaluation;
@@ -9,6 +9,9 @@ use crate::extract_types::CodeSmellData;
 use crate::replay::{compute_zero_cycle_plan as replay_zero_cycle, simulate_what_if_batch, CutStats};
 use crate::rounding::round_py;
 use crate::scan_types::{ExternalFinding, RefactoringAction, ZeroCyclePlan};
+use crate::semantic_types::SemanticReport;
+
+const WHAT_IF_CANDIDATE_CAP: usize = 256;
 
 fn suggest_cut_pattern(edge: &DependencyEdge, eval: &DsmEvaluation) -> String {
     let src_m = &eval.modules[&edge.source];
@@ -104,7 +107,7 @@ pub fn simulate_what_if_cuts(eval: &DsmEvaluation, max_candidates: usize) -> Vec
             .then_with(|| a.source.cmp(&b.source))
             .then_with(|| a.target.cmp(&b.target))
     });
-    candidates.truncate(35);
+    candidates.truncate(WHAT_IF_CANDIDATE_CAP);
 
     let pairs: Vec<(u32, u32)> = candidates
         .iter()
@@ -201,7 +204,11 @@ pub fn compute_zero_cycle_plan(eval: &DsmEvaluation, max_steps: usize) -> Option
     })
 }
 
-fn cycle_actions(eval: &DsmEvaluation, what_if_cuts: &[WhatIfCut]) -> Vec<RefactoringAction> {
+fn cycle_actions(
+    eval: &DsmEvaluation,
+    what_if_cuts: &[WhatIfCut],
+    semantic: Option<&SemanticReport>,
+) -> Vec<RefactoringAction> {
     let mut actions = Vec::new();
     for cb in &eval.coupled_blocks {
         let cb_set: HashSet<&str> = cb.modules.iter().map(String::as_str).collect();
@@ -236,7 +243,27 @@ fn cycle_actions(eval: &DsmEvaluation, what_if_cuts: &[WhatIfCut]) -> Vec<Refact
             let cyc_freed = (s.modules_in_cycles_before as i64) - (s.modules_in_cycles_after as i64);
             impact += s.propagation_cost_delta * 100.0 + (cyc_freed as f64) * 10.0;
         }
-        let how = if let Some(s) = sim {
+
+        let (is_false_cycle, sym_cycle_labels): (bool, Vec<String>) = match semantic {
+            Some(rep) if cb.modules.iter().all(|m| rep.covered_modules.contains(m)) => {
+                let mut matched_syms = Vec::new();
+                for (mods, _, labels) in &rep.symbol_cycles {
+                    let overlap = mods.iter().filter(|m| cb_set.contains(m.as_str())).count();
+                    if overlap >= 2 {
+                        matched_syms.extend(labels.iter().cloned());
+                    }
+                }
+                (matched_syms.is_empty(), matched_syms)
+            }
+            _ => (false, Vec::new()),
+        };
+
+        let how = if is_false_cycle {
+            format!(
+                "File-only false cycle: split co-located unrelated symbols out of [{}] into focused files so imports become lower-triangular — no Dependency Inversion is needed because the symbol call/type graph is already acyclic.",
+                cb.modules.join(", ")
+            )
+        } else if let Some(s) = sim {
             s.suggested_pattern.clone()
         } else if let Some(first_ue) = ordered_ue.first() {
             suggest_cut_pattern(first_ue, eval)
@@ -244,6 +271,35 @@ fn cycle_actions(eval: &DsmEvaluation, what_if_cuts: &[WhatIfCut]) -> Vec<Refact
             format!(
                 "Eliminate back-edges inside [{}] via Dependency Inversion or Coordinator.",
                 cb.modules.join(", ")
+            )
+        };
+        let why = if is_false_cycle {
+            format!(
+                "File-only false cycle violating MIT Axiom 1 (Independence): {} modules form SCC #{} with {} upper-triangle feedback edge(s) (total {} LOC), yet zero symbol-level cycle exists across them.",
+                cb.modules.len(),
+                cb.scc_id + 1,
+                cb.upper_triangle_edges.len(),
+                cb.total_loc
+            )
+        } else if !sym_cycle_labels.is_empty() {
+            let sprev: Vec<&str> = sym_cycle_labels.iter().take(4).map(String::as_str).collect();
+            let sellip = if sym_cycle_labels.len() > 4 { " <-> ..." } else { "" };
+            format!(
+                "Violates MIT Axiom 1 (Independence): {} modules form SCC #{} with {} upper-triangle feedback edge(s) preventing lower-triangularization (total {} LOC). True symbol-level cycle confirmed ({} symbol(s): {}{sellip}).",
+                cb.modules.len(),
+                cb.scc_id + 1,
+                cb.upper_triangle_edges.len(),
+                cb.total_loc,
+                sym_cycle_labels.len(),
+                sprev.join(" <-> ")
+            )
+        } else {
+            format!(
+                "Violates MIT Axiom 1 (Independence): {} modules form SCC #{} with {} upper-triangle feedback edge(s) preventing lower-triangularization (total {} LOC).",
+                cb.modules.len(),
+                cb.scc_id + 1,
+                cb.upper_triangle_edges.len(),
+                cb.total_loc
             )
         };
         let mut sorted_mods = cb.modules.clone();
@@ -262,13 +318,7 @@ fn cycle_actions(eval: &DsmEvaluation, what_if_cuts: &[WhatIfCut]) -> Vec<Refact
                 preview.join(" <-> ")
             ),
             targets: cb.modules.clone(),
-            why: format!(
-                "Violates MIT Axiom 1 (Independence): {} modules form SCC #{} with {} upper-triangle feedback edge(s) preventing lower-triangularization (total {} LOC).",
-                cb.modules.len(),
-                cb.scc_id + 1,
-                cb.upper_triangle_edges.len(),
-                cb.total_loc
-            ),
+            why,
             how,
             evidence: ev_lines,
             impact_score: round_py(impact, 1),
@@ -380,7 +430,10 @@ fn hotspot_actions(eval: &DsmEvaluation) -> Vec<RefactoringAction> {
     actions
 }
 
-fn depth_and_pain_zone_actions(eval: &DsmEvaluation) -> Vec<RefactoringAction> {
+fn depth_and_pain_zone_actions(
+    eval: &DsmEvaluation,
+    semantic: Option<&SemanticReport>,
+) -> Vec<RefactoringAction> {
     let mut mods: Vec<&_> = eval
         .ordered_modules
         .iter()
@@ -391,7 +444,21 @@ fn depth_and_pain_zone_actions(eval: &DsmEvaluation) -> Vec<RefactoringAction> {
     let mut actions = Vec::new();
     for mm in mods {
         let loc_per_pub = (mm.loc as f64) / (mm.public_symbols.max(1) as f64);
-        if mm.public_symbols > 7 && mm.public_symbols >= mm.private_symbols && loc_per_pub < 18.0 {
+        if eval.shallow_modules.contains(&mm.module_id) {
+            let pt_cnt = semantic
+                .and_then(|r| r.module_pass_throughs.get(&mm.module_id))
+                .copied()
+                .unwrap_or(0);
+            let extra_why = if pt_cnt > 0 {
+                format!(" Includes {pt_cnt} trivial pass-through wrapper(s) adding zero abstraction depth.")
+            } else {
+                String::new()
+            };
+            let how = if pt_cnt > 0 {
+                "Inline trivial pass-through wrappers, consolidate fine-grained helpers behind 2\u{2013}5 deep cohesive facade operations, and hide representation details.".to_string()
+            } else {
+                "Consolidate fine-grained helpers behind 2\u{2013}5 cohesive high-level facade operations, mark internal helpers private, and hide representation details.".to_string()
+            };
             actions.push(RefactoringAction {
                 priority: 0,
                 id: format!("shallow:{}", mm.module_id),
@@ -403,13 +470,15 @@ fn depth_and_pain_zone_actions(eval: &DsmEvaluation) -> Vec<RefactoringAction> {
                 ),
                 targets: vec![mm.module_id.clone()],
                 why: format!(
-                    "Violates MIT Axiom 2 (Information Content) & Ousterhout's Deep Module rule: exposes >7 public symbols ({:.0}% exposed) with thin implementation behind each.",
+                    "Violates MIT Axiom 2 (Information Content) & Ousterhout's Deep Module rule: exposes wide/thin public API ({:.0}% exposed) with shallow implementation behind each.{extra_why}",
                     mm.exposure_ratio * 100.0
                 ),
-                how: "Consolidate fine-grained helpers behind 2\u{2013}5 cohesive high-level facade operations, mark internal helpers private, and hide representation details.".to_string(),
+                how,
                 evidence: mm.files.iter().take(4).cloned().collect(),
                 impact_score: round_py(
-                    12.0 + ((mm.public_symbols - 7) as f64) * 0.8 + (mm.fan_in as f64) * 1.5,
+                    12.0 + (mm.public_symbols.saturating_sub(7) as f64) * 0.8
+                        + (pt_cnt as f64) * 1.5
+                        + (mm.fan_in as f64) * 1.5,
                     1,
                 ),
                 what_if: None,
@@ -443,132 +512,23 @@ fn depth_and_pain_zone_actions(eval: &DsmEvaluation) -> Vec<RefactoringAction> {
     actions
 }
 
-fn smell_and_external_actions(
-    smells: &[CodeSmellData],
-    external_findings: &[ExternalFinding],
-) -> Vec<RefactoringAction> {
-    let mut actions = Vec::new();
-    let mut kind_order: Vec<&str> = Vec::new();
-    let mut grouped: HashMap<&str, Vec<&CodeSmellData>> = HashMap::new();
-    for s in smells {
-        if !grouped.contains_key(s.kind.as_str()) {
-            kind_order.push(s.kind.as_str());
-        }
-        grouped.entry(s.kind.as_str()).or_default().push(s);
-    }
-    let mut kind_items: Vec<(&str, Vec<&CodeSmellData>)> = kind_order
-        .into_iter()
-        .map(|k| (k, grouped.remove(k).unwrap_or_default()))
-        .collect();
-    kind_items.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
-
-    for (kind, items) in kind_items {
-        if !matches!(
-            kind,
-            "mutable-global" | "private-import" | "wildcard-import" | "high-arity-cop" | "deep-relative-import"
-        ) {
-            continue;
-        }
-        let sev = if matches!(kind, "mutable-global" | "private-import") {
-            "high"
-        } else {
-            "low"
-        };
-        let targets: Vec<String> = items
-            .iter()
-            .map(|i| i.file.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .take(5)
-            .collect();
-        let evidence: Vec<String> = items
-            .iter()
-            .take(5)
-            .map(|i| format!("{}:{} ({})", i.file, i.line, i.symbol))
-            .collect();
-        actions.push(RefactoringAction {
-            priority: 0,
-            id: format!("connascence:{kind}"),
-            axis: "connascence".to_string(),
-            severity: sev.to_string(),
-            title: format!("Downgrade Connascence (`{kind}`): {} occurrence(s)", items.len()),
-            targets,
-            why: format!(
-                "Detected {} `{kind}` site(s) increasing implicit coupling strength across module boundaries.",
-                items.len()
-            ),
-            how: "Eliminate shared mutable globals (pass explicit state/context), ban cross-module private/wildcard imports, and replace >=6 positional arguments (CoP) with typed parameter/options objects (CoN).".to_string(),
-            evidence,
-            impact_score: round_py(
-                (if sev == "high" { 15.0 } else { 7.0 }) + (items.len().min(15) as f64) * 0.7,
-                1,
-            ),
-            what_if: None,
-        });
-    }
-
-    let mut rule_order: Vec<&str> = Vec::new();
-    let mut by_rule: HashMap<&str, Vec<&ExternalFinding>> = HashMap::new();
-    for ef in external_findings {
-        if !by_rule.contains_key(ef.rule.as_str()) {
-            rule_order.push(ef.rule.as_str());
-        }
-        by_rule.entry(ef.rule.as_str()).or_default().push(ef);
-    }
-    let mut rule_items: Vec<(&str, Vec<&ExternalFinding>)> = rule_order
-        .into_iter()
-        .map(|r| (r, by_rule.remove(r).unwrap_or_default()))
-        .collect();
-    rule_items.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
-
-    for (rule, findings) in rule_items {
-        let targets: Vec<String> = findings
-            .iter()
-            .map(|f| f.location.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .take(5)
-            .collect();
-        let evidence: Vec<String> = findings
-            .iter()
-            .take(5)
-            .map(|f| format!("{}: {}", f.location, f.message))
-            .collect();
-        actions.push(RefactoringAction {
-            priority: 0,
-            id: format!("deslop:{rule}"),
-            axis: "deslop".to_string(),
-            severity: if matches!(rule, "field-leak" | "tangle" | "module-cycle") {
-                "high"
-            } else {
-                "medium"
-            }
-            .to_string(),
-            title: format!("[deslop-please] Fix {} `{rule}` micro-structure finding(s)", findings.len()),
-            targets,
-            why: format!("Micro-level encapsulation/timing diagnostics bridged from `deslop-please` (`{rule}`)."),
-            how: "Fix from first principles: hide leaked fields behind narrow domain methods (`field-leak`), replace sleep/real-clock guesses with deterministic sync/injected clocks (`time-in-test`).".to_string(),
-            evidence,
-            impact_score: round_py(16.0 + (findings.len().min(10) as f64) * 1.2, 1),
-            what_if: None,
-        });
-    }
-    actions
-}
-
 /// Synthesize all 4 structural axes into a prioritized, deterministic refactoring playbook.
 pub fn build_optimization_playbook(
     eval: &DsmEvaluation,
     smells: &[CodeSmellData],
     what_if_cuts: &[WhatIfCut],
     external_findings: &[ExternalFinding],
+    semantic: Option<&SemanticReport>,
 ) -> Vec<RefactoringAction> {
     let mut raw = Vec::new();
-    raw.extend(cycle_actions(eval, what_if_cuts));
+    raw.extend(cycle_actions(eval, what_if_cuts, semantic));
     raw.extend(sdp_actions(eval));
     raw.extend(hotspot_actions(eval));
-    raw.extend(depth_and_pain_zone_actions(eval));
-    raw.extend(smell_and_external_actions(smells, external_findings));
+    raw.extend(depth_and_pain_zone_actions(eval, semantic));
+    raw.extend(crate::optimizer_smells::smell_and_external_actions(
+        smells,
+        external_findings,
+    ));
 
     raw.sort_by(|a, b| b.impact_score.total_cmp(&a.impact_score).then_with(|| a.id.cmp(&b.id)));
     for (i, a) in raw.iter_mut().enumerate() {

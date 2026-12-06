@@ -3,8 +3,10 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::bitset::{popcount_slice, round_propagation_cost, BitMatrix};
+use crate::bitset::{popcount_slice, BitMatrix};
+pub use crate::csr::tarjan_scc;
 use crate::csr::CsrDigraph;
+use crate::rounding::round_propagation_cost;
 
 pub const EXACT_ORDER_MAX_NODES: usize = 10;
 
@@ -53,75 +55,6 @@ pub struct ReachabilityData {
     pub desc: BitMatrix,
     pub anc: BitMatrix,
     pub cyclic_words: Vec<u64>,
-}
-
-/// Iterative Tarjan SCC; each component comes out sorted ascending by node index.
-pub fn tarjan_scc(graph: &CsrDigraph) -> Vec<Vec<u32>> {
-    let n = graph.n;
-    let mut index = vec![u32::MAX; n];
-    let mut low = vec![0u32; n];
-    let mut on_stack = vec![false; n];
-    let mut stack: Vec<usize> = Vec::with_capacity(n);
-    let mut call_stack: Vec<(usize, usize)> = Vec::new();
-    let mut sccs: Vec<Vec<u32>> = Vec::new();
-    let mut counter = 0u32;
-
-    for start in 0..n {
-        if index[start] != u32::MAX {
-            continue;
-        }
-        index[start] = counter;
-        low[start] = counter;
-        counter += 1;
-        stack.push(start);
-        on_stack[start] = true;
-        call_stack.push((start, 0));
-
-        while let Some((v, next_i)) = call_stack.last_mut() {
-            let v = *v;
-            let nbrs = graph.neighbors(v);
-            let mut descended = false;
-            while *next_i < nbrs.len() {
-                let w = nbrs[*next_i] as usize;
-                *next_i += 1;
-                if index[w] == u32::MAX {
-                    index[w] = counter;
-                    low[w] = counter;
-                    counter += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    call_stack.push((w, 0));
-                    descended = true;
-                    break;
-                }
-                if on_stack[w] && index[w] < low[v] {
-                    low[v] = index[w];
-                }
-            }
-            if descended {
-                continue;
-            }
-            call_stack.pop();
-            if let Some(&(parent, _)) = call_stack.last() {
-                if low[v] < low[parent] {
-                    low[parent] = low[v];
-                }
-            }
-            if low[v] == index[v] {
-                let mut comp = Vec::new();
-                while let Some(w) = stack.pop() {
-                    on_stack[w] = false;
-                    comp.push(w as u32);
-                    if w == v {
-                        break;
-                    }
-                }
-                comp.sort_unstable();
-                sccs.push(comp);
-            }
-        }
-    }
-    sccs
 }
 
 /// Topologically sort SCCs (dependencies first) with deterministic `(layer, -fan_in, first_member)` tie-breaking.

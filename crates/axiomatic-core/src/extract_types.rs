@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::semantic_types::FileSemantics;
+
 /// An unresolved import/use statement extracted from a source file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawImportData {
@@ -42,6 +44,8 @@ pub struct ExtractedFileData {
     pub imports: Vec<RawImportData>,
     pub smells: Vec<CodeSmellData>,
     pub is_test: bool,
+    #[serde(default)]
+    pub semantics: FileSemantics,
 }
 
 /// One file read + extracted in batch mode: `(rel_path, mtime_ns, size, data)`.

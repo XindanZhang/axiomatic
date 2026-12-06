@@ -22,13 +22,17 @@ def _run_cli(
     native: bool,
     cwd: Path,
     env_extra: Optional[Dict[str, str]] = None,
+    use_py_native: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["NO_COLOR"] = "1"
     if native:
         cmd = [str(NATIVE_BIN), *args]
     else:
-        env["AXIOMATIC_DISABLE_NATIVE"] = "1"
+        if use_py_native:
+            env.pop("AXIOMATIC_DISABLE_NATIVE", None)
+        else:
+            env["AXIOMATIC_DISABLE_NATIVE"] = "1"
         env["PYTHONPATH"] = str(REPO_ROOT / "src")
         cmd = [sys.executable, "-m", "axiomatic", *args]
     if env_extra:
@@ -65,13 +69,20 @@ class TestNativeCliParity(unittest.TestCase):
         expected_rc: Optional[int] = None,
         check_stdout: bool = True,
         env_extra: Optional[Dict[str, str]] = None,
+        use_py_native: bool = False,
     ) -> Tuple[Dict[str, Any], subprocess.CompletedProcess[str]]:
         with tempfile.TemporaryDirectory() as out_dir:
             rs_json = Path(out_dir) / "rs.json"
             py_json = Path(out_dir) / "py.json"
             base = ["scan", str(repo), "--with-deslop", "off", "--no-color", *extra_args]
             rs_p = _run_cli([*base, "--json-out", str(rs_json)], native=True, cwd=repo, env_extra=env_extra)
-            py_p = _run_cli([*base, "--json-out", str(py_json)], native=False, cwd=repo, env_extra=env_extra)
+            py_p = _run_cli(
+                [*base, "--json-out", str(py_json)],
+                native=False,
+                cwd=repo,
+                env_extra=env_extra,
+                use_py_native=use_py_native,
+            )
             self.assertEqual(rs_p.returncode, py_p.returncode, f"rc mismatch: rs={rs_p.stderr} py={py_p.stderr}")
             if expected_rc is not None:
                 self.assertEqual(rs_p.returncode, expected_rc)
@@ -88,10 +99,19 @@ class TestNativeCliParity(unittest.TestCase):
         self.assertEqual(rs_v.returncode, 0)
         self.assertEqual(rs_v.stdout, py_v.stdout)
 
+        # Full repo (Python + Rust): standalone Rust CLI == Python CLI + _native bit-exact, 100.0/100 A+
         data, _ = self._assert_both_scan_match(
             REPO_ROOT,
             ["--no-cache", "--level", "file", "--fail-on-coupled", "--min-health", "100"],
             expected_rc=0,
+            use_py_native=True,
+        )
+        # Pure-Python subset of repo: standalone Rust CLI == zero-dep pure-Python fallback bit-exact!
+        self._assert_both_scan_match(
+            REPO_ROOT,
+            ["--no-cache", "--level", "file", "--lang", "python", "--fail-on-coupled", "--min-health", "100"],
+            expected_rc=0,
+            use_py_native=False,
         )
         self.assertEqual(data["summary"]["matrix_classification"], "DECOUPLED")
         self.assertEqual(data["summary"]["health_score"], 100.0)
@@ -269,8 +289,13 @@ class TestNativeCliParity(unittest.TestCase):
             (root / "rb" / "main.rb").write_text("require_relative 'lib/core'\n", encoding="utf-8")
 
             for lvl in ("auto", "file", "dir", "depth:2"):
-                self._assert_both_scan_match(root, ["--no-cache", "--level", lvl], expected_rc=0)
-            self._assert_both_scan_match(root, ["--no-cache", "--lang", "ts", "--lang", "rust", "--include-tests"], expected_rc=0)
+                self._assert_both_scan_match(root, ["--no-cache", "--level", lvl], expected_rc=0, use_py_native=True)
+            self._assert_both_scan_match(
+                root,
+                ["--no-cache", "--lang", "ts", "--lang", "rust", "--include-tests"],
+                expected_rc=0,
+                use_py_native=True,
+            )
 
     def test_verify_skeleton_diff_report_and_init_agents_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -450,6 +475,7 @@ class TestNativeCliParity(unittest.TestCase):
                     "-1.0",
                 ],
                 expected_rc=0,
+                use_py_native=True,
             )
             self.assertNotIn("&", data["ordered_modules"])
             self.assertNotIn("~", data["ordered_modules"])
@@ -479,7 +505,7 @@ class TestNativeCliParity(unittest.TestCase):
             py_j = Path(tmp) / "deslop_py.json"
             base = ["scan", str(root), "--no-cache", "--level", "file", "--with-deslop", "on", "--no-color"]
             rp = _run_cli([*base, "--json-out", str(rs_j)], native=True, cwd=root, env_extra=path_env)
-            pp = _run_cli([*base, "--json-out", str(py_j)], native=False, cwd=root, env_extra=path_env)
+            pp = _run_cli([*base, "--json-out", str(py_j)], native=False, cwd=root, env_extra=path_env, use_py_native=True)
             self.assertEqual((rp.returncode, pp.returncode), (0, 0), f"rs={rp.stderr} py={pp.stderr}")
             self.assertEqual(_load_json_no_ts(rs_j), _load_json_no_ts(py_j))
             self.assertGreaterEqual(len(_load_json_no_ts(rs_j)["external_findings"]), 1100)

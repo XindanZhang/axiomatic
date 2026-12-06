@@ -1,278 +1,480 @@
-//! TypeScript / JavaScript static extractor (mirrors `extractors/ts_js_lang.py`).
+//! True AST TypeScript / TSX / JavaScript body complexity, field-access, and call extractor (Layer 2).
 
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
 
-use regex::Regex;
+use tree_sitter::Node;
 
-use crate::branches::estimate_branch_complexity;
-use crate::comments::strip_c_style_comments;
+use crate::ast_helpers::{
+    finalize_file_semantics, is_mutating_method, is_readonly_method, node_text, parse_tree,
+    unwrap_type_name, TreeLang,
+};
+use crate::extract_ts_decls::{collect_ts_top_level, TsTopLevelOut};
+use crate::extract_ts_syntax::{extract_param_info, member_chain, strip_quotes};
 use crate::extract_types::{
     check_god_file_smell, is_test_path, CodeSmellData, ExtractedFileData, RawImportData,
 };
-use crate::fn_complexity::estimate_max_function_complexity;
-use crate::line_scan::{count_lines, LineLocator};
+use crate::line_scan::count_lines;
+use crate::semantic_types::{FieldAccessSite, FileSemantics, SymbolRef};
 
-struct TsRegexes {
-    es_import_from: Regex,
-    es_export_from: Regex,
-    side_effect_import: Regex,
-    require_re: Regex,
-    dynamic_import: Regex,
-    export_decl: Regex,
-    internal_decl: Regex,
-    abstract_re: Regex,
-    concrete_re: Regex,
-    fn_open: Regex,
+const MAX_AST_DEPTH: usize = 256;
+
+struct WalkEnv<'a> {
+    scope: i32,
+    caller: &'a str,
+    owner: &'a str,
+    types: &'a HashMap<String, String>,
+    depth: usize,
 }
 
-fn ts_regexes() -> &'static TsRegexes {
-    static RES: OnceLock<TsRegexes> = OnceLock::new();
-    RES.get_or_init(|| TsRegexes {
-        es_import_from: Regex::new(
-            r#"(?m)^[ \t]*import[ \t]+(?:(?P<type_kw>type)[ \t]+)?(?:(?P<wild>\*)[ \t]+as[ \t]+[A-Za-z_$][\w$]*|\{[^;'"=`()]*\}|[A-Za-z_$][\w$]*(?:[ \t]*,[ \t]*(?:(?P<wild2>\*)[ \t]+as[ \t]+[A-Za-z_$][\w$]*|\{[^;'"=`()]*\}))?)\s+from\s*['"](?P<path>[^'"]+)['"]"#,
-        )
-        .unwrap(),
-        es_export_from: Regex::new(
-            r#"(?m)^[ \t]*export[ \t]+(?:(?P<type_kw>type)[ \t]+)?(?:(?P<wild_reexport>\*)(?:[ \t]+as[ \t]+[A-Za-z_$][\w$]*)?|\{[^;'"=`()]*\})\s+from\s*['"](?P<path>[^'"]+)['"]"#,
-        )
-        .unwrap(),
-        side_effect_import: Regex::new(r#"(?m)^[ \t]*import[ \t]+['"](?P<path>[^'"]+)['"]"#).unwrap(),
-        require_re: Regex::new(r#"\brequire\s*\(\s*['"](?P<path>[^'"]+)['"]\s*\)"#).unwrap(),
-        dynamic_import: Regex::new(r#"\bimport\s*\(\s*['"](?P<path>[^'"]+)['"]\s*\)"#).unwrap(),
-        export_decl: Regex::new(
-            r#"(?m)^[ \t]*export[ \t]+(?:default[ \t]+)?(?:declare[ \t]+)?(?:async[ \t]+)?(?:function|class|abstract[ \t]+class|interface|type|enum|const|let|var)[ \t]+(\w+)?"#,
-        )
-        .unwrap(),
-        internal_decl: Regex::new(
-            r#"(?m)^[ \t]*(?:async[ \t]+)?(?:function|class|abstract[ \t]+class|interface|type|enum)[ \t]+(\w+)"#,
-        )
-        .unwrap(),
-        abstract_re: Regex::new(
-            r#"(?m)^[ \t]*(?:export[ \t]+)?(?:declare[ \t]+)?(?:interface|type[ \t]+\w+[ \t]*=|abstract[ \t]+class)\b"#,
-        )
-        .unwrap(),
-        concrete_re: Regex::new(
-            r#"(?m)^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:async[ \t]+)?(?:function|class)\b"#,
-        )
-        .unwrap(),
-        fn_open: Regex::new(
-            r#"(?:function\s+(\w+)|(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?)\s*(?:<[^>]*>)?\s*\("#,
-        )
-        .unwrap(),
-    })
+struct TsBodyWalker<'a> {
+    rel_path: &'a str,
+    src: &'a [u8],
+    top: TsTopLevelOut,
+    seen_refs: HashSet<(String, String, String)>,
+    total_cc: usize,
+    fn_scope_cc: Vec<usize>,
+    max_params: usize,
 }
 
-fn extract_balanced_parens(text: &str, open_idx: usize) -> Option<&str> {
-    let mut depth = 1usize;
-    let mut in_str: Option<char> = None;
-    let mut skip_next = false;
-    let after = &text[open_idx + 1..];
-    for (rel_byte, ch) in after.char_indices().take(1199) {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if let Some(q) = in_str {
-            if ch == '\\' {
-                skip_next = true;
-            } else if ch == q {
-                in_str = None;
-            }
-        } else {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(&after[..rel_byte]);
-                    }
-                }
-                '\'' | '"' | '`' => in_str = Some(ch),
-                _ => {}
-            }
+impl<'a> TsBodyWalker<'a> {
+    fn text(&self, node: Node<'_>) -> &'a str {
+        node_text(node, self.src)
+    }
+
+    fn line_of(&self, node: Node<'_>) -> usize {
+        node.start_position().row + 1
+    }
+
+    fn add_cc(&mut self, scope: i32) {
+        self.total_cc += 1;
+        if scope >= 0 {
+            self.fn_scope_cc[scope as usize] += 1;
         }
     }
-    None
-}
 
-fn count_top_level_params(raw_params: &str) -> usize {
-    let mut depth = 0usize;
-    let mut commas = 0usize;
-    for &b in raw_params.as_bytes() {
-        match b {
-            b'(' | b'{' | b'<' | b'[' => depth += 1,
-            b',' if depth == 0 => commas += 1,
-            b')' | b'}' | b'>' | b']' if depth > 0 => depth -= 1,
+    fn record_ref(&mut self, caller: &str, qual: &str, callee: &str, kind: &str, line: usize) {
+        if caller.is_empty() || callee.is_empty() {
+            return;
+        }
+        let key = (caller.to_string(), qual.to_string(), callee.to_string());
+        if self.seen_refs.insert(key) {
+            self.top.sem.symbol_refs.push(SymbolRef {
+                caller: caller.to_string(),
+                qualifier: qual.to_string(),
+                callee: callee.to_string(),
+                ref_kind: kind.to_string(),
+                line,
+            });
+        }
+    }
+
+    fn walk(&mut self, node: Node<'_>, env: &WalkEnv<'_>) {
+        if env.depth > MAX_AST_DEPTH {
+            return;
+        }
+        self.visit_node(node, env);
+
+        match node.kind() {
+            "function_declaration"
+            | "generator_function_declaration"
+            | "function_expression"
+            | "generator_function"
+            | "arrow_function"
+            | "method_definition" => {
+                self.enter_fn_scope(node, env);
+                return;
+            }
+            "class_declaration" | "abstract_class_declaration" | "class" => {
+                let cname = node
+                    .child_by_field_name("name")
+                    .map(|n| self.text(n).to_string())
+                    .unwrap_or_else(|| env.owner.to_string());
+                let next_env = WalkEnv {
+                    scope: -1,
+                    caller: &cname,
+                    owner: &cname,
+                    types: env.types,
+                    depth: env.depth + 1,
+                };
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    self.walk(ch, &next_env);
+                }
+                return;
+            }
+            "statement_block" | "program" => {
+                let mut next_types = env.types.clone();
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    self.collect_var_types(ch, &mut next_types);
+                    let stmt_caller = self.top_stmt_caller(ch, env.caller, env.owner);
+                    let child_env = WalkEnv {
+                        scope: env.scope,
+                        caller: &stmt_caller,
+                        owner: env.owner,
+                        types: &next_types,
+                        depth: env.depth + 1,
+                    };
+                    self.walk(ch, &child_env);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let child_env = WalkEnv {
+            depth: env.depth + 1,
+            ..*env
+        };
+        let mut cur = node.walk();
+        for ch in node.named_children(&mut cur) {
+            self.walk(ch, &child_env);
+        }
+    }
+
+    fn visit_node(&mut self, node: Node<'_>, env: &WalkEnv<'_>) {
+        match node.kind() {
+            "if_statement"
+            | "for_statement"
+            | "for_in_statement"
+            | "while_statement"
+            | "do_statement"
+            | "switch_case"
+            | "catch_clause"
+            | "ternary_expression" => self.add_cc(env.scope),
+            "binary_expression" => {
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| matches!(self.text(op), "&&" | "||" | "??"))
+                {
+                    self.add_cc(env.scope);
+                }
+            }
+            "call_expression" => self.handle_call(node, env),
+            "new_expression" => {
+                if let Some(ctor) = node.child_by_field_name("constructor") {
+                    let raw = unwrap_type_name(self.text(ctor));
+                    let (q, c) = split_dot_qual(&raw);
+                    self.record_ref(env.caller, q, c, "call", self.line_of(node));
+                }
+            }
+            "assignment_expression" | "augmented_assignment_expression" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.record_write(left, env, self.line_of(node));
+                }
+            }
+            "update_expression" => {
+                if let Some(arg) = node.child_by_field_name("argument") {
+                    self.record_write(arg, env, self.line_of(node));
+                }
+            }
+            "unary_expression" => {
+                if node.child_by_field_name("operator").is_some_and(|op| self.text(op) == "delete") {
+                    if let Some(arg) = node.child_by_field_name("argument") {
+                        self.record_write(arg, env, self.line_of(node));
+                    }
+                }
+            }
+            "type_identifier" => {
+                let nm = self.text(node);
+                if !env.caller.is_empty() && !nm.is_empty() {
+                    self.record_ref(env.caller, "", nm, "type_ref", self.line_of(node));
+                }
+            }
+            "class_heritage" | "extends_clause" | "implements_clause" => {
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    let base = unwrap_type_name(self.text(ch));
+                    if !base.is_empty() && !env.caller.is_empty() {
+                        let (q, c) = split_dot_qual(&base);
+                        self.record_ref(env.caller, q, c, "inherit", self.line_of(ch));
+                    }
+                }
+            }
             _ => {}
         }
     }
-    commas + 1
-}
 
-fn collect_es_imports(
-    re: &Regex,
-    cleaned: &str,
-    rel_path: &str,
-    locator: &LineLocator,
-    seen: &mut HashSet<(String, usize)>,
-    imports: &mut Vec<RawImportData>,
-    smells: &mut Vec<CodeSmellData>,
-) {
-    for cap in re.captures_iter(cleaned) {
-        let Some(m_all) = cap.get(0) else {
-            continue;
-        };
-        let Some(m_path) = cap.name("path") else {
-            continue;
-        };
-        let raw_p = m_path.as_str();
-        let line = locator.line_at(m_all.start());
-        let is_wild = cap.name("wild").is_some()
-            || cap.name("wild2").is_some()
-            || cap.name("wild_reexport").is_some();
-        let kind = if cap.name("type_kw").is_some() {
-            "type_import"
+    fn top_stmt_caller(&self, stmt: Node<'_>, cur_caller: &str, owner: &str) -> String {
+        if !cur_caller.is_empty() {
+            return cur_caller.to_string();
+        }
+        let target = if stmt.kind() == "export_statement" {
+            stmt.child_by_field_name("declaration").unwrap_or(stmt)
         } else {
-            "import"
+            stmt
         };
-        let key = (raw_p.to_string(), line);
-        if seen.insert(key) {
-            imports.push(RawImportData {
-                raw_target: raw_p.to_string(),
-                line,
-                kind: kind.to_string(),
-                is_wildcard: is_wild,
-                imported_names: Vec::new(),
-            });
+        if matches!(target.kind(), "lexical_declaration" | "variable_declaration") {
+            let mut c = target.walk();
+            for ch in target.named_children(&mut c) {
+                if ch.kind() == "variable_declarator" {
+                    if let (Some(nm), Some(val)) = (ch.child_by_field_name("name"), ch.child_by_field_name("value")) {
+                        if matches!(val.kind(), "arrow_function" | "function_expression") {
+                            return self.text(nm).to_string();
+                        }
+                    }
+                }
+            }
         }
-        if is_wild {
-            smells.push(CodeSmellData {
-                kind: "wildcard-import".to_string(),
-                file: rel_path.to_string(),
-                line,
-                symbol: raw_p.to_string(),
-                detail: format!("Wildcard import/re-export `{raw_p}` widens module interface."),
-                connascence_level: "static".to_string(),
-            });
-        }
-        if raw_p.matches("../").count() >= 3 {
-            smells.push(CodeSmellData {
-                kind: "deep-relative-import".to_string(),
-                file: rel_path.to_string(),
-                line,
-                symbol: raw_p.to_string(),
-                detail: format!("Deep traversal `{raw_p}` reaches across multiple module boundaries."),
-                connascence_level: "structural".to_string(),
-            });
-        }
+        owner.to_string()
     }
-}
 
-/// Extract imports, symbols, complexity, and smells from a TypeScript/JavaScript source file.
-pub fn extract_ts_js_file(
-    rel_path: &str,
-    text: &str,
-    module_id: &str,
-    language: &str,
-) -> ExtractedFileData {
-    let re = ts_regexes();
-    let (loc, blank, comment) = count_lines(text, "//");
-    let cleaned = strip_c_style_comments(text, false);
-    let locator = LineLocator::new(&cleaned);
-
-    let mut imports = Vec::new();
-    let mut smells = Vec::new();
-    let mut seen: HashSet<(String, usize)> = HashSet::new();
-
-    collect_es_imports(
-        &re.es_import_from,
-        &cleaned,
-        rel_path,
-        &locator,
-        &mut seen,
-        &mut imports,
-        &mut smells,
-    );
-    collect_es_imports(
-        &re.es_export_from,
-        &cleaned,
-        rel_path,
-        &locator,
-        &mut seen,
-        &mut imports,
-        &mut smells,
-    );
-
-    for (pat, kind) in [
-        (&re.side_effect_import, "import"),
-        (&re.require_re, "require"),
-        (&re.dynamic_import, "import"),
-    ] {
-        for cap in pat.captures_iter(&cleaned) {
-            let Some(m_all) = cap.get(0) else {
+    fn collect_var_types(&self, stmt: Node<'_>, types: &mut HashMap<String, String>) {
+        let decl = if stmt.kind() == "export_statement" {
+            stmt.child_by_field_name("declaration").unwrap_or(stmt)
+        } else {
+            stmt
+        };
+        if !matches!(decl.kind(), "lexical_declaration" | "variable_declaration") {
+            return;
+        }
+        let mut cur = decl.walk();
+        for ch in decl.named_children(&mut cur) {
+            if ch.kind() != "variable_declarator" {
+                continue;
+            }
+            let Some(nm_node) = ch.child_by_field_name("name").filter(|n| n.kind() == "identifier") else {
                 continue;
             };
-            let Some(m_path) = cap.name("path") else {
-                continue;
-            };
-            let raw_p = m_path.as_str();
-            let line = locator.line_at(m_all.start());
-            if seen.insert((raw_p.to_string(), line)) {
-                imports.push(RawImportData {
-                    raw_target: raw_p.to_string(),
-                    line,
-                    kind: kind.to_string(),
-                    is_wildcard: false,
-                    imported_names: Vec::new(),
-                });
+            let var_name = self.text(nm_node).to_string();
+            if let Some(ty_node) = ch.child_by_field_name("type") {
+                let t = unwrap_type_name(self.text(ty_node).trim_start_matches(':'));
+                if !t.is_empty() {
+                    types.insert(var_name, t);
+                    continue;
+                }
+            }
+            if let Some(val) = ch.child_by_field_name("value").filter(|v| v.kind() == "new_expression") {
+                if let Some(ctor) = val.child_by_field_name("constructor") {
+                    let t = unwrap_type_name(self.text(ctor));
+                    if !t.is_empty() {
+                        types.insert(var_name, t);
+                    }
+                }
             }
         }
     }
 
-    let public_symbols = re.export_decl.find_iter(&cleaned).count();
-    let private_symbols = re.internal_decl.find_iter(&cleaned).count();
-    let abstract_symbols = re.abstract_re.find_iter(&cleaned).count();
-    let concrete_symbols = re.concrete_re.find_iter(&cleaned).count();
-    let complexity = estimate_branch_complexity(&cleaned);
-
-    let mut max_params = 0usize;
-    for cap in re.fn_open.captures_iter(&cleaned) {
-        let Some(m_all) = cap.get(0) else {
-            continue;
-        };
-        let fn_name = cap
-            .get(1)
-            .or_else(|| cap.get(2))
-            .map(|m| m.as_str())
-            .unwrap_or("<anonymous>");
-        let Some(extracted) = extract_balanced_parens(&cleaned, m_all.end() - 1) else {
-            continue;
-        };
-        let raw_params = extracted.trim();
-        if raw_params.is_empty() {
-            continue;
+    fn enter_fn_scope(&mut self, node: Node<'_>, env: &WalkEnv<'_>) {
+        let new_scope = self.fn_scope_cc.len() as i32;
+        self.fn_scope_cc.push(1);
+        let (params, _) = extract_param_info(node, self.src);
+        let pcount = params.len();
+        if pcount > self.max_params {
+            self.max_params = pcount;
         }
-        let pcount = count_top_level_params(raw_params);
-        if pcount > max_params {
-            max_params = pcount;
-        }
+        let fn_name = node
+            .child_by_field_name("name")
+            .map(|n| self.text(n).to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if !env.caller.is_empty() {
+                    env.caller.to_string()
+                } else {
+                    "<anonymous>".to_string()
+                }
+            });
         if pcount >= 6 {
-            smells.push(CodeSmellData {
+            self.top.smells.push(CodeSmellData {
                 kind: "high-arity-cop".to_string(),
-                file: rel_path.to_string(),
-                line: locator.line_at(m_all.start()),
-                symbol: fn_name.to_string(),
+                file: self.rel_path.to_string(),
+                line: self.line_of(node),
+                symbol: fn_name.clone(),
                 detail: format!(
                     "Function `{fn_name}` accepts {pcount} positional parameters (Connascence of Position); pass an options object."
                 ),
                 connascence_level: "static".to_string(),
             });
         }
+        let mut next_types = env.types.clone();
+        for (pn, pt) in params {
+            if !pn.is_empty() && !pt.is_empty() {
+                next_types.insert(pn, pt);
+            }
+        }
+        let full_caller = if !env.owner.is_empty() && node.kind() == "method_definition" {
+            format!("{}.{fn_name}", env.owner)
+        } else {
+            fn_name.clone()
+        };
+        let next_env = WalkEnv {
+            scope: new_scope,
+            caller: &full_caller,
+            owner: env.owner,
+            types: &next_types,
+            depth: env.depth + 1,
+        };
+        let mut cur = node.walk();
+        for ch in node.named_children(&mut cur) {
+            self.walk(ch, &next_env);
+        }
+        let own_cc = self.fn_scope_cc[new_scope as usize];
+        let fn_line = self.line_of(node);
+        for sym in self.top.sem.symbols.iter_mut().rev() {
+            if sym.line == fn_line && sym.name == fn_name {
+                sym.complexity = own_cc;
+                if own_cc > 1 {
+                    sym.is_pass_through = false;
+                    sym.delegate_target.clear();
+                }
+                break;
+            }
+        }
     }
 
-    let max_fn_cc = complexity.min(estimate_max_function_complexity(&cleaned, language));
-    smells.extend(check_god_file_smell(rel_path, loc, complexity, Some(max_fn_cc)));
+    fn handle_call(&mut self, node: Node<'_>, env: &WalkEnv<'_>) {
+        let Some(func) = node.child_by_field_name("function") else {
+            return;
+        };
+        let line = self.line_of(node);
+        let fn_txt = self.text(func);
+        if fn_txt == "import" || fn_txt == "require" {
+            if let Some(first) = node.child_by_field_name("arguments").and_then(|a| a.named_child(0)) {
+                if first.kind() == "string" {
+                    let raw_p = strip_quotes(self.text(first)).to_string();
+                    if !raw_p.is_empty() && self.top.seen_import_sites.insert((raw_p.clone(), line)) {
+                        self.top.imports.push(RawImportData {
+                            raw_target: raw_p,
+                            line,
+                            kind: if fn_txt == "require" { "require" } else { "import" }.to_string(),
+                            is_wildcard: false,
+                            imported_names: Vec::new(),
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        if func.kind() == "identifier" {
+            self.record_ref(env.caller, "", fn_txt, "call", line);
+        } else if func.kind() == "member_expression" {
+            if let Some((root, parts)) = member_chain(func, self.src) {
+                if parts.len() == 1 {
+                    let qual = env.types.get(&root).map(String::as_str).unwrap_or(&root);
+                    self.record_ref(env.caller, qual, &parts[0], "call", line);
+                } else if parts.len() >= 2 && root != "this" {
+                    if let Some(rty) = env.types.get(&root) {
+                        let method = parts.last().map(String::as_str).unwrap_or("");
+                        let ak = if is_mutating_method("typescript", method) {
+                            Some("mutate_call")
+                        } else if parts.len() >= 3 && !is_readonly_method(method) {
+                            Some("deep_chain")
+                        } else {
+                            None
+                        };
+                        if let Some(kind) = ak {
+                            self.top.sem.field_accesses.push(FieldAccessSite {
+                                receiver: root,
+                                receiver_type: rty.clone(),
+                                field: parts[0].clone(),
+                                chain: parts.join("."),
+                                access_kind: kind.to_string(),
+                                caller_symbol: env.caller.to_string(),
+                                caller_owner: env.owner.to_string(),
+                                line,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_write(&mut self, target: Node<'_>, env: &WalkEnv<'_>, line: usize) {
+        let Some((root, parts)) = member_chain(target, self.src) else {
+            return;
+        };
+        if parts.is_empty() || root == "this" {
+            return;
+        }
+        if let Some(rty) = env.types.get(&root) {
+            self.top.sem.field_accesses.push(FieldAccessSite {
+                receiver: root,
+                receiver_type: rty.clone(),
+                field: parts[0].clone(),
+                chain: parts.join("."),
+                access_kind: "write".to_string(),
+                caller_symbol: env.caller.to_string(),
+                caller_owner: env.owner.to_string(),
+                line,
+            });
+        }
+    }
+}
+
+fn split_dot_qual(s: &str) -> (&str, &str) {
+    match s.rsplit_once('.') {
+        Some((q, c)) => (q, c),
+        None => ("", s),
+    }
+}
+
+/// Extract imports, re-exports, symbols, AST complexity, and semantic facts from TS/TSX/JS.
+pub fn extract_ts_js_file(
+    rel_path: &str,
+    text: &str,
+    module_id: &str,
+    language: &str,
+) -> ExtractedFileData {
+    let (loc, blank, comment) = count_lines(text, "//");
+    let ts_lang = if language == "javascript" {
+        TreeLang::JavaScript
+    } else if rel_path.ends_with(".tsx") {
+        TreeLang::Tsx
+    } else {
+        TreeLang::TypeScript
+    };
+
+    let Some(tree) = parse_tree(ts_lang, text) else {
+        return ExtractedFileData {
+            rel_path: rel_path.to_string(),
+            language: language.to_string(),
+            module_id: module_id.to_string(),
+            loc,
+            blank_lines: blank,
+            comment_lines: comment,
+            public_symbols: 0,
+            private_symbols: 0,
+            abstract_symbols: 0,
+            concrete_symbols: 0,
+            cyclomatic_complexity: 1,
+            max_function_complexity: 1,
+            max_param_count: 0,
+            imports: Vec::new(),
+            smells: check_god_file_smell(rel_path, loc, 1, None),
+            is_test: is_test_path(rel_path),
+            semantics: FileSemantics::default(),
+        };
+    };
+
+    let src = text.as_bytes();
+    let root = tree.root_node();
+    let top = collect_ts_top_level(root, rel_path, src);
+    let mut walker = TsBodyWalker {
+        rel_path,
+        src,
+        top,
+        seen_refs: HashSet::new(),
+        total_cc: 1,
+        fn_scope_cc: Vec::new(),
+        max_params: 0,
+    };
+    let empty = HashMap::new();
+    let env = WalkEnv {
+        scope: -1,
+        caller: "",
+        owner: "",
+        types: &empty,
+        depth: 0,
+    };
+    walker.walk(root, &env);
+
+    let max_fn_cc = walker.fn_scope_cc.into_iter().max().unwrap_or(1).min(walker.total_cc);
+    walker
+        .top
+        .smells
+        .extend(check_god_file_smell(rel_path, loc, walker.total_cc, Some(max_fn_cc)));
+    finalize_file_semantics(&mut walker.top.sem);
 
     ExtractedFileData {
         rel_path: rel_path.to_string(),
@@ -281,15 +483,16 @@ pub fn extract_ts_js_file(
         loc,
         blank_lines: blank,
         comment_lines: comment,
-        public_symbols,
-        private_symbols,
-        abstract_symbols,
-        concrete_symbols,
-        cyclomatic_complexity: complexity,
+        public_symbols: walker.top.pub_s,
+        private_symbols: walker.top.priv_s,
+        abstract_symbols: walker.top.abst_s,
+        concrete_symbols: walker.top.conc_s,
+        cyclomatic_complexity: walker.total_cc,
         max_function_complexity: max_fn_cc,
-        max_param_count: max_params,
-        imports,
-        smells,
+        max_param_count: walker.max_params,
+        imports: walker.top.imports,
+        smells: walker.top.smells,
         is_test: is_test_path(rel_path),
+        semantics: walker.top.sem,
     }
 }

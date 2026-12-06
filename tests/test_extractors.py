@@ -313,7 +313,7 @@ class TestExtractors(unittest.TestCase):
 
                 _, _, e1 = scan_repository(root, level="file", use_cache=True)
                 self.assertEqual(e1, [])
-                cache_files = list(cache_dir.glob("extract-v*.json"))
+                cache_files = list(cache_dir.glob("extract-native-v*.bin")) + list(cache_dir.glob("extract-v*.json"))
                 self.assertEqual(len(cache_files), 1)
                 _, _, e2 = scan_repository(root, level="file", use_cache=True)
                 self.assertEqual(e2, [])

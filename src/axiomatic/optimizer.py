@@ -22,9 +22,12 @@ from axiomatic.models import (
     DependencyEdge,
     ExternalFinding,
     RefactoringAction,
+    SemanticReport,
     WhatIfCut,
     ZeroCyclePlan,
 )
+
+WHAT_IF_CANDIDATE_CAP = 256
 
 
 def _graph_state(eval_res: DsmEvaluation) -> Tuple[ModuleGraph, DsmGraphAnalysis]:
@@ -120,7 +123,7 @@ def simulate_what_if_cuts(
             e.source,
             e.target,
         ),
-    )[:35]
+    )[:WHAT_IF_CANDIDATE_CAP]
 
     graph, analysis = _graph_state(eval_res)
     gi = graph.index
@@ -285,8 +288,13 @@ def compute_zero_cycle_plan(
     )
 
 
-def _cycle_actions(eval_res: DsmEvaluation, what_if_cuts: Sequence[WhatIfCut]) -> List[RefactoringAction]:
+def _cycle_actions(
+    eval_res: DsmEvaluation,
+    what_if_cuts: Sequence[WhatIfCut],
+    semantic: Optional[SemanticReport] = None,
+) -> List[RefactoringAction]:
     actions: List[RefactoringAction] = []
+    covered = set(semantic.covered_modules) if semantic is not None else set()
     for cb in eval_res.coupled_blocks:
         cb_set = set(cb.modules)
         sim = next((c for c in what_if_cuts if c.edge_source in cb_set and c.edge_target in cb_set), None)
@@ -302,15 +310,48 @@ def _cycle_actions(eval_res: DsmEvaluation, what_if_cuts: Sequence[WhatIfCut]) -
         impact = 45.0 + len(cb.modules) * 8.0
         if sim:
             impact += sim.propagation_cost_delta * 100.0 + (sim.modules_in_cycles_before - sim.modules_in_cycles_after) * 10.0
-        how = (
-            sim.suggested_pattern
-            if sim
-            else (
-                _suggest_cut_pattern(ordered_ue[0], eval_res)
-                if ordered_ue
-                else f"Eliminate back-edges inside [{', '.join(cb.modules)}] via Dependency Inversion or Coordinator."
+
+        is_false_cycle = False
+        sym_cycle_labels: List[str] = []
+        if semantic is not None and all(m in covered for m in cb.modules):
+            for mods, _, labels in semantic.symbol_cycles:
+                if sum(1 for m in mods if m in cb_set) >= 2:
+                    sym_cycle_labels.extend(labels)
+            is_false_cycle = not sym_cycle_labels
+
+        if is_false_cycle:
+            how = (
+                f"File-only false cycle: split co-located unrelated symbols out of [{', '.join(cb.modules)}] "
+                "into focused files so imports become lower-triangular — no Dependency Inversion is needed "
+                "because the symbol call/type graph is already acyclic."
             )
-        )
+            why = (
+                f"File-only false cycle violating MIT Axiom 1 (Independence): {len(cb.modules)} modules form SCC #{cb.scc_id + 1} "
+                f"with {len(cb.upper_triangle_edges)} upper-triangle feedback edge(s) (total {cb.total_loc} LOC), "
+                "yet zero symbol-level cycle exists across them."
+            )
+        else:
+            how = (
+                sim.suggested_pattern
+                if sim
+                else (
+                    _suggest_cut_pattern(ordered_ue[0], eval_res)
+                    if ordered_ue
+                    else f"Eliminate back-edges inside [{', '.join(cb.modules)}] via Dependency Inversion or Coordinator."
+                )
+            )
+            base_why = (
+                f"Violates MIT Axiom 1 (Independence): {len(cb.modules)} modules form SCC #{cb.scc_id + 1} "
+                f"with {len(cb.upper_triangle_edges)} upper-triangle feedback edge(s) preventing lower-triangularization "
+                f"(total {cb.total_loc} LOC)."
+            )
+            if sym_cycle_labels:
+                sprev = " <-> ".join(sym_cycle_labels[:4])
+                sellip = " <-> ..." if len(sym_cycle_labels) > 4 else ""
+                why = f"{base_why} True symbol-level cycle confirmed ({len(sym_cycle_labels)} symbol(s): {sprev}{sellip})."
+            else:
+                why = base_why
+
         actions.append(
             RefactoringAction(
                 priority=0,
@@ -319,11 +360,7 @@ def _cycle_actions(eval_res: DsmEvaluation, what_if_cuts: Sequence[WhatIfCut]) -
                 severity=cb.severity,
                 title=f"Decouple pirate-ship cycle ({len(cb.modules)} modules): {' <-> '.join(cb.modules[:4])}{'...' if len(cb.modules) > 4 else ''}",
                 targets=cb.modules,
-                why=(
-                    f"Violates MIT Axiom 1 (Independence): {len(cb.modules)} modules form SCC #{cb.scc_id + 1} "
-                    f"with {len(cb.upper_triangle_edges)} upper-triangle feedback edge(s) preventing lower-triangularization "
-                    f"(total {cb.total_loc} LOC)."
-                ),
+                why=why,
                 how=how,
                 evidence=tuple(ev_lines),
                 impact_score=round(impact, 1),
@@ -391,11 +428,23 @@ def _hotspot_actions(eval_res: DsmEvaluation) -> List[RefactoringAction]:
     return actions
 
 
-def _depth_and_pain_zone_actions(eval_res: DsmEvaluation) -> List[RefactoringAction]:
+def _depth_and_pain_zone_actions(
+    eval_res: DsmEvaluation,
+    semantic: Optional[SemanticReport] = None,
+) -> List[RefactoringAction]:
     actions: List[RefactoringAction] = []
+    shallow_set = set(eval_res.shallow_modules)
+    pt_map = dict(semantic.module_pass_throughs) if semantic is not None else {}
     for mm in sorted(eval_res.modules.values(), key=lambda x: -x.public_symbols):
         loc_per_pub = mm.loc / max(mm.public_symbols, 1)
-        if mm.public_symbols > 7 and mm.public_symbols >= mm.private_symbols and loc_per_pub < 18.0:
+        if mm.module_id in shallow_set:
+            pt_cnt = pt_map.get(mm.module_id, 0)
+            extra_why = f" Includes {pt_cnt} trivial pass-through wrapper(s) adding zero abstraction depth." if pt_cnt > 0 else ""
+            how = (
+                "Inline trivial pass-through wrappers, consolidate fine-grained helpers behind 2–5 deep cohesive facade operations, and hide representation details."
+                if pt_cnt > 0
+                else "Consolidate fine-grained helpers behind 2–5 cohesive high-level facade operations, mark internal helpers private, and hide representation details."
+            )
             actions.append(
                 RefactoringAction(
                     priority=0,
@@ -404,10 +453,10 @@ def _depth_and_pain_zone_actions(eval_res: DsmEvaluation) -> List[RefactoringAct
                     severity="medium",
                     title=f"Deepen shallow module `{mm.module_id}` ({mm.public_symbols} public vs {mm.private_symbols} private symbols, {loc_per_pub:.1f} LOC/API)",
                     targets=(mm.module_id,),
-                    why=f"Violates MIT Axiom 2 (Information Content) & Ousterhout's Deep Module rule: exposes >7 public symbols ({mm.exposure_ratio:.0%} exposed) with thin implementation behind each.",
-                    how="Consolidate fine-grained helpers behind 2–5 cohesive high-level facade operations, mark internal helpers private, and hide representation details.",
+                    why=f"Violates MIT Axiom 2 (Information Content) & Ousterhout's Deep Module rule: exposes wide/thin public API ({mm.exposure_ratio:.0%} exposed) with shallow implementation behind each.{extra_why}",
+                    how=how,
                     evidence=mm.files[:4],
-                    impact_score=round(12.0 + (mm.public_symbols - 7) * 0.8 + mm.fan_in * 1.5, 1),
+                    impact_score=round(12.0 + max(0, mm.public_symbols - 7) * 0.8 + pt_cnt * 1.5 + mm.fan_in * 1.5, 1),
                 )
             )
         if mm.zone == "zone-of-pain":
@@ -428,6 +477,31 @@ def _depth_and_pain_zone_actions(eval_res: DsmEvaluation) -> List[RefactoringAct
     return actions
 
 
+def _field_leak_actions(items: Sequence[CodeSmell]) -> List[RefactoringAction]:
+    by_type: Dict[str, List[CodeSmell]] = {}
+    for s in items:
+        owner = s.symbol.split(".", 1)[0]
+        by_type.setdefault(owner, []).append(s)
+    actions: List[RefactoringAction] = []
+    for owner, sites in sorted(by_type.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        fields = sorted({f"`{s.symbol.split('.', 1)[1]}`" for s in sites if "." in s.symbol})[:4]
+        actions.append(
+            RefactoringAction(
+                priority=0,
+                id=f"field-leak:{owner}",
+                axis="connascence",
+                severity="high",
+                title=f"Encapsulate leaked state of `{owner}` ({len(sites)} external site(s) on {', '.join(fields)})",
+                targets=tuple(sorted({i.file for i in sites})[:5]),
+                why=f"Violates Parnas Information Hiding: {len(sites)} external site(s) mutate or reach into internal field(s) of `{owner}` across module boundaries.",
+                how=f"Make leaked field(s) private on `{owner}` and expose narrow intent-revealing domain methods so invariants stay owned inside `{owner}`'s module.",
+                evidence=tuple(f"{i.file}:{i.line} ({i.symbol})" for i in sites[:5]),
+                impact_score=round(20.0 + min(len(sites), 15) * 1.2, 1),
+            )
+        )
+    return actions
+
+
 def _smell_and_external_actions(
     smells: Sequence[CodeSmell],
     external_findings: Sequence[ExternalFinding],
@@ -437,7 +511,39 @@ def _smell_and_external_actions(
     for s in smells:
         grouped.setdefault(s.kind, []).append(s)
     for kind, items in sorted(grouped.items(), key=lambda kv: -len(kv[1])):
-        if kind in ("mutable-global", "private-import", "wildcard-import", "high-arity-cop", "deep-relative-import"):
+        if kind == "field-leak":
+            actions.extend(_field_leak_actions(items))
+        elif kind == "pass-through-wrapper":
+            actions.append(
+                RefactoringAction(
+                    priority=0,
+                    id="connascence:pass-through-wrapper",
+                    axis="module-depth",
+                    severity="medium",
+                    title=f"Eliminate {len(items)} trivial pass-through wrapper(s)",
+                    targets=tuple(sorted({i.file for i in items})[:5]),
+                    why=f"Detected {len(items)} public pass-through wrapper(s) forwarding parameters 1:1 without adding abstraction depth (Ousterhout shallow interface).",
+                    how="Remove redundant forwarding wrappers so callers depend directly on the deeper abstraction, or consolidate related calls behind a genuine higher-level operation.",
+                    evidence=tuple(f"{i.file}:{i.line} ({i.symbol})" for i in items[:5]),
+                    impact_score=round(13.0 + min(len(items), 15) * 0.8, 1),
+                )
+            )
+        elif kind == "symbol-tangle":
+            actions.append(
+                RefactoringAction(
+                    priority=0,
+                    id="axiomatic:symbol-tangle",
+                    axis="axiomatic-dsm",
+                    severity="high",
+                    title=f"Untangle {len(items)} fine-grained symbol cycle(s)",
+                    targets=tuple(sorted({i.file for i in items})[:5]),
+                    why=f"Detected {len(items)} strongly connected symbol tangle(s) creating mutual call/type recursion across boundaries or large intra-module hairballs.",
+                    how="Invert one dependency direction with a narrow Protocol/Interface/Trait, extract shared types into a leaf module, or decompose tangled functions into layered sub-steps.",
+                    evidence=tuple(f"{i.file}:{i.line} ({i.symbol})" for i in items[:5]),
+                    impact_score=round(18.0 + min(len(items), 10) * 1.5, 1),
+                )
+            )
+        elif kind in ("mutable-global", "private-import", "wildcard-import", "high-arity-cop", "deep-relative-import"):
             sev = "high" if kind in ("mutable-global", "private-import") else "low"
             actions.append(
                 RefactoringAction(
@@ -480,13 +586,14 @@ def build_optimization_playbook(
     smells: Sequence[CodeSmell],
     what_if_cuts: Sequence[WhatIfCut],
     external_findings: Sequence[ExternalFinding] = (),
+    semantic: Optional[SemanticReport] = None,
 ) -> Tuple[RefactoringAction, ...]:
     """Synthesize all 4 structural axes into a prioritized, deterministic refactoring playbook."""
     raw_actions: List[RefactoringAction] = []
-    raw_actions.extend(_cycle_actions(eval_res, what_if_cuts))
+    raw_actions.extend(_cycle_actions(eval_res, what_if_cuts, semantic))
     raw_actions.extend(_sdp_actions(eval_res))
     raw_actions.extend(_hotspot_actions(eval_res))
-    raw_actions.extend(_depth_and_pain_zone_actions(eval_res))
+    raw_actions.extend(_depth_and_pain_zone_actions(eval_res, semantic))
     raw_actions.extend(_smell_and_external_actions(smells, external_findings))
 
     raw_actions.sort(key=lambda a: (-a.impact_score, a.id))

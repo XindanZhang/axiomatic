@@ -338,37 +338,51 @@ def make_candidate_resolver(all_files_set: Set[str]) -> Callable[[str], Optional
     return resolve
 
 
-def _extract_pkg_entry(pkg_data: Dict[str, Any]) -> Optional[str]:
-    """Extract preferred source entry path from package.json `exports`/`source`/`module`/`main`."""
+def _extract_export_target(val: Any) -> Optional[str]:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, dict):
+        for key in ("types", "import", "default", "require"):
+            sub = val.get(key)
+            if isinstance(sub, str):
+                return sub
+            if isinstance(sub, dict):
+                for sub_k in ("types", "import", "default", "require"):
+                    if isinstance(sub.get(sub_k), str):
+                        return sub[sub_k]
+    return None
+
+
+def _extract_pkg_exports(pkg_data: Dict[str, Any]) -> Tuple[Optional[str], Tuple[Tuple[str, str], ...]]:
+    """Extract root entry and `./subpath` export mappings from package.json."""
+    entry: Optional[str] = None
+    subpaths: List[Tuple[str, str]] = []
     exports = pkg_data.get("exports")
     if isinstance(exports, str):
-        return exports
-    if isinstance(exports, dict):
+        entry = exports
+    elif isinstance(exports, dict):
         root_exp = exports.get(".", exports)
-        if isinstance(root_exp, str):
-            return root_exp
-        if isinstance(root_exp, dict):
-            for key in ("types", "import", "default", "require"):
-                val = root_exp.get(key)
-                if isinstance(val, str):
-                    return val
-                if isinstance(val, dict):
-                    for sub_k in ("types", "import", "default", "require"):
-                        if isinstance(val.get(sub_k), str):
-                            return val[sub_k]
-    for field_name in ("source", "module", "main"):
-        val = pkg_data.get(field_name)
-        if isinstance(val, str):
-            return val
-    return None
+        entry = _extract_export_target(root_exp)
+        for k, v in exports.items():
+            if isinstance(k, str) and k.startswith("./"):
+                tgt = _extract_export_target(v)
+                if tgt:
+                    subpaths.append((k, tgt))
+    if entry is None:
+        for field_name in ("source", "module", "main"):
+            val = pkg_data.get(field_name)
+            if isinstance(val, str):
+                entry = val
+                break
+    return entry, tuple(subpaths)
 
 
 def load_js_workspace_packages(
     repo_root: Path,
     manifests: Optional[Sequence[Path]] = None,
-) -> Dict[str, Tuple[str, Optional[str]]]:
-    """Discover TS/JS monorepo workspace packages: package_name -> (pkg_rel_dir, entry_rel_path)."""
-    packages: Dict[str, Tuple[str, Optional[str]]] = {}
+) -> Dict[str, Tuple[str, Optional[str], Tuple[Tuple[str, str], ...]]]:
+    """Discover TS/JS monorepo workspace packages: package_name -> (pkg_rel_dir, entry, subpaths)."""
+    packages: Dict[str, Tuple[str, Optional[str], Tuple[Tuple[str, str], ...]]] = {}
     if manifests is None:
         found_manifests: List[Path] = []
         for dirpath, dirnames, filenames in os.walk(repo_root):
@@ -392,33 +406,35 @@ def load_js_workspace_packages(
         name = data.get("name")
         if not isinstance(name, str) or not name.strip():
             continue
-        # Skip root monorepo aggregator package.json that only declares `workspaces`
         if rel_dir == "" and ("workspaces" in data or data.get("private") is True):
             continue
-        entry = _extract_pkg_entry(data)
-        packages.setdefault(name.strip(), (rel_dir, entry))
+        entry, subpaths = _extract_pkg_exports(data)
+        packages.setdefault(name.strip(), (rel_dir, entry, subpaths))
     return packages
+
+
+def _append_dist_src_cands(pkg_dir: str, entry: str, cands: List[str]) -> None:
+    clean = entry[2:] if entry.startswith("./") else entry.lstrip("/")
+    if clean.startswith(("dist/", "build/", "lib/")):
+        rest = clean.split("/", 1)[1]
+        cands.append(posixpath.join(pkg_dir, "src", rest))
+    cands.append(posixpath.join(pkg_dir, clean))
 
 
 def _resolve_workspace_package(
     target: str,
     resolve_candidate: Callable[[str], Optional[str]],
-    workspace_packages: Dict[str, Tuple[str, Optional[str]]],
+    workspace_packages: Dict[str, Tuple[Any, ...]],
 ) -> Optional[str]:
     """Resolve `@scope/pkg` or `@scope/pkg/subpath` against discovered workspace packages."""
     if not workspace_packages:
         return None
-    # Direct package root match
     if target in workspace_packages:
-        pkg_dir, entry = workspace_packages[target]
+        info = workspace_packages[target]
+        pkg_dir, entry = info[0], info[1]
         cands: List[str] = []
         if entry:
-            clean_entry = entry[2:] if entry.startswith("./") else entry.lstrip("/")
-            # Map dist/build outputs back to src/ when package.json points to compiled dist/
-            if clean_entry.startswith(("dist/", "build/", "lib/")):
-                rest = clean_entry.split("/", 1)[1]
-                cands.append(posixpath.join(pkg_dir, "src", rest))
-            cands.append(posixpath.join(pkg_dir, clean_entry))
+            _append_dist_src_cands(pkg_dir, entry, cands)
         cands.extend([posixpath.join(pkg_dir, "src", "index"), posixpath.join(pkg_dir, "src"), pkg_dir])
         for cand in cands:
             hit = resolve_candidate(cand)
@@ -426,11 +442,23 @@ def _resolve_workspace_package(
                 return hit
         return None
 
-    # Subpath import `@scope/pkg/foo/bar` or `pkg/foo/bar`
-    for pkg_name, (pkg_dir, _) in workspace_packages.items():
+    for pkg_name, info in workspace_packages.items():
         if target.startswith(pkg_name + "/"):
+            pkg_dir = info[0]
+            subpaths = info[2] if len(info) > 2 else ()
             sub = target[len(pkg_name) + 1 :]
-            for cand in (posixpath.join(pkg_dir, "src", sub), posixpath.join(pkg_dir, sub)):
+            sub_key = f"./{sub}"
+            cands = []
+            for pat, exp_tgt in subpaths:
+                if pat == sub_key:
+                    _append_dist_src_cands(pkg_dir, exp_tgt, cands)
+                elif "*" in pat:
+                    pre, suf = pat.split("*", 1)
+                    if len(sub_key) >= len(pre) + len(suf) and sub_key.startswith(pre) and sub_key.endswith(suf):
+                        mid = sub_key[len(pre) : len(sub_key) - len(suf) if suf else len(sub_key)]
+                        _append_dist_src_cands(pkg_dir, exp_tgt.replace("*", mid, 1), cands)
+            cands.extend([posixpath.join(pkg_dir, "src", sub), posixpath.join(pkg_dir, sub)])
+            for cand in cands:
                 hit = resolve_candidate(cand)
                 if hit:
                     return hit

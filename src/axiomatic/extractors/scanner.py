@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import multiprocessing
 import os
-from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
@@ -34,7 +33,7 @@ from axiomatic.extractors.polyglot_lang import (
 )
 from axiomatic.extractors.python_lang import (
     build_python_index,
-    extract_python_file,
+    extract_python_file_with_sem,
     resolve_python_import,
 )
 from axiomatic.extractors.rust_lang import (
@@ -44,6 +43,8 @@ from axiomatic.extractors.rust_lang import (
     load_rust_crates,
     resolve_rust_import,
 )
+from axiomatic.extractors.sem_types import PyFileSemantics
+from axiomatic.extractors.semantic import run_python_semantic_analysis
 from axiomatic.extractors.ts_js_lang import (
     extract_ts_js_file,
     load_js_workspace_packages,
@@ -51,7 +52,14 @@ from axiomatic.extractors.ts_js_lang import (
     make_candidate_resolver,
     resolve_ts_js_import,
 )
-from axiomatic.models import CodeSmell, DependencyEdge, DependencyEvidence, RawImport, SourceFile, tree_distance
+from axiomatic.models import (
+    CodeSmell,
+    DependencyEdge,
+    DependencyEvidence,
+    RawImport,
+    SemanticReport,
+    SourceFile,
+)
 
 _MANIFEST_NAMES: Dict[str, str] = {
     "tsconfig.json": "tsconfig",
@@ -218,15 +226,11 @@ def resolve_granularity(paths: List[str], level: str) -> Tuple[str, Dict[str, st
 # A task is (rel_path, language, module_id); a batch shares (root_str, include_tests).
 _Task = Tuple[str, str, str]
 _Batch = Tuple[str, bool, List[_Task]]
-_Extracted = Tuple[str, int, int, SourceFile]
+_Extracted = Tuple[str, int, int, SourceFile, PyFileSemantics]
 
 
 def _read_source(full_path: str) -> Optional[Tuple[str, int, int]]:
-    """Return (text, mtime_ns, size) with one open + fstat + bulk read.
-
-    Byte-for-byte equal to `Path.stat()` + `Path.read_text(encoding="utf-8", errors="ignore")`:
-    UTF-8 decoding with dropped invalid bytes, then universal-newline translation.
-    """
+    """Return (text, mtime_ns, size) with one open + fstat + bulk read."""
     try:
         with open(full_path, "rb") as fh:
             st = os.fstat(fh.fileno())
@@ -245,8 +249,9 @@ def _extract_one(root_str: str, include_tests: bool, task: _Task) -> Optional[_E
     if read is None:
         return None
     text, mtime_ns, size = read
+    sem = PyFileSemantics()
     if lang == "python":
-        sf = extract_python_file(rel, text, mod_id)
+        sf, sem = extract_python_file_with_sem(rel, text, mod_id)
     elif lang in ("typescript", "javascript"):
         sf = extract_ts_js_file(rel, text, mod_id, lang)
     elif lang == "go":
@@ -255,7 +260,7 @@ def _extract_one(root_str: str, include_tests: bool, task: _Task) -> Optional[_E
         sf = extract_rust_file(rel, text, mod_id, include_tests=include_tests)
     else:
         sf = extract_polyglot_file(rel, text, mod_id, lang)
-    return (rel, mtime_ns, size, sf)
+    return (rel, mtime_ns, size, sf, sem)
 
 
 def _extract_batch_worker(batch: _Batch) -> List[_Extracted]:
@@ -269,23 +274,15 @@ def _extract_batch_worker(batch: _Batch) -> List[_Extracted]:
     return results
 
 
-# Spawning the pool costs ~0.13 s (interpreter start + importing axiomatic in every worker), so it
-# only pays off past ~0.2 s of serial work. Measured serial cost per KiB: Python (C-level `ast`)
-# ~0.03 ms; regex-based TS/JS/Go/Rust/polyglot extractors ~0.2 ms, hence the 4x weight.
 _PARALLEL_MIN_WORK = 2 * 1024 * 1024
 _NON_PYTHON_WORK_WEIGHT = 4
-# At or above this many files the pool is always worth it; skip stat()-ing every file for sizes.
 _PARALLEL_ALWAYS_FILES = 2000
-_MAX_WORKERS = 16  # bounds per-worker RSS; >8 workers measured no faster on a 10-core machine
+_MAX_WORKERS = 16
 _BATCHES_PER_WORKER = 4
 
 
 def _plan_batches(tasks: List[_Task], sizes: Optional[List[int]], workers: int) -> List[List[_Task]]:
-    """Split tasks into ~workers*_BATCHES_PER_WORKER batches for dynamic load balancing.
-
-    With known sizes, files are dealt largest-first into byte-balanced batches so one huge file
-    gets its own batch instead of serialising its neighbours behind it.
-    """
+    """Split tasks into byte-balanced batches for dynamic load balancing."""
     target = workers * _BATCHES_PER_WORKER
     if sizes is None:
         step = max(8, -(-len(tasks) // target))
@@ -318,7 +315,7 @@ def _file_sizes(root_str: str, tasks: List[_Task]) -> List[int]:
 def _available_cpus() -> int:
     sched_getaffinity = getattr(os, "sched_getaffinity", None)
     if sched_getaffinity is not None:
-        return len(sched_getaffinity(0))  # honours container / taskset CPU limits on Linux
+        return len(sched_getaffinity(0))
     return os.cpu_count() or 1
 
 
@@ -340,59 +337,88 @@ def _load_native_extractor() -> Optional[Any]:
     return _NATIVE_EXTRACTOR_MOD
 
 
-def _extract_native_batch(
+def _build_sf_from_native(f_tup: Any, sem_tup: Optional[Any] = None) -> SourceFile:
+    f_rel, lang, mod_id, metrics, raw_imports, raw_smells, is_test = f_tup
+    loc, blank, comment, pub_s, priv_s, abst_s, conc_s, cc, max_fn_cc, max_params = metrics
+    imports = (
+        tuple(
+            RawImport(raw_target=rt, line=ln, kind=kd, is_wildcard=iw, imported_names=tuple(nms))
+            for rt, ln, kd, iw, nms in raw_imports
+        )
+        if raw_imports
+        else ()
+    )
+    smells = (
+        tuple(
+            CodeSmell(kind=kd, file=fl, line=ln, symbol=sym, detail=det, connascence_level=lvl)
+            for kd, fl, ln, sym, det, lvl in raw_smells
+        )
+        if raw_smells
+        else ()
+    )
+    if sem_tup is not None:
+        has_ast, op_pub, pub_fn, pt_cnt, is_sch = sem_tup
+    else:
+        has_ast, op_pub, pub_fn, pt_cnt, is_sch = False, None, 0, 0, False
+    return SourceFile(
+        rel_path=f_rel,
+        language=lang,
+        module_id=mod_id,
+        loc=loc,
+        blank_lines=blank,
+        comment_lines=comment,
+        public_symbols=pub_s,
+        private_symbols=priv_s,
+        abstract_symbols=abst_s,
+        concrete_symbols=conc_s,
+        cyclomatic_complexity=cc,
+        max_function_complexity=max_fn_cc,
+        max_param_count=max_params,
+        imports=imports,
+        smells=smells,
+        is_test=is_test,
+        has_ast_semantics=has_ast,
+        op_public_symbols=op_pub,
+        pub_fn_count=pub_fn,
+        pass_through_count=pt_cnt,
+        is_schema_file=is_sch,
+    )
+
+
+def _scan_repository_native(
     nat: Any,
-    root_str: str,
-    include_tests: bool,
-    tasks: List[_Task],
-) -> List[_Extracted]:
+    repo_root: Path,
+    opts: Tuple[str, Optional[List[str]], bool, List[str], bool],
+) -> Tuple[str, List[SourceFile], List[DependencyEdge], SemanticReport]:
     global _RAYON_ACTIVE
-    if len(tasks) >= 16:
-        _RAYON_ACTIVE = True
-    raw_items = nat.extract_files_batch(root_str, include_tests, tasks)
-    out: List[_Extracted] = []
-    for rel, mtime_ns, size, f_tup in raw_items:
-        f_rel, lang, mod_id, metrics, raw_imports, raw_smells, is_test = f_tup
-        loc, blank, comment, pub_s, priv_s, abst_s, conc_s, cc, max_fn_cc, max_params = metrics
-        imports = (
-            tuple(
-                RawImport(raw_target=rt, line=ln, kind=kd, is_wildcard=iw, imported_names=tuple(nms))
-                for rt, ln, kd, iw, nms in raw_imports
-            )
-            if raw_imports
-            else ()
+    _RAYON_ACTIVE = True
+    granularity, raw_files, raw_edges, raw_report = nat.scan_repository_native(str(repo_root), opts)
+    source_files = [_build_sf_from_native(f_tup, sem_tup) for f_tup, sem_tup in raw_files]
+    edges = [
+        DependencyEdge(
+            source=src,
+            target=dst,
+            weight=w,
+            evidences=tuple(
+                DependencyEvidence(source_file=sf, target_file=tf, line=ln, raw_import=raw, kind=kd)
+                for sf, tf, ln, raw, kd in evs
+            ),
+            strength=strength,
+            distance=dist,
         )
-        smells = (
-            tuple(
-                CodeSmell(kind=kd, file=fl, line=ln, symbol=sym, detail=det, connascence_level=lvl)
-                for kd, fl, ln, sym, det, lvl in raw_smells
-            )
-            if raw_smells
-            else ()
-        )
-        sf = SourceFile(
-            rel_path=f_rel,
-            language=lang,
-            module_id=mod_id,
-            loc=loc,
-            blank_lines=blank,
-            comment_lines=comment,
-            public_symbols=pub_s,
-            private_symbols=priv_s,
-            abstract_symbols=abst_s,
-            concrete_symbols=conc_s,
-            cyclomatic_complexity=cc,
-            max_function_complexity=max_fn_cc,
-            max_param_count=max_params,
-            imports=imports,
-            smells=smells,
-            is_test=is_test,
-        )
-        out.append((rel, mtime_ns, size, sf))
-    return out
+        for src, dst, w, evs, strength, dist in raw_edges
+    ]
+    sym_cycles, covered, leak_edges, mod_pts = raw_report
+    report = SemanticReport(
+        symbol_cycles=tuple((tuple(m), tuple(f), tuple(lbls)) for m, f, lbls in sym_cycles),
+        covered_modules=tuple(covered),
+        field_leak_edges=tuple((a, b) for a, b in leak_edges),
+        module_pass_throughs=tuple((m, c) for m, c in mod_pts),
+    )
+    return granularity, source_files, edges, report
 
 
-def _run_python_extraction(
+def _run_extraction(
     root_str: str,
     include_tests: bool,
     tasks: List[_Task],
@@ -418,23 +444,8 @@ def _run_python_extraction(
                     out.extend(batch_res)
                 return out
         except (OSError, NotImplementedError, BrokenProcessPool):
-            pass  # no usable multiprocessing here (sandbox, no sem_open, killed worker): run serially
+            pass
     return _extract_batch_worker((root_str, include_tests, tasks))
-
-
-def _run_extraction(
-    root_str: str,
-    include_tests: bool,
-    tasks: List[_Task],
-    sizes: Optional[List[int]],
-) -> List[_Extracted]:
-    """Extract tasks using native Rayon workers for all languages when available, else Python fallback."""
-    if not tasks:
-        return []
-    nat = _load_native_extractor()
-    if nat is None:
-        return _run_python_extraction(root_str, include_tests, tasks, sizes)
-    return _extract_native_batch(nat, root_str, include_tests, tasks)
 
 
 def _extract_source_files(
@@ -443,10 +454,10 @@ def _extract_source_files(
     file_to_module: Dict[str, str],
     include_tests: bool,
     use_cache: bool,
-) -> List[SourceFile]:
-    """Extract SourceFiles using incremental cache and multi-core batching on large repos."""
+) -> Tuple[List[SourceFile], List[PyFileSemantics]]:
+    """Extract SourceFiles + Python semantics using incremental cache and multi-core batching."""
     cache = ExtractionCache(repo_root, enabled=use_cache)
-    cached_by_rel: Dict[str, SourceFile] = {}
+    cached_by_rel: Dict[str, Tuple[SourceFile, PyFileSemantics]] = {}
     uncached_tasks: List[_Task] = []
     uncached_sizes: Optional[List[int]] = [] if use_cache else None
     root_str = str(repo_root)
@@ -458,19 +469,20 @@ def _extract_source_files(
                 st = os.stat(os.path.join(root_str, rel))
             except OSError:
                 continue
-            hit = cache.get(rel, st.st_mtime_ns, st.st_size, include_tests, mod_id)
+            hit = cache.get_with_sem(rel, st.st_mtime_ns, st.st_size, include_tests, mod_id)
             if hit is not None:
                 cached_by_rel[rel] = hit
                 continue
             uncached_sizes.append(st.st_size)
         uncached_tasks.append((rel, lang, mod_id))
 
-    for rel, mtime_ns, size, sf in _run_extraction(root_str, include_tests, uncached_tasks, uncached_sizes):
-        cached_by_rel[rel] = sf
-        cache.put(rel, mtime_ns, size, include_tests, sf)
+    for rel, mtime_ns, size, sf, sem in _run_extraction(root_str, include_tests, uncached_tasks, uncached_sizes):
+        cached_by_rel[rel] = (sf, sem)
+        cache.put(rel, mtime_ns, size, include_tests, sf, sem=sem)
 
     cache.save()
-    return [cached_by_rel[rel] for rel, _ in discovered if rel in cached_by_rel]
+    ordered = [cached_by_rel[rel] for rel, _ in discovered if rel in cached_by_rel]
+    return [sf for sf, _ in ordered], [sem for _, sem in ordered]
 
 
 @dataclass(frozen=True)
@@ -478,7 +490,7 @@ class _ResolutionIndexes:
     all_files_set: Set[str]
     py_index: Dict[str, str]
     ts_configs: Dict[str, Tuple[Optional[str], Dict[str, List[str]]]]
-    js_workspaces: Dict[str, Tuple[str, Optional[str]]]
+    js_workspaces: Dict[str, Tuple[Any, ...]]
     ts_candidate_resolver: Callable[[str], Optional[str]]
     go_modules: Dict[str, str]
     go_dir_index: Dict[str, str]
@@ -498,11 +510,7 @@ def _build_resolution_indexes(
     has_ts_js = any(sf.language in ("typescript", "javascript") for sf in source_files)
     go_files = [sf.rel_path for sf in source_files if sf.language == "go"]
     rs_files = [sf.rel_path for sf in source_files if sf.language == "rust"]
-    poly_files = [
-        sf
-        for sf in source_files
-        if sf.language not in ("python", "typescript", "javascript", "go", "rust")
-    ]
+    poly_files = [sf for sf in source_files if sf.language not in ("python", "typescript", "javascript", "go", "rust")]
 
     ts_configs = load_tsconfig_configs(repo_root, walk.tsconfig_paths) if has_ts_js else {}
     js_workspaces = load_js_workspace_packages(repo_root, walk.package_json_paths) if has_ts_js else {}
@@ -525,106 +533,83 @@ def _build_resolution_indexes(
 
 
 def _make_file_import_resolver(sf: SourceFile, idx: _ResolutionIndexes) -> Callable[[RawImport], List[str]]:
-    rel = sf.rel_path
-    lang = sf.language
+    rel, lang = sf.rel_path, sf.language
     if lang == "python":
         py_index = idx.py_index
         return lambda imp: resolve_python_import(rel, imp, py_index)
     if lang in ("typescript", "javascript"):
-        ts_res = idx.ts_candidate_resolver
-        ts_cfg = idx.ts_configs
-        js_ws = idx.js_workspaces
+        ts_res, ts_cfg, js_ws = idx.ts_candidate_resolver, idx.ts_configs, idx.js_workspaces
         return lambda imp: resolve_ts_js_import(rel, imp, ts_res, tsconfig_configs=ts_cfg, workspace_packages=js_ws)
     if lang == "go":
-        go_mods = idx.go_modules
-        go_dirs = idx.go_dir_index
+        go_mods, go_dirs = idx.go_modules, idx.go_dir_index
         return lambda imp: resolve_go_import(rel, imp, go_mods, go_dirs)
     if lang == "rust":
-        rs_mod = idx.rs_mod_index
-        rs_crate = idx.rs_file_to_crate
-        rs_keys = idx.rs_file_mod_keys
+        rs_mod, rs_crate, rs_keys = idx.rs_mod_index, idx.rs_file_to_crate, idx.rs_file_mod_keys
         return lambda imp: resolve_rust_import(rel, imp, rs_mod, rs_crate, rs_keys)
-    all_files = idx.all_files_set
-    poly = idx.poly_index
+    all_files, poly = idx.all_files_set, idx.poly_index
     return lambda imp: resolve_polyglot_import(rel, lang, imp, all_files, poly)
 
 
-def _is_intrusive_import(imp: RawImport) -> bool:
-    if imp.is_wildcard:
-        return True
-    for nm in imp.imported_names:
-        if nm.startswith("_") and not (nm.startswith("__") and nm.endswith("__")):
-            return True
-    return False
-
-
-def _resolve_module_edges(
+def _build_resolved_import_map(
     source_files: Sequence[SourceFile],
-    file_to_module: Dict[str, str],
     idx: _ResolutionIndexes,
-) -> List[DependencyEdge]:
-    # pair -> {(source_file, target_file, line, raw_import): kind}. The dict keeps first-seen order
-    # and the last-seen kind, i.e. exactly what deduplicating a list of evidences through a dict did,
-    # without materialising a frozen DependencyEvidence for every duplicate site.
-    edge_sites: Dict[Tuple[str, str], Dict[Tuple[str, str, int, str], str]] = defaultdict(dict)
-    edge_intrusive: Set[Tuple[str, str]] = set()
-    edge_type_only: Dict[Tuple[str, str], bool] = {}
-
+) -> List[Dict[str, List[int]]]:
+    rel_to_fi = {sf.rel_path: i for i, sf in enumerate(source_files)}
+    resolved: List[Dict[str, List[int]]] = []
     for sf in source_files:
-        if not sf.imports:
-            continue
-        src_mod = sf.module_id
-        src_rel = sf.rel_path
-        resolve_imp = _make_file_import_resolver(sf, idx)
-        for imp in sf.imports:
-            targets = resolve_imp(imp)
-            if not targets:
-                continue
-            is_intrusive = _is_intrusive_import(imp)
-            is_type = imp.kind == "type_import"
-            imp_line = imp.line
-            imp_raw = imp.raw_target
-            imp_kind = imp.kind
-            for tgt_rel in targets:
-                tgt_mod = file_to_module.get(tgt_rel)
-                if not tgt_mod or tgt_mod == src_mod:
+        by_target: Dict[str, List[int]] = {}
+        if sf.imports:
+            resolve_imp = _make_file_import_resolver(sf, idx)
+            for imp in sf.imports:
+                targets = resolve_imp(imp)
+                if not targets:
                     continue
-                pair = (src_mod, tgt_mod)
-                edge_sites[pair][(src_rel, tgt_rel, imp_line, imp_raw)] = imp_kind
-                if is_intrusive:
-                    edge_intrusive.add(pair)
-                edge_type_only[pair] = edge_type_only.get(pair, True) and is_type
+                bucket = by_target.setdefault(imp.raw_target, [])
+                for tgt_rel in targets:
+                    tfi = rel_to_fi.get(tgt_rel)
+                    if tfi is not None and tfi not in bucket:
+                        bucket.append(tfi)
+        resolved.append(by_target)
+    return resolved
 
-    edges: List[DependencyEdge] = []
-    for pair in sorted(edge_sites):
-        site_map = edge_sites[pair]
-        if len(site_map) == 1:
-            (src_rel, tgt_rel, line, raw), kind = next(iter(site_map.items()))
-            evidences: Tuple[DependencyEvidence, ...] = (
-                DependencyEvidence(source_file=src_rel, target_file=tgt_rel, line=line, raw_import=raw, kind=kind),
-            )
-        else:
-            sites = sorted(site_map.items(), key=lambda site: (site[0][0], site[0][2], site[0][1]))
-            evidences = tuple(
-                DependencyEvidence(source_file=src_rel, target_file=tgt_rel, line=line, raw_import=raw, kind=kind)
-                for (src_rel, tgt_rel, line, raw), kind in sites
-            )
-        strength = (
-            "intrusive"
-            if pair in edge_intrusive
-            else ("contract" if edge_type_only.get(pair, False) or len(evidences) < 4 else "model")
+
+def scan_repository_with_semantics(
+    repo_root: Path,
+    *,
+    level: str = "auto",
+    languages: Optional[Sequence[str]] = None,
+    include_tests: bool = False,
+    exclude_patterns: Sequence[str] = (),
+    use_cache: bool = True,
+) -> Tuple[str, List[SourceFile], List[DependencyEdge], SemanticReport]:
+    """Scan all supported files in repo_root and return (granularity, source_files, edges, semantic_report)."""
+    nat = _load_native_extractor()
+    if nat is not None and hasattr(nat, "scan_repository_native"):
+        opts = (
+            level,
+            list(languages) if languages is not None else None,
+            include_tests,
+            list(exclude_patterns),
+            use_cache,
         )
-        edges.append(
-            DependencyEdge(
-                source=pair[0],
-                target=pair[1],
-                weight=len(evidences),
-                evidences=evidences,
-                strength=strength,
-                distance=tree_distance(pair[0], pair[1]),
-            )
-        )
-    return edges
+        return _scan_repository_native(nat, repo_root, opts)
+
+    walk = _walk_repository(
+        repo_root,
+        languages=languages,
+        include_tests=include_tests,
+        exclude_patterns=exclude_patterns,
+    )
+    discovered = walk.source_files
+    if not discovered:
+        return level, [], [], SemanticReport()
+
+    granularity, file_to_module = resolve_granularity([p for p, _ in discovered], level)
+    source_files, sem_by_file = _extract_source_files(repo_root, discovered, file_to_module, include_tests, use_cache)
+    idx = _build_resolution_indexes(repo_root, source_files, walk)
+    resolved_imports = _build_resolved_import_map(source_files, idx)
+    updated_files, edges, report = run_python_semantic_analysis(source_files, sem_by_file, resolved_imports)
+    return granularity, updated_files, edges, report
 
 
 def scan_repository(
@@ -637,18 +622,12 @@ def scan_repository(
     use_cache: bool = True,
 ) -> Tuple[str, List[SourceFile], List[DependencyEdge]]:
     """Scan all supported files in repo_root and return (granularity, source_files, module_edges)."""
-    walk = _walk_repository(
+    granularity, source_files, edges, _ = scan_repository_with_semantics(
         repo_root,
+        level=level,
         languages=languages,
         include_tests=include_tests,
         exclude_patterns=exclude_patterns,
+        use_cache=use_cache,
     )
-    discovered = walk.source_files
-    if not discovered:
-        return level, [], []
-
-    granularity, file_to_module = resolve_granularity([p for p, _ in discovered], level)
-    source_files = _extract_source_files(repo_root, discovered, file_to_module, include_tests, use_cache)
-    idx = _build_resolution_indexes(repo_root, source_files, walk)
-    edges = _resolve_module_edges(source_files, file_to_module, idx)
     return granularity, source_files, edges

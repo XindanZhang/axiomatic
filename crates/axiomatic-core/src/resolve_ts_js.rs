@@ -20,11 +20,20 @@ pub struct TsConfig {
     pub paths: Vec<(String, Vec<String>)>,
 }
 
+/// Discovered monorepo workspace package metadata from `package.json`.
+#[derive(Clone, Debug)]
+pub struct JsWorkspacePkg {
+    pub name: String,
+    pub rel_dir: String,
+    pub entry: Option<String>,
+    pub subpath_exports: Vec<(String, String)>,
+}
+
 /// Bundled TS/JS resolution indexes and memoized candidate resolver.
 pub struct TsResolveState<'a> {
     pub all_files: &'a HashSet<String>,
     pub configs: HashMap<String, TsConfig>,
-    pub workspaces: Vec<(String, String, Option<String>)>,
+    pub workspaces: Vec<JsWorkspacePkg>,
     pub workspace_by_name: HashMap<String, usize>,
     memo: HashMap<String, Option<String>>,
 }
@@ -184,47 +193,63 @@ pub fn load_tsconfig_configs(repo_root: &Path, manifests: &[PathBuf]) -> HashMap
     configs
 }
 
-fn extract_pkg_entry(data: &serde_json::Map<String, Value>) -> Option<String> {
-    if let Some(exports) = data.get("exports") {
-        if let Some(s) = exports.as_str() {
-            return Some(s.to_string());
-        }
-        if let Some(exp_map) = exports.as_object() {
-            let root_exp = exp_map.get(".").unwrap_or(exports);
-            if let Some(s) = root_exp.as_str() {
-                return Some(s.to_string());
-            }
-            if let Some(rmap) = root_exp.as_object() {
-                for key in ["types", "import", "default", "require"] {
-                    if let Some(val) = rmap.get(key) {
-                        if let Some(s) = val.as_str() {
+fn extract_export_target(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(map) = val.as_object() {
+        for key in ["types", "import", "default", "require"] {
+            if let Some(sub) = map.get(key) {
+                if let Some(s) = sub.as_str() {
+                    return Some(s.to_string());
+                }
+                if let Some(nested) = sub.as_object() {
+                    for sub_k in ["types", "import", "default", "require"] {
+                        if let Some(s) = nested.get(sub_k).and_then(Value::as_str) {
                             return Some(s.to_string());
-                        }
-                        if let Some(sub) = val.as_object() {
-                            for sub_k in ["types", "import", "default", "require"] {
-                                if let Some(s) = sub.get(sub_k).and_then(Value::as_str) {
-                                    return Some(s.to_string());
-                                }
-                            }
                         }
                     }
                 }
             }
         }
     }
-    for field in ["source", "module", "main"] {
-        if let Some(s) = data.get(field).and_then(Value::as_str) {
-            return Some(s.to_string());
+    None
+}
+
+fn extract_pkg_exports(data: &serde_json::Map<String, Value>) -> (Option<String>, Vec<(String, String)>) {
+    let mut entry = None;
+    let mut subpaths = Vec::new();
+    if let Some(exports) = data.get("exports") {
+        if let Some(s) = exports.as_str() {
+            entry = Some(s.to_string());
+        } else if let Some(exp_map) = exports.as_object() {
+            let root_exp = exp_map.get(".").unwrap_or(exports);
+            entry = extract_export_target(root_exp);
+            for (k, v) in exp_map {
+                if k.starts_with("./") {
+                    if let Some(tgt) = extract_export_target(v) {
+                        subpaths.push((k.clone(), tgt));
+                    }
+                }
+            }
         }
     }
-    None
+    if entry.is_none() {
+        for field in ["source", "module", "main"] {
+            if let Some(s) = data.get(field).and_then(Value::as_str) {
+                entry = Some(s.to_string());
+                break;
+            }
+        }
+    }
+    (entry, subpaths)
 }
 
 /// Discover monorepo workspace packages from `package.json` manifests.
 pub fn load_js_workspace_packages(
     repo_root: &Path,
     manifests: &[PathBuf],
-) -> Vec<(String, String, Option<String>)> {
+) -> Vec<JsWorkspacePkg> {
     let mut found = manifests.to_vec();
     found.sort_by(|a, b| {
         let la = a.strip_prefix(repo_root).map(|p| p.components().count()).unwrap_or(0);
@@ -261,8 +286,13 @@ pub fn load_js_workspace_packages(
         }
         let name_owned = name.to_string();
         if seen.insert(name_owned.clone()) {
-            let entry = extract_pkg_entry(&data);
-            packages.push((name_owned, rel_dir, entry));
+            let (entry, subpath_exports) = extract_pkg_exports(&data);
+            packages.push(JsWorkspacePkg {
+                name: name_owned,
+                rel_dir,
+                entry,
+                subpath_exports,
+            });
         }
     }
     packages
@@ -360,8 +390,8 @@ pub fn build_ts_resolve_state<'a>(
     let configs = load_tsconfig_configs(repo_root, tsconfig_paths);
     let workspaces = load_js_workspace_packages(repo_root, package_json_paths);
     let mut workspace_by_name = HashMap::with_capacity(workspaces.len());
-    for (i, (name, _, _)) in workspaces.iter().enumerate() {
-        workspace_by_name.insert(name.clone(), i);
+    for (i, pkg) in workspaces.iter().enumerate() {
+        workspace_by_name.insert(pkg.name.clone(), i);
     }
     TsResolveState {
         all_files,
@@ -423,22 +453,26 @@ fn match_tsconfig_in_dir(
     None
 }
 
+fn push_dist_src_cands(pkg_dir: &str, entry: &str, cands: &mut Vec<String>) {
+    let clean = entry.strip_prefix("./").unwrap_or_else(|| entry.trim_start_matches('/'));
+    if clean.starts_with("dist/") || clean.starts_with("build/") || clean.starts_with("lib/") {
+        if let Some((_, rest)) = clean.split_once('/') {
+            cands.push(posix_join(&posix_join(pkg_dir, "src"), rest));
+        }
+    }
+    cands.push(posix_join(pkg_dir, clean));
+}
+
 fn resolve_workspace_package(target: &str, state: &mut TsResolveState<'_>) -> Option<String> {
     if state.workspaces.is_empty() {
         return None;
     }
     if let Some(&idx) = state.workspace_by_name.get(target) {
-        let pkg_dir = state.workspaces[idx].1.clone();
-        let entry = state.workspaces[idx].2.clone();
+        let pkg_dir = state.workspaces[idx].rel_dir.clone();
+        let entry = state.workspaces[idx].entry.clone();
         let mut cands = Vec::new();
         if let Some(ent) = entry {
-            let clean = ent.strip_prefix("./").unwrap_or_else(|| ent.trim_start_matches('/'));
-            if clean.starts_with("dist/") || clean.starts_with("build/") || clean.starts_with("lib/") {
-                if let Some((_, rest)) = clean.split_once('/') {
-                    cands.push(posix_join(&posix_join(&pkg_dir, "src"), rest));
-                }
-            }
-            cands.push(posix_join(&pkg_dir, clean));
+            push_dist_src_cands(&pkg_dir, &ent, &mut cands);
         }
         cands.push(posix_join(&posix_join(&pkg_dir, "src"), "index"));
         cands.push(posix_join(&pkg_dir, "src"));
@@ -450,22 +484,35 @@ fn resolve_workspace_package(target: &str, state: &mut TsResolveState<'_>) -> Op
         }
         return None;
     }
-    let matched = state
-        .workspaces
-        .iter()
-        .find(|(pkg_name, _, _)| {
-            target.len() > pkg_name.len()
-                && target.starts_with(pkg_name.as_str())
-                && target.as_bytes()[pkg_name.len()] == b'/'
-        })
-        .map(|(pkg_name, pkg_dir, _)| (pkg_name.len(), pkg_dir.clone()));
+    let matched_idx = state.workspaces.iter().position(|pkg| {
+        target.len() > pkg.name.len()
+            && target.starts_with(pkg.name.as_str())
+            && target.as_bytes()[pkg.name.len()] == b'/'
+    });
 
-    if let Some((plen, pkg_dir)) = matched {
-        let sub = &target[plen + 1..];
-        for cand in [
-            posix_join(&posix_join(&pkg_dir, "src"), sub),
-            posix_join(&pkg_dir, sub),
-        ] {
+    if let Some(idx) = matched_idx {
+        let pkg = state.workspaces[idx].clone();
+        let sub = &target[pkg.name.len() + 1..];
+        let sub_key = format!("./{sub}");
+        let mut cands = Vec::new();
+        // 1. Exact or wildcard match in package.json `exports` subpaths
+        for (pat, exp_target) in &pkg.subpath_exports {
+            if pat == &sub_key {
+                push_dist_src_cands(&pkg.rel_dir, exp_target, &mut cands);
+            } else if let Some((pre, suf)) = pat.split_once('*') {
+                if sub_key.len() >= pre.len() + suf.len()
+                    && sub_key.starts_with(pre)
+                    && sub_key.ends_with(suf)
+                {
+                    let mid = &sub_key[pre.len()..sub_key.len() - suf.len()];
+                    let replaced = exp_target.replacen('*', mid, 1);
+                    push_dist_src_cands(&pkg.rel_dir, &replaced, &mut cands);
+                }
+            }
+        }
+        cands.push(posix_join(&posix_join(&pkg.rel_dir, "src"), sub));
+        cands.push(posix_join(&pkg.rel_dir, sub));
+        for cand in cands {
             if let Some(hit) = resolve_candidate(state, &cand) {
                 return Some(hit);
             }

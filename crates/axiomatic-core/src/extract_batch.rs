@@ -7,9 +7,10 @@ use std::time::UNIX_EPOCH;
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 
-use crate::extract_go_rust::{extract_go_file, extract_rust_file};
+use crate::extract_go::extract_go_file;
 use crate::extract_polyglot::extract_polyglot_file;
 use crate::extract_python::extract_python_file;
+use crate::extract_rust::extract_rust_file;
 use crate::extract_ts_js::extract_ts_js_file;
 use crate::extract_types::{ExtractedBatchItem, ExtractedFileData};
 use crate::line_scan::decode_utf8_ignore_and_normalize;

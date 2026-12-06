@@ -29,6 +29,21 @@ pub fn round_py(val: f64, digits: usize) -> f64 {
     }
 }
 
+/// Exact Python `round(total_ones / (n * n), 4)` (IEEE-754 decimal ties-to-even).
+pub fn round_propagation_cost(total_ones: u64, n: usize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let denom = (n as f64) * (n as f64);
+    let val = (total_ones as f64) / denom;
+    let scaled = val * 10_000.0;
+    let frac_from_half = (scaled - scaled.floor() - 0.5).abs();
+    if frac_from_half > 1e-9 {
+        return scaled.round_ties_even() / 10_000.0;
+    }
+    format!("{val:.4}").parse::<f64>().unwrap_or(0.0)
+}
+
 /// Format an `f64` like Python `str(float)` (always keeping `.0` for whole numbers).
 pub fn fmt_py_float(val: f64) -> String {
     let s = format!("{val}");

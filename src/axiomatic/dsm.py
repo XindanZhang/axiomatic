@@ -168,6 +168,7 @@ class DsmEvaluation:
     coupled_blocks: Tuple[CoupledBlock, ...]
     summary: DsmSummary
     graph_state: Optional[Tuple[ModuleGraph, DsmGraphAnalysis]] = field(default=None, repr=False, compare=False)
+    shallow_modules: Tuple[str, ...] = ()
 
 
 def _annotate_edges(
@@ -255,6 +256,39 @@ def _classify_main_sequence_zone(
     return "balanced"
 
 
+def _compute_semantic_depth(
+    files: Sequence[SourceFile],
+    metrics: Tuple[int, int, int, int, float],
+) -> Tuple[float, bool]:
+    loc, pub, priv, cc, exposure = metrics
+    has_ast = bool(files) and all(f.has_ast_semantics for f in files)
+    all_schema = has_ast and all(f.is_schema_file for f in files)
+    eff_pub = sum(f.op_public_symbols if f.op_public_symbols is not None else f.public_symbols for f in files) if has_ast else pub
+    pt_count = sum(f.pass_through_count for f in files)
+    pub_fn_count = sum(f.pub_fn_count for f in files) if has_ast else 0
+    pt_ratio = (pt_count / pub_fn_count) if pub_fn_count > 0 else 0.0
+    loc_per_pub = loc / max(eff_pub, 1)
+    cc_per_pub = cc / max(eff_pub, 1)
+    raw_depth = loc_per_pub * (1.2 - 0.5 * exposure) * 1.5
+    if all_schema:
+        adjusted_depth = max(60.0, raw_depth)
+    elif has_ast:
+        adjusted_depth = raw_depth * (1.0 - 0.65 * pt_ratio)
+    else:
+        adjusted_depth = raw_depth
+    depth_score = round(min(100.0, max(0.0, adjusted_depth)), 1)
+    if all_schema:
+        is_shallow = False
+    elif has_ast:
+        is_shallow = (
+            (pt_count >= 2 and pt_ratio >= 0.5 and eff_pub >= 2 and loc_per_pub < 25.0)
+            or (eff_pub > COGNITIVE_INTERFACE_LIMIT and eff_pub >= priv and loc_per_pub < 18.0 and cc_per_pub < 4.0)
+        )
+    else:
+        is_shallow = pub > COGNITIVE_INTERFACE_LIMIT and pub >= priv and loc_per_pub < 18.0
+    return depth_score, is_shallow
+
+
 def _compute_single_module_metric(
     mod_id: str,
     files: Sequence[SourceFile],
@@ -314,9 +348,7 @@ def _compute_single_module_metric(
 
     total_sym = pub + priv
     exposure = round((pub / total_sym) if total_sym > 0 else 0.0, 4)
-    loc_per_pub = loc / max(pub, 1)
-    depth_score = round(min(100.0, loc_per_pub * (1.2 - 0.5 * exposure) * 1.5), 1)
-    is_shallow = pub > COGNITIVE_INTERFACE_LIMIT and pub >= priv and loc_per_pub < 18.0
+    depth_score, is_shallow = _compute_semantic_depth(files, (loc, pub, priv, cc, exposure))
     is_god = loc >= 1200 or (cc >= 150 and (ca + ce) >= 6)
 
     cycle_factor = 1.5 if scc_id is not None else 0.0
@@ -413,7 +445,7 @@ def _collect_all_module_metrics(
     mod_to_scc: Dict[str, int],
     largest_scc_id: Optional[int],
     cycle_sccs: Sequence[List[str]],
-) -> Tuple[Dict[str, ModuleMetrics], int, int, int, int, int, List[float]]:
+) -> Tuple[Dict[str, ModuleMetrics], int, int, int, int, int, List[float], Tuple[str, ...]]:
     names = graph.names
     n_mods = len(names)
     comp_of = analysis.comp_of
@@ -422,6 +454,7 @@ def _collect_all_module_metrics(
     rdep_counts = [max(0, popcount(m) - 1) for m in analysis.rdep_masks]
 
     modules_metrics: Dict[str, ModuleMetrics] = {}
+    shallow_mods: List[str] = []
     zone_pain = zone_useless = shallow_count = god_count = total_smells = 0
     main_seq_distances: List[float] = []
 
@@ -448,9 +481,20 @@ def _collect_all_module_metrics(
             main_seq_distances.append(mm.main_seq_distance)
         zone_pain += 1 if mm.zone == "zone-of-pain" else 0
         zone_useless += 1 if mm.zone == "zone-of-uselessness" else 0
-        shallow_count += 1 if is_sh else 0
+        if is_sh:
+            shallow_count += 1
+            shallow_mods.append(m)
         god_count += 1 if is_gd else 0
-    return modules_metrics, zone_pain, zone_useless, shallow_count, god_count, total_smells, main_seq_distances
+    return (
+        modules_metrics,
+        zone_pain,
+        zone_useless,
+        shallow_count,
+        god_count,
+        total_smells,
+        main_seq_distances,
+        tuple(sorted(shallow_mods)),
+    )
 
 
 def _fan_metrics_from_graph(
@@ -519,7 +563,7 @@ def evaluate_dsm(
         max(range(len(cycle_sccs)), key=lambda i: len(cycle_sccs[i])) if cycle_sccs else None
     )
 
-    modules_metrics, zone_pain, zone_useless, shallow_count, god_count, total_smells, main_seq_distances = (
+    modules_metrics, zone_pain, zone_useless, shallow_count, god_count, total_smells, main_seq_distances, shallow_mods = (
         _collect_all_module_metrics(
             graph,
             analysis,
@@ -591,4 +635,5 @@ def evaluate_dsm(
         coupled_blocks=tuple(coupled_blocks),
         summary=summary,
         graph_state=(graph, analysis),
+        shallow_modules=shallow_mods,
     )
