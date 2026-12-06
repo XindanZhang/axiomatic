@@ -1,7 +1,9 @@
 //! Shared plain-Rust data types for static file extraction (Layer 0).
 
+use serde::{Deserialize, Serialize};
+
 /// An unresolved import/use statement extracted from a source file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawImportData {
     pub raw_target: String,
     pub line: usize,
@@ -11,7 +13,7 @@ pub struct RawImportData {
 }
 
 /// A localized structural or Connascence code smell inside a source file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeSmellData {
     pub kind: String,
     pub file: String,
@@ -22,7 +24,7 @@ pub struct CodeSmellData {
 }
 
 /// Static summary of one extracted source file (mirrors `axiomatic.models.SourceFile`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedFileData {
     pub rel_path: String,
     pub language: String,

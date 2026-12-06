@@ -204,7 +204,7 @@ pub fn exact_order_scc(members: &[u32], weight: &[Vec<i64>]) -> Vec<u32> {
     for j in 0..k {
         let col = &mut in_pen[j];
         for mask in 1..size {
-            let low = mask & mask.wrapping_neg();
+            let low = mask.isolate_lowest_one();
             let bit = low.trailing_zeros() as usize;
             col[mask] = col[mask ^ low] + weight[bit][j];
         }

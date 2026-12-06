@@ -428,28 +428,13 @@ def _run_extraction(
     tasks: List[_Task],
     sizes: Optional[List[int]],
 ) -> List[_Extracted]:
-    """Extract tasks using native Rayon workers for non-Python files and stdlib AST for Python."""
+    """Extract tasks using native Rayon workers for all languages when available, else Python fallback."""
     if not tasks:
         return []
     nat = _load_native_extractor()
     if nat is None:
         return _run_python_extraction(root_str, include_tests, tasks, sizes)
-    py_tasks: List[_Task] = []
-    py_sizes: Optional[List[int]] = [] if sizes is not None else None
-    native_tasks: List[_Task] = []
-    for i, task in enumerate(tasks):
-        if task[1] == "python":
-            py_tasks.append(task)
-            if py_sizes is not None and sizes is not None:
-                py_sizes.append(sizes[i])
-        else:
-            native_tasks.append(task)
-    out: List[_Extracted] = []
-    if native_tasks:
-        out.extend(_extract_native_batch(nat, root_str, include_tests, native_tasks))
-    if py_tasks:
-        out.extend(_run_python_extraction(root_str, include_tests, py_tasks, py_sizes))
-    return out
+    return _extract_native_batch(nat, root_str, include_tests, tasks)
 
 
 def _extract_source_files(

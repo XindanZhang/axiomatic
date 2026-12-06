@@ -42,9 +42,56 @@ struct SccContext {
     anc_cids: Vec<usize>,
     anc_sizes: Vec<usize>,
     anc_base_pop: Vec<usize>,
-    static_dep: BitMatrix,
     anc_deps: Vec<Vec<usize>>,
     direct_entries: Vec<Vec<usize>>,
+}
+
+/// Reusable scratch buffers eliminating per-SCC and per-candidate multi-MB `BitMatrix` allocations.
+struct ReplayScratch {
+    words: usize,
+    static_dep: BitMatrix,
+    anc_cur: BitMatrix,
+    anc_gen: Vec<u32>,
+    gen: u32,
+    row_tmp: Vec<u64>,
+}
+
+impl ReplayScratch {
+    fn new(n: usize) -> Self {
+        let words = n.div_ceil(64);
+        Self {
+            words,
+            static_dep: BitMatrix::new(0, n),
+            anc_cur: BitMatrix::new(0, n),
+            anc_gen: Vec::new(),
+            gen: 0,
+            row_tmp: vec![0u64; words],
+        }
+    }
+
+    fn ensure_anc(&mut self, num_anc: usize) {
+        let need = num_anc * self.words;
+        if self.static_dep.data.len() < need {
+            self.static_dep.data.resize(need, 0);
+        }
+        self.static_dep.rows = num_anc;
+        if self.anc_cur.data.len() < need {
+            self.anc_cur.data.resize(need, 0);
+        }
+        self.anc_cur.rows = num_anc;
+        if self.anc_gen.len() < num_anc {
+            self.anc_gen.resize(num_anc, 0);
+        }
+    }
+
+    fn next_gen(&mut self) -> u32 {
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.anc_gen.fill(0);
+            self.gen = 1;
+        }
+        self.gen
+    }
 }
 
 /// Local + ancestor reachability outcome for one cut evaluation inside an SCC.
@@ -52,8 +99,7 @@ struct LocalOutcome {
     stats: CutStats,
     eval: LocalEval,
     sub_dep: BitMatrix,
-    anc_cur: Option<BitMatrix>,
-    anc_changed: Vec<bool>,
+    changed_ancs: Vec<(usize, Vec<u64>)>,
     delta_ones: i64,
 }
 
@@ -61,7 +107,6 @@ struct LocalOutcome {
 pub struct CondensedReplayer<'a> {
     graph: &'a CsrDigraph,
     n: usize,
-    words: usize,
     bit_of: &'a [u32],
     comp_members: Vec<Vec<u32>>,
     comp_of: Vec<usize>,
@@ -82,7 +127,6 @@ impl<'a> CondensedReplayer<'a> {
     pub fn new(graph: &'a CsrDigraph, analysis: &'a DsmAnalysis) -> Self {
         let n = graph.n;
         let num_c = analysis.sccs.len();
-        let words = n.div_ceil(64);
         let mut dep_pop = Vec::with_capacity(num_c);
         let mut total_ones = 0u64;
         for cid in 0..num_c {
@@ -122,7 +166,6 @@ impl<'a> CondensedReplayer<'a> {
         Self {
             graph,
             n,
-            words,
             bit_of: &analysis.pos,
             comp_members: analysis.sccs.clone(),
             comp_of: analysis.comp_of.clone(),
@@ -164,7 +207,12 @@ impl<'a> CondensedReplayer<'a> {
         ancs
     }
 
-    fn prepare_scc(&self, cid: usize, sub_opt: Option<CsrDigraph>) -> SccContext {
+    fn prepare_scc(
+        &self,
+        cid: usize,
+        sub_opt: Option<CsrDigraph>,
+        scratch: &mut ReplayScratch,
+    ) -> SccContext {
         let members = self.comp_members[cid].clone();
         let k = members.len();
         let sub = sub_opt.unwrap_or_else(|| self.graph.subgraph(&members));
@@ -187,6 +235,7 @@ impl<'a> CondensedReplayer<'a> {
 
         let anc_cids = self.collect_strict_ancestors(cid);
         let num_anc = anc_cids.len();
+        scratch.ensure_anc(num_anc);
         let mut anc_idx = vec![usize::MAX; self.comp_members.len()];
         for (i, &a) in anc_cids.iter().enumerate() {
             anc_idx[a] = i;
@@ -194,7 +243,6 @@ impl<'a> CondensedReplayer<'a> {
 
         let mut anc_sizes = Vec::with_capacity(num_anc);
         let mut anc_base_pop = Vec::with_capacity(num_anc);
-        let mut static_dep = BitMatrix::new(num_anc, self.n);
         let mut anc_deps = Vec::with_capacity(num_anc);
         let mut direct_entries = Vec::with_capacity(num_anc);
 
@@ -202,21 +250,21 @@ impl<'a> CondensedReplayer<'a> {
             let a_members = &self.comp_members[a];
             anc_sizes.push(a_members.len());
             anc_base_pop.push(self.dep_pop[a]);
+            let sm = scratch.static_dep.row_mut(i);
+            sm.fill(0);
             for &u in a_members {
-                set_row_bit(&mut static_dep, i, self.bit_of[u as usize] as usize);
+                let b = self.bit_of[u as usize] as usize;
+                sm[b >> 6] |= 1u64 << (b & 63);
             }
             let mut a_dep_list = Vec::new();
             let mut has_direct_c = false;
-            {
-                let sm = static_dep.row_mut(i);
-                for &d in &self.comp_deps[a] {
-                    if d == cid {
-                        has_direct_c = true;
-                    } else if anc_idx[d] != usize::MAX {
-                        a_dep_list.push(anc_idx[d]);
-                    } else {
-                        or_slice_into(sm, self.dep_mask.row(d));
-                    }
+            for &d in &self.comp_deps[a] {
+                if d == cid {
+                    has_direct_c = true;
+                } else if anc_idx[d] != usize::MAX {
+                    a_dep_list.push(anc_idx[d]);
+                } else {
+                    or_slice_into(sm, self.dep_mask.row(d));
                 }
             }
             anc_deps.push(a_dep_list);
@@ -246,7 +294,6 @@ impl<'a> CondensedReplayer<'a> {
             anc_cids,
             anc_sizes,
             anc_base_pop,
-            static_dep,
             anc_deps,
             direct_entries,
         }
@@ -255,25 +302,22 @@ impl<'a> CondensedReplayer<'a> {
     fn propagate_ancestors(
         &self,
         ctx: &SccContext,
-        sub_dep: &BitMatrix,
-        sub_of: &[usize],
-        sub_changed: &[bool],
-    ) -> (BitMatrix, Vec<bool>, i64) {
+        sub_info: (&BitMatrix, &[usize], &[bool]),
+        scratch: &mut ReplayScratch,
+        record_changes: bool,
+    ) -> (Vec<(usize, Vec<u64>)>, i64) {
+        let (sub_dep, sub_of, sub_changed) = sub_info;
         let num_anc = ctx.anc_cids.len();
-        let mut anc_cur = BitMatrix::new(num_anc, self.n);
-        for (i, &a) in ctx.anc_cids.iter().enumerate() {
-            anc_cur.row_mut(i).copy_from_slice(self.dep_mask.row(a));
-        }
-        let mut anc_changed = vec![false; num_anc];
+        let gen = scratch.next_gen();
         let mut delta = 0i64;
-        let mut scratch = vec![0u64; self.words];
+        let mut changed_ancs = Vec::new();
 
         for i in 0..num_anc {
             let de = &ctx.direct_entries[i];
             let mut dirty = !de.is_empty() && de.iter().all(|&v| sub_changed[sub_of[v]]);
             if !dirty {
                 for &d in &ctx.anc_deps[i] {
-                    if anc_changed[d] {
+                    if scratch.anc_gen[d] == gen {
                         dirty = true;
                         break;
                     }
@@ -282,31 +326,41 @@ impl<'a> CondensedReplayer<'a> {
             if !dirty {
                 continue;
             }
-            scratch.copy_from_slice(ctx.static_dep.row(i));
+            scratch.row_tmp.copy_from_slice(scratch.static_dep.row(i));
             for &v in de {
-                or_slice_into(&mut scratch, sub_dep.row(sub_of[v]));
+                or_slice_into(&mut scratch.row_tmp, sub_dep.row(sub_of[v]));
             }
             for &d in &ctx.anc_deps[i] {
-                or_slice_into(&mut scratch, anc_cur.row(d));
+                let src_row = if scratch.anc_gen[d] == gen {
+                    scratch.anc_cur.row(d)
+                } else {
+                    self.dep_mask.row(ctx.anc_cids[d])
+                };
+                or_slice_into(&mut scratch.row_tmp, src_row);
             }
             let base_row = self.dep_mask.row(ctx.anc_cids[i]);
-            if scratch.as_slice() != base_row {
-                anc_cur.row_mut(i).copy_from_slice(&scratch);
-                anc_changed[i] = true;
-                let new_pop = popcount_slice(&scratch) as i64;
+            if scratch.row_tmp.as_slice() != base_row {
+                scratch.anc_cur.row_mut(i).copy_from_slice(&scratch.row_tmp);
+                scratch.anc_gen[i] = gen;
+                if record_changes {
+                    changed_ancs.push((ctx.anc_cids[i], scratch.row_tmp.clone()));
+                }
+                let new_pop = popcount_slice(&scratch.row_tmp) as i64;
                 let old_pop = ctx.anc_base_pop[i] as i64;
                 delta += (ctx.anc_sizes[i] as i64) * (new_pop - old_pop);
             }
         }
-        (anc_cur, anc_changed, delta)
+        (changed_ancs, delta)
     }
 
     fn eval_local_cut(
         &self,
         ctx: &SccContext,
         local_removed: &[(u32, u32)],
-        count_upper: bool,
+        scratch: &mut ReplayScratch,
+        flags: (bool, bool),
     ) -> LocalOutcome {
+        let (count_upper, record_changes) = flags;
         let filtered = ctx.sub.without_edges(local_removed);
         let eval = local_cut_eval(&filtered, count_upper);
         let cid = ctx.cid;
@@ -326,8 +380,7 @@ impl<'a> CondensedReplayer<'a> {
                 stats: (g_sccs, g_mods, g_upper, self.propagation_cost()),
                 eval,
                 sub_dep,
-                anc_cur: None,
-                anc_changed: Vec::new(),
+                changed_ancs: Vec::new(),
                 delta_ones: 0,
             };
         }
@@ -357,12 +410,17 @@ impl<'a> CondensedReplayer<'a> {
         }
         let mut delta_ones = new_c_ones - (k as i64) * (self.dep_pop[cid] as i64);
 
-        let (anc_cur, anc_changed) = if ctx.anc_cids.is_empty() {
-            (None, Vec::new())
+        let changed_ancs = if ctx.anc_cids.is_empty() {
+            Vec::new()
         } else {
-            let (ac, ch, anc_delta) = self.propagate_ancestors(ctx, &sub_dep, &sub_of, &sub_changed);
+            let (ch, anc_delta) = self.propagate_ancestors(
+                ctx,
+                (&sub_dep, &sub_of, &sub_changed),
+                scratch,
+                record_changes,
+            );
             delta_ones += anc_delta;
-            (Some(ac), ch)
+            ch
         };
 
         let new_total = (self.total_ones as i64 + delta_ones) as u64;
@@ -371,8 +429,7 @@ impl<'a> CondensedReplayer<'a> {
             stats: (g_sccs, g_mods, g_upper, new_pc),
             eval,
             sub_dep,
-            anc_cur,
-            anc_changed,
+            changed_ancs,
             delta_ones,
         }
     }
@@ -390,14 +447,9 @@ impl<'a> CondensedReplayer<'a> {
         self.cur_cyclic_mods = self.cur_cyclic_mods - ctx.members.len() + outcome.eval.cyc_mods;
         self.cur_upper_edges = self.cur_upper_edges - self.base_local_upper[cid] + outcome.eval.upper;
 
-        if let Some(anc_cur) = &outcome.anc_cur {
-            for (i, &a) in ctx.anc_cids.iter().enumerate() {
-                if outcome.anc_changed[i] {
-                    let row = anc_cur.row(i);
-                    self.dep_mask.row_mut(a).copy_from_slice(row);
-                    self.dep_pop[a] = popcount_slice(row);
-                }
-            }
+        for (a, row) in &outcome.changed_ancs {
+            self.dep_mask.row_mut(*a).copy_from_slice(row);
+            self.dep_pop[*a] = popcount_slice(row);
         }
 
         let base_cid = self.comp_members.len();
@@ -530,9 +582,10 @@ pub fn simulate_what_if_batch(
 
     let mut cid_keys: Vec<usize> = by_cid.keys().copied().collect();
     cid_keys.sort_unstable();
+    let mut scratch = ReplayScratch::new(graph.n);
+    let mut local_of = vec![u32::MAX; graph.n];
     for cid in cid_keys {
-        let ctx = replayer.prepare_scc(cid, None);
-        let mut local_of = vec![u32::MAX; graph.n];
+        let ctx = replayer.prepare_scc(cid, None, &mut scratch);
         for (i, &u) in ctx.members.iter().enumerate() {
             local_of[u as usize] = i as u32;
         }
@@ -540,8 +593,11 @@ pub fn simulate_what_if_batch(
             let (u, v) = candidates[ci];
             let lu = local_of[u as usize];
             let lv = local_of[v as usize];
-            let outcome = replayer.eval_local_cut(&ctx, &[(lu, lv)], true);
+            let outcome = replayer.eval_local_cut(&ctx, &[(lu, lv)], &mut scratch, (true, false));
             out[ci] = outcome.stats;
+        }
+        for &u in &ctx.members {
+            local_of[u as usize] = u32::MAX;
         }
     }
     out
@@ -593,17 +649,22 @@ pub fn compute_zero_cycle_plan(
     }
 
     let mut steps = Vec::with_capacity(max_steps.min(all_cuts.len()));
+    let mut scratch = ReplayScratch::new(graph.n);
     let n_blocks = blocks.len();
     for (bi, (_, _, _, cid, sub, plan)) in blocks.into_iter().enumerate() {
-        let ctx = replayer.prepare_scc(cid, Some(sub));
+        let ctx = replayer.prepare_scc(cid, Some(sub), &mut scratch);
         let mut local_removed = Vec::with_capacity(plan.cuts.len());
         let mut last_outcome: Option<LocalOutcome> = None;
         let mut all_replayed = true;
+        let need_commit = bi + 1 < n_blocks;
+        let n_cuts = plan.cuts.len();
 
-        for &(lu, lv, w) in &plan.cuts {
+        for (ci, &(lu, lv, w)) in plan.cuts.iter().enumerate() {
             local_removed.push((lu, lv));
             if steps.len() < max_steps {
-                let outcome = replayer.eval_local_cut(&ctx, &local_removed, true);
+                let record = need_commit && (ci + 1 == n_cuts);
+                let outcome =
+                    replayer.eval_local_cut(&ctx, &local_removed, &mut scratch, (true, record));
                 let (ns, nc, nu, npc) = outcome.stats;
                 steps.push((
                     ctx.members[lu as usize],
@@ -620,13 +681,14 @@ pub fn compute_zero_cycle_plan(
             }
         }
 
-        if bi + 1 < n_blocks || !all_replayed {
+        if need_commit || !all_replayed {
             if all_replayed {
                 if let Some(out) = last_outcome {
                     replayer.commit_outcome(&ctx, out);
                 }
             } else {
-                let full_out = replayer.eval_local_cut(&ctx, &local_removed, false);
+                let full_out =
+                    replayer.eval_local_cut(&ctx, &local_removed, &mut scratch, (false, true));
                 replayer.commit_outcome(&ctx, full_out);
             }
         }

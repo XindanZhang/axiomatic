@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/axiomatic-core",
+    "crates/axiomatic-cli",
     "crates/axiomatic-py",
 ]
 resolver = "2"
@@ -9,7 +10,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.98"
 
 [profile.release]
 opt-level = 3

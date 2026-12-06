@@ -9,11 +9,12 @@ use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::extract_go_rust::{extract_go_file, extract_rust_file};
 use crate::extract_polyglot::extract_polyglot_file;
+use crate::extract_python::extract_python_file;
 use crate::extract_ts_js::extract_ts_js_file;
 use crate::extract_types::{ExtractedBatchItem, ExtractedFileData};
 use crate::line_scan::decode_utf8_ignore_and_normalize;
 
-/// Extract one in-memory source string for any supported non-Python language.
+/// Extract one in-memory source string for any supported language.
 pub fn extract_single_text(
     rel_path: &str,
     text: &str,
@@ -22,6 +23,7 @@ pub fn extract_single_text(
     include_tests: bool,
 ) -> ExtractedFileData {
     match language {
+        "python" => extract_python_file(rel_path, text, module_id),
         "typescript" | "javascript" => extract_ts_js_file(rel_path, text, module_id, language),
         "go" => extract_go_file(rel_path, text, module_id),
         "rust" => extract_rust_file(rel_path, text, module_id, include_tests),

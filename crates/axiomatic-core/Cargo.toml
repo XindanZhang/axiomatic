@@ -9,3 +9,9 @@ description = "Pure-Rust CSR digraph engine, feedback-arc-set planner, and multi
 [dependencies]
 rayon = "1.12"
 regex = "1.13"
+ruff_python_ast = "0.0.23"
+ruff_python_parser = { version = "0.0.23", features = ["stacker"] }
+ruff_text_size = "0.0.23"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.11"
