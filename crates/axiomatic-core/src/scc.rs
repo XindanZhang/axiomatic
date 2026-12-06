@@ -355,23 +355,45 @@ pub fn reach_masks(
         }
     }
 
-    let mut dep = own.clone();
-    for &cid in &cond.ordered_cids {
-        for &d in &cond.comp_deps[cid] {
-            dep.or_row_into(cid, d);
-        }
-    }
-
-    let rdep = if need_rdep {
+    let (dep, rdep) = if need_rdep && sccs.len() >= 256 {
+        let mut dep = own.clone();
         let mut r = own;
-        for &cid in cond.ordered_cids.iter().rev() {
-            for &d in &cond.comp_rdeps[cid] {
-                r.or_row_into(cid, d);
+        rayon::join(
+            || {
+                for &cid in &cond.ordered_cids {
+                    for &d in &cond.comp_deps[cid] {
+                        dep.or_row_into(cid, d);
+                    }
+                }
+            },
+            || {
+                for &cid in cond.ordered_cids.iter().rev() {
+                    for &d in &cond.comp_rdeps[cid] {
+                        r.or_row_into(cid, d);
+                    }
+                }
+            },
+        );
+        (dep, Some(r))
+    } else {
+        let mut dep = own.clone();
+        for &cid in &cond.ordered_cids {
+            for &d in &cond.comp_deps[cid] {
+                dep.or_row_into(cid, d);
             }
         }
-        Some(r)
-    } else {
-        None
+        let rdep = if need_rdep {
+            let mut r = own;
+            for &cid in cond.ordered_cids.iter().rev() {
+                for &d in &cond.comp_rdeps[cid] {
+                    r.or_row_into(cid, d);
+                }
+            }
+            Some(r)
+        } else {
+            None
+        };
+        (dep, rdep)
     };
 
     let mut total_ones = 0u64;

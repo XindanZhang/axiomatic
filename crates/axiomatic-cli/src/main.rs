@@ -460,6 +460,8 @@ fn run_cli() -> u8 {
             }
             let failed = (fail_on_coupled && result.summary.matrix_classification == "COUPLED")
                 || min_health.is_some_and(|min_h| result.summary.health_score < min_h);
+            // All stdout/JSON I/O is flushed; skip walking thousands of heap drops right before OS exit.
+            std::mem::forget(result);
             u8::from(failed)
         }
     }

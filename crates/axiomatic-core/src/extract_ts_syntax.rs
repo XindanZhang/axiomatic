@@ -133,16 +133,39 @@ pub fn target_member_chain(target: &AssignmentTarget<'_>) -> Option<(String, Vec
 pub fn extract_params(src: &str, params: &FormalParameters<'_>) -> (Vec<(String, String)>, Option<String>) {
     let mut out = Vec::with_capacity(params.items.len() + usize::from(params.rest.is_some()));
     for p in &params.items {
-        let ty = p
-            .type_annotation
-            .as_deref()
-            .map(|ta| unwrap_type_name(span_text(src, ta.type_annotation.span())))
-            .unwrap_or_default();
-        let nm = match &p.pattern {
-            BindingPattern::BindingIdentifier(id) => id.name.as_str().to_string(),
-            _ => String::new(),
-        };
-        out.push((nm, ty));
+        let ty_ann = p.type_annotation.as_deref();
+        match &p.pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                let ty = ty_ann
+                    .map(|ta| unwrap_type_name(span_text(src, ta.type_annotation.span())))
+                    .unwrap_or_default();
+                out.push((id.name.as_str().to_string(), ty));
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                let mut prop_tys: FxHashMap<&str, String> = FxHashMap::default();
+                if let Some(ta) = ty_ann {
+                    if let oxc_ast::ast::TSType::TSTypeLiteral(lit) = &ta.type_annotation {
+                        for mem in &lit.members {
+                            if let oxc_ast::ast::TSSignature::TSPropertySignature(ps) = mem {
+                                if let (Some(k), Some(mta)) = (prop_key_name(&ps.key), ps.type_annotation.as_deref()) {
+                                    let t = unwrap_type_name(span_text(src, mta.type_annotation.span()));
+                                    if !t.is_empty() {
+                                        prop_tys.insert(k, t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for prop in &obj.properties {
+                    if let (Some(k), BindingPattern::BindingIdentifier(id)) = (prop_key_name(&prop.key), &prop.value) {
+                        let ty = prop_tys.get(k).cloned().unwrap_or_default();
+                        out.push((id.name.as_str().to_string(), ty));
+                    }
+                }
+            }
+            _ => out.push((String::new(), String::new())),
+        }
     }
     let mut rest_name = None;
     if let Some(rest) = &params.rest {

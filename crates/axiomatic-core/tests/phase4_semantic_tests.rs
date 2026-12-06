@@ -899,3 +899,52 @@ fn phase5_constructor_and_factory_initialized_receiver_getters_rust_go_py_ts() {
     );
     let _ = fs::remove_dir_all(&ts);
 }
+
+#[test]
+fn phase6_oxc_ts_tsx_js_edge_cases() {
+    let root = make_temp_dir("p6-oxc-edges");
+    write_file(
+        &root,
+        "store.ts",
+        concat!(
+            "export class Store {\n",
+            "  constructor(private items: number[], public count: number) {}\n",
+            "  add(x: number) { this.items.push(x); }\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        &root,
+        "widget.tsx",
+        concat!(
+            "import { Store } from './store';\n",
+            "export function Widget({ s }: { s: Store }) {\n",
+            "  s.count++;\n",
+            "  return <div onClick={() => import('./helper')}>{s.count}</div>;\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        &root,
+        "helper.js",
+        "const st = require('./store');\nexport function run() { return st ? 1 : 0; }\n",
+    );
+    let res = run_full_scan(&root, &default_file_cfg()).expect("oxc edge scan");
+    assert_eq!(res.summary.total_files, 3);
+    assert!(
+        res.edges.iter().any(|e| e.source == "widget" && e.target == "helper"),
+        "TSX dynamic import('./helper') must produce edge: {:?}",
+        res.edges
+    );
+    assert!(
+        res.edges.iter().any(|e| e.source == "helper" && e.target == "store"),
+        "JS CJS require('./store') must produce edge: {:?}",
+        res.edges
+    );
+    assert!(
+        res.smells.iter().any(|s| s.kind == "field-leak" && s.symbol == "Store.count"),
+        "TSX s.count++ on ctor-param-property field must trigger field-leak: {:?}",
+        res.smells
+    );
+    let _ = fs::remove_dir_all(&root);
+}

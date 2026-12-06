@@ -48,4 +48,5 @@ pub mod scc;
 pub mod semantic_checks;
 pub mod semantic_index;
 pub mod semantic_types;
+pub mod snapshot_cache;
 pub mod symbol_graph;

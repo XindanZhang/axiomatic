@@ -14,6 +14,7 @@ oxc_ast_visit = "0.161"
 oxc_parser = { version = "0.161", default-features = false }
 oxc_span = "0.161"
 oxc_syntax = "0.161"
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 rayon = "1.12"
 regex = "1.13"
 ruff_python_ast = "0.0.23"
