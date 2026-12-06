@@ -9,7 +9,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::extract_types::RawImportData;
-use crate::rounding::{posix_normpath, split_stem_suffix};
+use crate::rounding::posix_normpath;
 
 const TS_EXTENSIONS: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 
@@ -268,6 +268,19 @@ pub fn load_js_workspace_packages(
     packages
 }
 
+fn posix_splitext(path: &str) -> (&str, &str) {
+    let base_start = path.rfind('/').map_or(0, |i| i + 1);
+    let base = &path[base_start..];
+    let Some(rel_dot) = base.rfind('.') else {
+        return (path, "");
+    };
+    if base[..rel_dot].bytes().all(|b| b == b'.') {
+        return (path, "");
+    }
+    let dot_idx = base_start + rel_dot;
+    (&path[..dot_idx], &path[dot_idx..])
+}
+
 fn try_resolve_candidate(base: &str, all_files: &HashSet<String>) -> Option<String> {
     let norm_owned;
     let mut norm = if !base.is_empty()
@@ -293,7 +306,7 @@ fn try_resolve_candidate(base: &str, all_files: &HashSet<String>) -> Option<Stri
         return Some(norm.to_string());
     }
     if !norm.is_empty() {
-        let (stem, ext) = split_stem_suffix(norm);
+        let (stem, ext) = posix_splitext(norm);
         if matches!(ext, ".js" | ".mjs" | ".cjs" | ".jsx") {
             for ts_ext in TS_EXTENSIONS {
                 let cand = format!("{stem}{ts_ext}");
@@ -514,3 +527,28 @@ pub fn resolve_ts_js_import(
     }
     Vec::new()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{posix_splitext, try_resolve_candidate};
+    use std::collections::HashSet;
+
+    #[test]
+    fn multi_segment_splitext_matches_posixpath() {
+        assert_eq!(posix_splitext("sub/.js"), ("sub/.js", ""));
+        assert_eq!(posix_splitext("sub/..js"), ("sub/..js", ""));
+        assert_eq!(posix_splitext("sub/.a.js"), ("sub/.a", ".js"));
+        assert_eq!(posix_splitext("sub/foo.js"), ("sub/foo", ".js"));
+        assert_eq!(posix_splitext("dir.d/bar"), ("dir.d/bar", ""));
+
+        let files: HashSet<String> = ["sub/.ts".to_string(), "sub/a.ts".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(try_resolve_candidate("sub/.js", &files), None);
+        assert_eq!(
+            try_resolve_candidate("sub/a.js", &files),
+            Some("sub/a.ts".to_string())
+        );
+    }
+}
+

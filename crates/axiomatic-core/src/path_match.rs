@@ -148,8 +148,60 @@ fn expand_language_aliases(languages: &[String]) -> HashSet<String> {
     allowed
 }
 
-/// Translate a Python `fnmatch` glob pattern into an anchored regex fragment.
-fn fnmatch_to_regex(pat: &str) -> String {
+fn escape_class_char(out: &mut String, ch: char) {
+    if matches!(ch, '\\' | '[' | ']' | '-' | '^' | '&' | '~' | '|') {
+        out.push('\\');
+    }
+    out.push(ch);
+}
+
+/// Translate the inside of a glob `[...]` bracket expression (between `[` and `]`).
+/// Returns `Ok(true)` if emitted, `Ok(false)` if the class is unsatisfiable (e.g. `[z-a]`).
+fn emit_char_class(out: &mut String, slice: &[char]) -> bool {
+    let (negated, start) = if slice.first() == Some(&'!') {
+        (true, 1)
+    } else {
+        (false, 0)
+    };
+    let mut body = String::new();
+    let mut has_any = false;
+    let mut k = start;
+    let len = slice.len();
+    while k < len {
+        if k + 2 < len && slice[k + 1] == '-' {
+            let lo = slice[k];
+            let hi = slice[k + 2];
+            k += 3;
+            if lo <= hi {
+                escape_class_char(&mut body, lo);
+                body.push('-');
+                escape_class_char(&mut body, hi);
+                has_any = true;
+            }
+        } else {
+            escape_class_char(&mut body, slice[k]);
+            k += 1;
+            has_any = true;
+        }
+    }
+    if !has_any {
+        if negated {
+            out.push('.');
+            return true;
+        }
+        return false;
+    }
+    out.push('[');
+    if negated {
+        out.push('^');
+    }
+    out.push_str(&body);
+    out.push(']');
+    true
+}
+
+/// Translate a Python `fnmatch` glob pattern into an anchored regex fragment (`None` if unsatisfiable).
+fn fnmatch_to_regex(pat: &str) -> Option<String> {
     let chars: Vec<char> = pat.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
@@ -180,32 +232,9 @@ fn fnmatch_to_regex(pat: &str) -> String {
                 if j >= n {
                     out.push_str(r"\[");
                 } else {
-                    out.push('[');
-                    let mut k = i;
-                    if chars[k] == '!' {
-                        out.push('^');
-                        k += 1;
-                    } else if chars[k] == '^' {
-                        out.push_str(r"\^");
-                        k += 1;
+                    if !emit_char_class(&mut out, &chars[i..j]) {
+                        return None;
                     }
-                    while k < j {
-                        let ch = chars[k];
-                        if ch == '\\' || (ch == '-' && k > i && k + 1 < j) {
-                            if ch == '\\' {
-                                out.push_str(r"\\");
-                            } else {
-                                out.push(ch);
-                            }
-                        } else if matches!(ch, '[' | ']') {
-                            out.push('\\');
-                            out.push(ch);
-                        } else {
-                            out.push(ch);
-                        }
-                        k += 1;
-                    }
-                    out.push(']');
                     i = j + 1;
                 }
             }
@@ -213,15 +242,19 @@ fn fnmatch_to_regex(pat: &str) -> String {
         }
     }
     out.push_str(r")\z");
-    out
+    Some(out)
 }
 
 fn compile_alternation(regexes: &[String]) -> Option<Regex> {
-    if regexes.is_empty() {
+    let valid: Vec<&str> = regexes
+        .iter()
+        .map(String::as_str)
+        .filter(|r| Regex::new(r).is_ok())
+        .collect();
+    if valid.is_empty() {
         return None;
     }
-    let joined = regexes.join("|");
-    Regex::new(&joined).ok()
+    Regex::new(&valid.join("|")).ok()
 }
 
 struct PathMatcher {
@@ -242,8 +275,10 @@ impl PathMatcher {
             if clean.is_empty() {
                 continue;
             }
+            let Some(re) = fnmatch_to_regex(clean) else {
+                continue;
+            };
             let anchored = pat.starts_with('/');
-            let re = fnmatch_to_regex(clean);
             if clean.contains('/') {
                 if anchored {
                     prefix.push(re);
@@ -628,3 +663,33 @@ pub fn resolve_granularity(paths: &[String], level: &str) -> (String, HashMap<St
     }
     ("auto:depth:1".to_string(), mapping)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PathMatcher;
+
+    #[test]
+    fn glob_char_classes_and_reversed_ranges_match_python_fnmatch() {
+        let m = PathMatcher::new(&[
+            "[a&&b].py".to_string(),
+            "[a~~b].py".to_string(),
+            "[z-a].py".to_string(),
+            "*.gen.py".to_string(),
+            "[]x].py".to_string(),
+            "[a-].py".to_string(),
+            "[-q].py".to_string(),
+        ]);
+        assert!(m.matches("&.py", true));
+        assert!(m.matches("~.py", true));
+        assert!(m.matches("a.py", true));
+        assert!(m.matches("].py", true));
+        assert!(m.matches("-.py", true));
+        assert!(m.matches("skip.gen.py", true));
+        assert!(!m.matches("m.py", true));
+
+        let neg = PathMatcher::new(&["[!z-a].py".to_string()]);
+        assert!(neg.matches("a.py", true));
+        assert!(neg.matches("z.py", true));
+    }
+}
+

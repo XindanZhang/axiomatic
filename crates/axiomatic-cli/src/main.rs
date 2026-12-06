@@ -132,7 +132,7 @@ enum Commands {
         #[arg(long)]
         fail_on_coupled: bool,
         /// CI quality gate: exit non-zero (1) if health score < threshold
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         min_health: Option<f64>,
     },
     /// Generate standalone interactive HTML 4-Axis Dashboard

@@ -412,6 +412,79 @@ class TestNativeCliParity(unittest.TestCase):
                 self.assertEqual(rp.returncode, 2, f"expected rc=2 for {bad_args}, got {rp.returncode}: {rp.stderr}")
                 self.assertNotIn("panicked at", rp.stderr)
 
+    def test_review_regressions_deslop_pipe_globs_min_health_and_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "reg"
+            root.mkdir()
+            # 1. Glob bracket operators (&, ~) and reversed range [z-a] must not poison *.gen.py
+            (root / "&.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "~.py").write_text("x = 2\n", encoding="utf-8")
+            (root / "skip.gen.py").write_text("x = 3\n", encoding="utf-8")
+            (root / "keep.py").write_text("def ok(): return 1\n", encoding="utf-8")
+
+            # 2. C leading-slash #include "/hdr.h" in sub/impl.c must resolve to root hdr.h, not sub/hdr.h
+            (root / "hdr.h").write_text("int root_fn(void);\n", encoding="utf-8")
+            (root / "sub").mkdir()
+            (root / "sub" / "hdr.h").write_text("int sub_fn(void);\n", encoding="utf-8")
+            (root / "sub" / "impl.c").write_text('#include "/hdr.h"\nint f(void) { return 0; }\n', encoding="utf-8")
+
+            # 3. TS multi-segment dotfile "./.js" must NOT resolve to "sub/.ts"
+            (root / "sub" / ".ts").write_text("export const hidden = 1;\n", encoding="utf-8")
+            (root / "sub" / "entry.ts").write_text('import { hidden } from "./.js";\nexport const v = hidden;\n', encoding="utf-8")
+
+            data, _ = self._assert_both_scan_match(
+                root,
+                [
+                    "--no-cache",
+                    "--level",
+                    "file",
+                    "--exclude",
+                    "[a&&b].py",
+                    "--exclude",
+                    "[a~~b].py",
+                    "--exclude",
+                    "[z-a].py",
+                    "--exclude",
+                    "*.gen.py",
+                    "--min-health",
+                    "-1.0",
+                ],
+                expected_rc=0,
+            )
+            self.assertNotIn("&", data["ordered_modules"])
+            self.assertNotIn("~", data["ordered_modules"])
+            self.assertNotIn("skip.gen", data["ordered_modules"])
+            self.assertIn("keep", data["ordered_modules"])
+            edge_pairs = {(e["source"], e["target"]) for e in data["edges"]}
+            self.assertIn(("sub/impl", "hdr"), edge_pairs)
+            self.assertNotIn(("sub/impl", "sub/hdr"), edge_pairs)
+            self.assertNotIn(("sub/entry", "sub/.ts"), edge_pairs)
+
+            # 4. Large deslop-please output (>140 KiB) must NOT deadlock OS pipe buffers
+            bin_dir = Path(tmp) / "fake_bin"
+            bin_dir.mkdir()
+            fake_deslop = bin_dir / "deslop-please"
+            fake_deslop.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "pad = 'x' * 140\n"
+                "for i in range(1100):\n"
+                "    sys.stdout.write(f'error[field-leak]: msg {i} {pad}\\n  --> keep.py:{i+1}\\n')\n"
+                "    sys.stderr.write(f'warning[tangle]: warn {i} {pad}\\n')\n",
+                encoding="utf-8",
+            )
+            fake_deslop.chmod(0o755)
+            path_env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            rs_j = Path(tmp) / "deslop_rs.json"
+            py_j = Path(tmp) / "deslop_py.json"
+            base = ["scan", str(root), "--no-cache", "--level", "file", "--with-deslop", "on", "--no-color"]
+            rp = _run_cli([*base, "--json-out", str(rs_j)], native=True, cwd=root, env_extra=path_env)
+            pp = _run_cli([*base, "--json-out", str(py_j)], native=False, cwd=root, env_extra=path_env)
+            self.assertEqual((rp.returncode, pp.returncode), (0, 0), f"rs={rp.stderr} py={pp.stderr}")
+            self.assertEqual(_load_json_no_ts(rs_j), _load_json_no_ts(py_j))
+            self.assertGreaterEqual(len(_load_json_no_ts(rs_j)["external_findings"]), 1100)
+
 
 if __name__ == "__main__":
     unittest.main()
+

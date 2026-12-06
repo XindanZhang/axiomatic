@@ -269,6 +269,9 @@ fn norm_rel_path(base: &str) -> Option<String> {
 }
 
 fn join_dir_target(source_rel: &str, target: &str) -> String {
+    if target.starts_with('/') {
+        return target.to_string();
+    }
     match source_rel.rfind('/') {
         Some(i) => format!("{}/{target}", &source_rel[..i]),
         None => target.to_string(),
@@ -347,3 +350,35 @@ pub fn resolve_polyglot_import(
     }
     Vec::new()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_polyglot_import;
+    use crate::extract_types::RawImportData;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn leading_slash_c_include_matches_posixpath_join() {
+        let all_files: HashSet<String> = [
+            "hdr.h".to_string(),
+            "sub/hdr.h".to_string(),
+            "sub/impl.c".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let mut poly_index = HashMap::new();
+        poly_index.insert("hdr.h".to_string(), "hdr.h".to_string());
+        let imp = RawImportData {
+            raw_target: "/hdr.h".to_string(),
+            line: 1,
+            kind: "include".to_string(),
+            is_wildcard: false,
+            imported_names: Vec::new(),
+        };
+        assert_eq!(
+            resolve_polyglot_import("sub/impl.c", "c", &imp, &all_files, &poly_index),
+            vec!["hdr.h".to_string()]
+        );
+    }
+}
+

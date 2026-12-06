@@ -1,6 +1,7 @@
 //! Optional soft integration bridge for `deslop-please` (`deslop_bridge.py`).
 
 use std::env;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -56,6 +57,16 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
+fn spawn_pipe_drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
 /// Run `deslop-please` if installed on `PATH` and parse diagnostics into `ExternalFinding`s.
 pub fn run_deslop_bridge(
     repo_root: &Path,
@@ -79,7 +90,11 @@ pub fn run_deslop_bridge(
     let Ok(mut child) = cmd.spawn() else {
         return (false, Vec::new());
     };
+    let out_reader = spawn_pipe_drain(child.stdout.take());
+    let err_reader = spawn_pipe_drain(child.stderr.take());
+
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -87,19 +102,27 @@ pub fn run_deslop_bridge(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return (false, Vec::new());
+                    timed_out = true;
+                    break;
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => return (false, Vec::new()),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                timed_out = true;
+                break;
+            }
         }
     }
-    let Ok(output) = child.wait_with_output() else {
+    let out_bytes = out_reader.join().unwrap_or_default();
+    let err_bytes = err_reader.join().unwrap_or_default();
+    if timed_out {
         return (false, Vec::new());
-    };
+    }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&out_bytes);
+    let stderr = String::from_utf8_lossy(&err_bytes);
     let combined_raw = format!("{stdout}\n{stderr}");
     let combined = ansi_re().replace_all(&combined_raw, "");
 
