@@ -1,6 +1,6 @@
-//! String/char literal and language-specific non-branch token blanking (mirrors `function_complexity._blank_literals`).
+//! String/char literal and polyglot non-branch token blanking (Java, Kotlin, C#, C/C++, Swift, Ruby, PHP).
 
-use crate::comments::{is_py_word_char, match_rust_char};
+use crate::comments::is_word_char;
 
 fn push_blanked(out: &mut String, slice: &str) {
     for ch in slice.chars() {
@@ -53,40 +53,6 @@ fn match_triple_end(s: &str, start: usize, quote: u8) -> Option<usize> {
     None
 }
 
-fn match_rust_raw(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = start;
-    if i < bytes.len() && matches!(bytes[i], b'b' | b'c') {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'r' {
-        return None;
-    }
-    i += 1;
-    let h0 = i;
-    while i < bytes.len() && bytes[i] == b'#' {
-        i += 1;
-    }
-    let hashes = i - h0;
-    if i >= bytes.len() || bytes[i] != b'"' {
-        return None;
-    }
-    i += 1;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let mut h = 0usize;
-            while h < hashes && i + 1 + h < bytes.len() && bytes[i + 1 + h] == b'#' {
-                h += 1;
-            }
-            if h == hashes {
-                return Some(i + 1 + hashes);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 fn blank_c_literals(code: &str) -> String {
     let bytes = code.as_bytes();
     let mut out = String::with_capacity(code.len());
@@ -131,178 +97,8 @@ fn blank_hash_literals(code: &str) -> String {
     out
 }
 
-fn blank_rust_literals(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let mut out = String::with_capacity(code.len());
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-    let mut prev_is_word = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if !prev_is_word && matches!(b, b'"' | b'\'' | b'r' | b'b' | b'c') {
-            let end = match b {
-                b'"' => match_quoted_end(code, i, b'"', true),
-                b'\'' => match_rust_char(code, i, false),
-                b'r' => match_rust_raw(code, i),
-                b'b' => match_rust_raw(code, i)
-                    .or_else(|| {
-                        if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                            match_quoted_end(code, i + 1, b'"', true)
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| match_rust_char(code, i, true)),
-                b'c' => match_rust_raw(code, i).or_else(|| {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        match_quoted_end(code, i + 1, b'"', true)
-                    } else {
-                        None
-                    }
-                }),
-                _ => None,
-            };
-            if let Some(end) = end {
-                out.push_str(&code[copy_from..i]);
-                push_blanked(&mut out, &code[i..end]);
-                prev_is_word = true; // replaced with '_' which is a word char
-                i = end;
-                copy_from = i;
-                continue;
-            }
-        }
-        let ch = code[i..].chars().next().unwrap_or('\0');
-        prev_is_word = is_py_word_char(ch);
-        i += ch.len_utf8();
-    }
-    out.push_str(&code[copy_from..]);
-    out
-}
-
-fn match_rust_attr(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start + 1;
-    if i < bytes.len() && bytes[i] == b'!' {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'[' {
-        return None;
-    }
-    i += 1;
-    let mut nested = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => return None,
-            b'[' if !nested => nested = true,
-            b'[' => return None,
-            b']' if nested => nested = false,
-            b']' => return Some(i + 1),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 fn next_is_word(s: &str, pos: usize) -> bool {
-    s.get(pos..).and_then(|t| t.chars().next()).is_some_and(is_py_word_char)
-}
-
-fn blank_rust_sized_in(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'?' && is_sized_after(s, i + 1) {
-            out.push_str(&s[copy_from..i]);
-            out.push('_');
-            i += 1;
-            copy_from = i;
-        } else {
-            i += 1;
-        }
-    }
-    out.push_str(&s[copy_from..]);
-    out
-}
-
-fn is_sized_after(s: &str, pos: usize) -> bool {
-    let rest = s[pos..].trim_start_matches(|c: char| c.is_whitespace());
-    rest.starts_with("Sized") && !next_is_word(rest, 5)
-}
-
-fn find_impl_for_end(s: &str, impl_start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = impl_start + 4;
-    let mut prev_word = true;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if matches!(b, b'{' | b'}' | b';') {
-            return None;
-        }
-        if !prev_word && b == b'f' && s[i..].starts_with("for") && !next_is_word(s, i + 3) {
-            return Some(i);
-        }
-        let ch = s[i..].chars().next().unwrap_or('\0');
-        prev_word = is_py_word_char(ch);
-        i += ch.len_utf8();
-    }
-    None
-}
-
-fn blank_rust_non_branch(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let mut out = String::with_capacity(code.len());
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-    let mut prev_word = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'#' {
-            if let Some(end) = match_rust_attr(bytes, i) {
-                out.push_str(&code[copy_from..i]);
-                push_blanked(&mut out, &code[i..end]);
-                prev_word = true;
-                i = end;
-                copy_from = i;
-                continue;
-            }
-        } else if !prev_word && b == b'i' && code[i..].starts_with("impl") && !next_is_word(code, i + 4) {
-            if let Some(for_pos) = find_impl_for_end(code, i) {
-                out.push_str(&code[copy_from..i]);
-                out.push_str(&blank_rust_sized_in(&code[i..for_pos]));
-                out.push_str("___");
-                prev_word = true;
-                i = for_pos + 3;
-                copy_from = i;
-                continue;
-            }
-        } else if !prev_word && b == b'f' && code[i..].starts_with("for") && !next_is_word(code, i + 3) {
-            let after = code[i + 3..].trim_start_matches(|c: char| c.is_whitespace());
-            if after.starts_with('<') {
-                out.push_str(&code[copy_from..i]);
-                out.push_str("___");
-                prev_word = true;
-                i += 3;
-                copy_from = i;
-                continue;
-            }
-        } else if b == b'?' && is_sized_after(code, i + 1) {
-            out.push_str(&code[copy_from..i]);
-            out.push('_');
-            prev_word = true;
-            i += 1;
-            copy_from = i;
-            continue;
-        }
-        let ch = code[i..].chars().next().unwrap_or('\0');
-        prev_word = is_py_word_char(ch);
-        i += ch.len_utf8();
-    }
-    out.push_str(&code[copy_from..]);
-    out
+    s.get(pos..).and_then(|t| t.chars().next()).is_some_and(is_word_char)
 }
 
 fn blank_preproc_lines(code: &str) -> String {
@@ -415,11 +211,8 @@ fn blank_swift_non_branch(code: &str) -> String {
     out
 }
 
-/// Blank string/char literals and language-specific non-branch tokens, preserving newlines and lengths.
+/// Blank string/char literals and polyglot non-branch tokens, preserving newlines and byte lengths.
 pub fn blank_literals(code: &str, language: &str) -> String {
-    if language == "rust" {
-        return blank_rust_non_branch(&blank_rust_literals(code));
-    }
     if language == "ruby" {
         return blank_hash_literals(code);
     }
@@ -427,10 +220,7 @@ pub fn blank_literals(code: &str, language: &str) -> String {
     if matches!(language, "c" | "cpp" | "csharp" | "swift" | "php") {
         out = blank_preproc_lines(&out);
     }
-    if matches!(
-        language,
-        "javascript" | "typescript" | "csharp" | "php" | "swift" | "kotlin"
-    ) {
+    if matches!(language, "csharp" | "php" | "swift" | "kotlin") {
         out = blank_nullish(&out);
     }
     if language == "kotlin" {

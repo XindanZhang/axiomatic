@@ -191,34 +191,143 @@ pub fn rust_field_chain(node: Node<'_>, src: &[u8]) -> Option<(String, Vec<Strin
     None
 }
 
-/// Extract non-`self` `(param_name, unwrapped_type)` pairs and whether `self` is present.
-pub fn extract_rust_params(fn_node: Node<'_>, src: &[u8]) -> (Vec<(String, String)>, bool) {
+/// Receiver kind for Rust methods (`&mut self`, `&self`, `self`, or none).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RustSelfKind {
+    None,
+    SharedRef,
+    Mutable,
+    Owned,
+}
+
+fn classify_self_param_text(txt: &str) -> RustSelfKind {
+    let t = txt.trim();
+    if t.contains("mut ") {
+        RustSelfKind::Mutable
+    } else if t.starts_with('&') {
+        RustSelfKind::SharedRef
+    } else {
+        RustSelfKind::Owned
+    }
+}
+
+/// Extract non-`self` `(param_name, unwrapped_type)` pairs and the receiver `RustSelfKind`.
+pub fn extract_rust_params(fn_node: Node<'_>, src: &[u8]) -> (Vec<(String, String)>, RustSelfKind) {
     let mut params = Vec::new();
-    let mut has_self = false;
+    let mut self_kind = RustSelfKind::None;
     let Some(plist) = fn_node.child_by_field_name("parameters") else {
-        return (params, has_self);
+        return (params, self_kind);
     };
     let mut cur = plist.walk();
     for ch in plist.named_children(&mut cur) {
         match ch.kind() {
-            "self_parameter" => has_self = true,
+            "self_parameter" => self_kind = classify_self_param_text(node_text(ch, src)),
             "parameter" => {
                 let raw_pat = ch.child_by_field_name("pattern").map(|p| node_text(p, src).trim()).unwrap_or("");
                 let clean = raw_pat.trim_start_matches("mut ").trim_start_matches("ref ").trim();
+                let raw_ty = ch.child_by_field_name("type").map(|t| node_text(t, src)).unwrap_or("");
                 if clean == "self" {
-                    has_self = true;
+                    self_kind = if raw_pat.starts_with("mut ") || raw_ty.contains("mut ") {
+                        RustSelfKind::Mutable
+                    } else if raw_ty.trim_start().starts_with('&') {
+                        RustSelfKind::SharedRef
+                    } else {
+                        RustSelfKind::Owned
+                    };
                     continue;
                 }
-                let ty = ch
-                    .child_by_field_name("type")
-                    .map(|t| unwrap_type_name(node_text(t, src)))
-                    .unwrap_or_default();
+                let ty = unwrap_type_name(raw_ty);
                 params.push((clean.to_string(), ty));
             }
             _ => {}
         }
     }
-    (params, has_self)
+    (params, self_kind)
+}
+
+/// Return true if a Rust method name mutates interior state through a `&self` receiver.
+pub fn is_rust_interior_mut_method(method: &str) -> bool {
+    matches!(
+        method,
+        "borrow_mut"
+            | "try_borrow_mut"
+            | "lock"
+            | "try_lock"
+            | "write"
+            | "try_write"
+            | "store"
+            | "swap"
+            | "fetch_add"
+            | "fetch_sub"
+            | "fetch_or"
+            | "fetch_and"
+            | "set"
+            | "replace"
+            | "take"
+            | "get_mut"
+    )
+}
+
+/// Infer a Rust `let` initializer's concrete struct type or `@call:<target>` sentinel.
+pub fn infer_rust_rhs_type(
+    mut val: Node<'_>,
+    src: &[u8],
+    owner: &str,
+    types: &crate::ast_helpers::TypeEnv,
+) -> Option<String> {
+    for _ in 0..8 {
+        match val.kind() {
+            "try_expression" | "await_expression" | "parenthesized_expression" => {
+                val = val.named_child(0)?;
+            }
+            "reference_expression" => {
+                val = val.child_by_field_name("value")?;
+            }
+            "call_expression" => {
+                let func = val.child_by_field_name("function")?;
+                if func.kind() == "field_expression" {
+                    let fld = func.child_by_field_name("field").map(|f| node_text(f, src)).unwrap_or("");
+                    if matches!(fld, "unwrap" | "expect" | "ok" | "as_mut" | "as_ref") {
+                        val = func.child_by_field_name("value")?;
+                        continue;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    match val.kind() {
+        "struct_expression" => {
+            let nm = val.child_by_field_name("name")?;
+            let t = unwrap_type_name(node_text(nm, src));
+            if t.is_empty() { None } else { Some(t) }
+        }
+        "call_expression" => {
+            let func = val.child_by_field_name("function")?;
+            match func.kind() {
+                "identifier" | "scoped_identifier" => {
+                    let txt = node_text(func, src).trim();
+                    if txt.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{}{txt}", crate::ast_helpers::CALL_TYPE_PREFIX))
+                    }
+                }
+                "field_expression" => {
+                    let (root, parts) = rust_field_chain(func, src)?;
+                    if parts.len() == 1 {
+                        let own_ov = (root == "self").then_some(owner);
+                        crate::ast_helpers::format_method_call_type(types, &root, own_ov, ("::", &parts[0]))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn unwrap_rust_arg_ident<'a>(arg: Node<'_>, src: &'a [u8]) -> Option<&'a str> {

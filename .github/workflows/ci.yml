@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test-audit:
+    name: Clippy, Test, Release Build & Self-Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (warnings denied)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run Rust test suite
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin axiomatic
+
+      - name: Verify zero libpython linkage
+        run: |
+          ldd target/release/axiomatic
+          if ldd target/release/axiomatic | grep -qi python; then
+            echo "Unexpected libpython dependency!" >&2
+            exit 1
+          fi
+
+      - name: Self-audit Axiomatic architecture gate (A+ 100/100 DECOUPLED)
+        run: ./target/release/axiomatic scan . --no-cache --level file --fail-on-coupled --min-health 100

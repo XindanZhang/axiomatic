@@ -1,12 +1,12 @@
-//! Byte-level C-style, Rust, and `#` comment stripping (Layer 0).
+//! Byte-level C-style and `#` comment stripping for secondary polyglot languages (Layer 0).
 
 #[inline]
-pub fn is_py_word_char(c: char) -> bool {
+pub fn is_word_char(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
 }
 
 /// Find end byte offset (exclusive) of a quoted string starting at `start` (`"`, `'`, or `` ` ``).
-fn match_c_string(s: &str, start: usize, quote: u8, allow_nl: bool) -> Option<usize> {
+fn match_quoted_string(s: &str, start: usize, quote: u8, allow_nl: bool) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = start + 1;
     while i < bytes.len() {
@@ -27,114 +27,6 @@ fn match_c_string(s: &str, start: usize, quote: u8, allow_nl: bool) -> Option<us
     None
 }
 
-/// Find end byte offset (exclusive) of Rust raw string `[bc]?r(#*)"..."\1` starting at `start`.
-fn match_rust_raw_string(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = start;
-    if i < bytes.len() && matches!(bytes[i], b'b' | b'c') {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'r' {
-        return None;
-    }
-    i += 1;
-    let hash_start = i;
-    while i < bytes.len() && bytes[i] == b'#' {
-        i += 1;
-    }
-    let hashes = i - hash_start;
-    if i >= bytes.len() || bytes[i] != b'"' {
-        return None;
-    }
-    i += 1;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let mut h = 0usize;
-            while h < hashes && i + 1 + h < bytes.len() && bytes[i + 1 + h] == b'#' {
-                h += 1;
-            }
-            if h == hashes {
-                return Some(i + 1 + hashes);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn match_rust_escape(bytes: &[u8], i: usize) -> Option<usize> {
-    match *bytes.get(i)? {
-        b'\'' | b'"' | b'\\' | b'n' | b'r' | b't' | b'0' => Some(i + 1),
-        b'x' => {
-            if bytes.get(i + 1)?.is_ascii_hexdigit() && bytes.get(i + 2)?.is_ascii_hexdigit() {
-                Some(i + 3)
-            } else {
-                None
-            }
-        }
-        b'u' => {
-            if *bytes.get(i + 1)? != b'{' {
-                return None;
-            }
-            let mut j = i + 2;
-            let hex_start = j;
-            while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || bytes[j] == b'_') {
-                j += 1;
-            }
-            if j > hex_start && bytes.get(j) == Some(&b'}') {
-                Some(j + 1)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Find end byte offset (exclusive) of Rust char literal `b?'...'`.
-pub fn match_rust_char(s: &str, start: usize, allow_b_prefix: bool) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = start;
-    if allow_b_prefix && bytes.get(i) == Some(&b'b') {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'\'') {
-        return None;
-    }
-    i += 1;
-    let next_b = *bytes.get(i)?;
-    if next_b == b'\\' {
-        i = match_rust_escape(bytes, i + 1)?;
-    } else if next_b == b'\'' || next_b == b'\n' {
-        return None;
-    } else {
-        i += s[i..].chars().next()?.len_utf8();
-    }
-    if bytes.get(i) == Some(&b'\'') {
-        Some(i + 1)
-    } else {
-        None
-    }
-}
-
-fn match_rust_string_token(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if let Some(end) = match_rust_raw_string(s, start) {
-        return Some(end);
-    }
-    let b = bytes[start];
-    if b == b'"' {
-        return match_c_string(s, start, b'"', true);
-    }
-    if matches!(b, b'b' | b'c') && bytes.get(start + 1) == Some(&b'"') {
-        return match_c_string(s, start + 1, b'"', true);
-    }
-    if b == b'\'' || b == b'b' {
-        return match_rust_char(s, start, true);
-    }
-    None
-}
-
 fn find_block_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 2;
     while i + 1 < bytes.len() {
@@ -144,15 +36,6 @@ fn find_block_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
         i += 1;
     }
     None
-}
-
-/// Strip `//` and `/* */` comments preserving strings and newlines (matches `common.strip_c_style_comments`).
-pub fn strip_c_style_comments(code: &str, rust_lifetimes: bool) -> String {
-    if rust_lifetimes {
-        strip_rust_comments(code)
-    } else {
-        strip_plain_c_comments(code)
-    }
 }
 
 fn try_skip_c_comment(code: &str, i: usize, copy_from: &mut usize, out: &mut String) -> Option<usize> {
@@ -183,7 +66,8 @@ fn try_skip_c_comment(code: &str, i: usize, copy_from: &mut usize, out: &mut Str
     }
 }
 
-fn strip_plain_c_comments(code: &str) -> String {
+/// Strip `//` and `/* */` comments preserving strings and newlines.
+pub fn strip_c_style_comments(code: &str) -> String {
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -193,42 +77,12 @@ fn strip_plain_c_comments(code: &str) -> String {
     while i < len {
         let b = bytes[i];
         if matches!(b, b'"' | b'\'' | b'`') {
-            i = match_c_string(code, i, b, b == b'`').unwrap_or(i + 1);
+            i = match_quoted_string(code, i, b, b == b'`').unwrap_or(i + 1);
         } else if let Some(next_i) = try_skip_c_comment(code, i, &mut copy_from, &mut out) {
             i = next_i;
         } else {
             i += 1;
         }
-    }
-    out.push_str(&code[copy_from..]);
-    out
-}
-
-fn strip_rust_comments(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-    let mut prev_is_word = false;
-
-    while i < len {
-        let b = bytes[i];
-        if !prev_is_word && matches!(b, b'"' | b'\'' | b'r' | b'b' | b'c') {
-            if let Some(end) = match_rust_string_token(code, i) {
-                prev_is_word = code[..end].chars().next_back().is_some_and(is_py_word_char);
-                i = end;
-                continue;
-            }
-        }
-        if let Some(next_i) = try_skip_c_comment(code, i, &mut copy_from, &mut out) {
-            i = next_i;
-            prev_is_word = false;
-            continue;
-        }
-        let ch = code[i..].chars().next().unwrap_or('\0');
-        prev_is_word = is_py_word_char(ch);
-        i += ch.len_utf8();
     }
     out.push_str(&code[copy_from..]);
     out
@@ -254,7 +108,7 @@ fn match_triple_string(s: &str, start: usize, quote: u8) -> Option<usize> {
     None
 }
 
-/// Strip `#` line comments preserving single and triple-quoted strings (matches `common.strip_hash_comments`).
+/// Strip `#` line comments preserving single and triple-quoted strings (used for Ruby).
 pub fn strip_hash_comments(code: &str) -> String {
     let bytes = code.as_bytes();
     let len = bytes.len();
@@ -265,7 +119,7 @@ pub fn strip_hash_comments(code: &str) -> String {
     while i < len {
         let b = bytes[i];
         if b == b'"' || b == b'\'' {
-            if let Some(end) = match_triple_string(code, i, b).or_else(|| match_c_string(code, i, b, false)) {
+            if let Some(end) = match_triple_string(code, i, b).or_else(|| match_quoted_string(code, i, b, false)) {
                 i = end;
                 continue;
             }

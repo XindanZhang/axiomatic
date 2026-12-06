@@ -1,12 +1,13 @@
 //! TS/TSX/JS AST top-level import, re-export, declaration, and class-member extraction (Layer 2).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::ast_helpers::node_text;
+use crate::ast_helpers::{node_text, unwrap_type_name};
 use crate::extract_ts_syntax::{
-    check_ts_pass_through, extract_param_info, has_keyword_child, member_chain, strip_quotes,
+    check_ts_pass_through, extract_param_info, extract_ts_return_type, has_keyword_child,
+    member_chain, strip_quotes,
 };
 use crate::extract_types::{CodeSmellData, RawImportData};
 use crate::semantic_types::{FileSemantics, ImportBinding, ReExportSpec, SymbolDef};
@@ -344,6 +345,7 @@ impl<'a> DeclCollector<'a> {
                     is_public: is_pub,
                     is_pass_through: pt.is_some(),
                     delegate_target: pt.unwrap_or_default(),
+                    return_type: extract_ts_return_type(node, self.src),
                     param_count: params.len(),
                     line,
                     complexity: 1,
@@ -423,6 +425,7 @@ impl<'a> DeclCollector<'a> {
                     is_public: is_pub,
                     is_pass_through: pt.is_some(),
                     delegate_target: pt.unwrap_or_default(),
+                    return_type: extract_ts_return_type(vnode, self.src),
                     param_count: params.len(),
                     line: self.line_of(ch),
                     complexity: 1,
@@ -453,6 +456,8 @@ impl<'a> DeclCollector<'a> {
     ) {
         let mut fields = Vec::new();
         let mut field_set = HashSet::new();
+        let mut field_types: Vec<(String, String)> = Vec::new();
+        let mut ftype_set: HashSet<String> = HashSet::new();
         let mut behavioral = 0usize;
         let mut methods = Vec::new();
         if let Some(body) = cls.child_by_field_name("body") {
@@ -462,8 +467,26 @@ impl<'a> DeclCollector<'a> {
                     "public_field_definition" | "field_definition" => {
                         if let Some(nm) = mem.child_by_field_name("name").or_else(|| mem.child_by_field_name("property")) {
                             let fname = self.text(nm).trim_start_matches('#').to_string();
-                            if !fname.is_empty() && field_set.insert(fname.clone()) {
-                                fields.push(fname);
+                            if !fname.is_empty() {
+                                if field_set.insert(fname.clone()) {
+                                    fields.push(fname.clone());
+                                }
+                                let fty = mem
+                                    .child_by_field_name("type")
+                                    .map(|t| unwrap_type_name(self.text(t).trim_start_matches(':')))
+                                    .filter(|t| !t.is_empty())
+                                    .or_else(|| {
+                                        mem.child_by_field_name("value")
+                                            .filter(|v| v.kind() == "new_expression")
+                                            .and_then(|v| v.child_by_field_name("constructor"))
+                                            .map(|c| unwrap_type_name(self.text(c)))
+                                            .filter(|t| !t.is_empty())
+                                    });
+                                if let Some(ty) = fty {
+                                    if ftype_set.insert(fname.clone()) {
+                                        field_types.push((fname, ty));
+                                    }
+                                }
                             }
                         }
                     }
@@ -471,7 +494,7 @@ impl<'a> DeclCollector<'a> {
                         let mname = mem.child_by_field_name("name").map(|n| self.text(n).to_string()).unwrap_or_default();
                         if mname.is_empty() { continue; }
                         if mname == "constructor" {
-                            self.collect_ctor_fields(mem, &mut field_set, &mut fields);
+                            self.collect_ctor_fields(mem, &mut field_set, &mut fields, &mut ftype_set, &mut field_types);
                             continue;
                         }
                         let is_acc = has_keyword_child(mem, self.src, "get") || has_keyword_child(mem, self.src, "set");
@@ -485,12 +508,13 @@ impl<'a> DeclCollector<'a> {
                         if !is_acc { behavioral += 1; }
                         let (params, rest) = extract_param_info(mem, self.src);
                         let pnames: HashSet<String> = params.iter().map(|(n, _)| n.clone()).collect();
+                        let body_node = mem.child_by_field_name("body");
                         let pt = if m_pub && !is_acc && !is_abs {
-                            mem.child_by_field_name("body")
-                                .and_then(|b| check_ts_pass_through(b, self.src, &pnames, rest.as_deref(), true))
+                            body_node.and_then(|b| check_ts_pass_through(b, self.src, &pnames, rest.as_deref(), true))
                         } else {
                             None
                         };
+                        let mutates_self = body_node.map(|_| false);
                         methods.push(SymbolDef {
                             name: mname,
                             kind: "method".to_string(),
@@ -498,6 +522,8 @@ impl<'a> DeclCollector<'a> {
                             is_public: m_pub,
                             is_pass_through: pt.is_some(),
                             delegate_target: pt.unwrap_or_default(),
+                            return_type: extract_ts_return_type(mem, self.src),
+                            mutates_self,
                             param_count: params.len(),
                             line: self.line_of(mem),
                             complexity: 1,
@@ -517,6 +543,7 @@ impl<'a> DeclCollector<'a> {
             is_dto: !is_abs && behavioral == 0,
             is_stateful: !is_abs && behavioral > 0,
             fields,
+            field_types,
             line: cls_line,
             complexity: 1,
             body_lines: cls.end_position().row.saturating_sub(cls.start_position().row) + 1,
@@ -525,17 +552,37 @@ impl<'a> DeclCollector<'a> {
         self.out.sem.symbols.extend(methods);
     }
 
-    fn collect_ctor_fields(&self, ctor: Node<'_>, field_set: &mut HashSet<String>, fields: &mut Vec<String>) {
+    fn collect_ctor_fields(
+        &self,
+        ctor: Node<'_>,
+        field_set: &mut HashSet<String>,
+        fields: &mut Vec<String>,
+        ftype_set: &mut HashSet<String>,
+        field_types: &mut Vec<(String, String)>,
+    ) {
+        let mut param_types: HashMap<String, String> = HashMap::new();
         if let Some(plist) = ctor.child_by_field_name("parameters") {
             let mut cur = plist.walk();
             for p in plist.named_children(&mut cur) {
+                let nm = p
+                    .child_by_field_name("pattern")
+                    .or_else(|| p.child_by_field_name("name"))
+                    .map(|n| self.text(n).trim().to_string())
+                    .unwrap_or_default();
+                let ty = p
+                    .child_by_field_name("type")
+                    .map(|t| unwrap_type_name(self.text(t).trim_start_matches(':')))
+                    .unwrap_or_default();
+                if !nm.is_empty() && !ty.is_empty() {
+                    param_types.insert(nm.clone(), ty.clone());
+                }
                 let mut pcur = p.walk();
-                if p.named_children(&mut pcur).any(|c| c.kind() == "accessibility_modifier") {
-                    if let Some(pat) = p.child_by_field_name("pattern").or_else(|| p.child_by_field_name("name")) {
-                        let nm = self.text(pat).trim().to_string();
-                        if !nm.is_empty() && field_set.insert(nm.clone()) {
-                            fields.push(nm);
-                        }
+                if p.named_children(&mut pcur).any(|c| c.kind() == "accessibility_modifier") && !nm.is_empty() {
+                    if field_set.insert(nm.clone()) {
+                        fields.push(nm.clone());
+                    }
+                    if !ty.is_empty() && ftype_set.insert(nm.clone()) {
+                        field_types.push((nm, ty));
                     }
                 }
             }
@@ -546,8 +593,27 @@ impl<'a> DeclCollector<'a> {
                 if n.kind() == "assignment_expression" {
                     if let Some(left) = n.child_by_field_name("left") {
                         if let Some((root, parts)) = member_chain(left, self.src) {
-                            if root == "this" && parts.len() == 1 && field_set.insert(parts[0].clone()) {
-                                fields.push(parts[0].clone());
+                            if root == "this" && parts.len() == 1 {
+                                let fname = &parts[0];
+                                if field_set.insert(fname.clone()) {
+                                    fields.push(fname.clone());
+                                }
+                                let rhs_ty = n.child_by_field_name("right").and_then(|r| {
+                                    if r.kind() == "new_expression" {
+                                        r.child_by_field_name("constructor")
+                                            .map(|c| unwrap_type_name(self.text(c)))
+                                            .filter(|t| !t.is_empty())
+                                    } else if r.kind() == "identifier" {
+                                        param_types.get(self.text(r)).cloned()
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(ty) = rhs_ty {
+                                    if ftype_set.insert(fname.clone()) {
+                                        field_types.push((fname.clone(), ty));
+                                    }
+                                }
                             }
                         }
                     }

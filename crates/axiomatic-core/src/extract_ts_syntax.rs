@@ -216,3 +216,59 @@ pub fn check_ts_pass_through(
     }
     Some(callee_text.to_string())
 }
+
+/// Extract declared return type name from a TS function/method/arrow node.
+pub fn extract_ts_return_type(fn_node: Node<'_>, src: &[u8]) -> String {
+    fn_node
+        .child_by_field_name("return_type")
+        .map(|rt| unwrap_type_name(node_text(rt, src).trim_start_matches(':')))
+        .unwrap_or_default()
+}
+
+/// Infer a TS/JS variable initializer's concrete constructor type or `@call:<target>` sentinel.
+pub fn infer_ts_rhs_type(
+    mut val: Node<'_>,
+    src: &[u8],
+    owner: &str,
+    types: &crate::ast_helpers::TypeEnv,
+) -> Option<String> {
+    for _ in 0..6 {
+        match val.kind() {
+            "await_expression" | "parenthesized_expression" | "non_null_expression" | "as_expression" => {
+                val = val.named_child(0)?;
+            }
+            _ => break,
+        }
+    }
+    match val.kind() {
+        "new_expression" => {
+            let ctor = val.child_by_field_name("constructor")?;
+            let t = unwrap_type_name(node_text(ctor, src));
+            if t.is_empty() { None } else { Some(t) }
+        }
+        "call_expression" => {
+            let func = val.child_by_field_name("function")?;
+            match func.kind() {
+                "identifier" => {
+                    let nm = node_text(func, src).trim();
+                    if nm.is_empty() || matches!(nm, "require" | "import") {
+                        None
+                    } else {
+                        Some(format!("{}{nm}", crate::ast_helpers::CALL_TYPE_PREFIX))
+                    }
+                }
+                "member_expression" => {
+                    let (root, parts) = member_chain(func, src)?;
+                    if parts.len() == 1 {
+                        let own_ov = (root == "this").then_some(owner);
+                        crate::ast_helpers::format_method_call_type(types, &root, own_ov, (".", &parts[0]))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}

@@ -69,8 +69,75 @@ pub fn extract_go_params(plist: Node<'_>, src: &[u8]) -> Vec<(String, String)> {
     params
 }
 
-/// Infer a Go expression's concrete type from composite literals (`&Queue{}`) or `NewQueue(...)`.
-pub fn infer_go_expr_type(expr: Node<'_>, src: &[u8]) -> Option<String> {
+/// Extract declared return type from a Go function or method (`(*Queue, error)` -> `"Queue"`).
+pub fn extract_go_return_type(fn_node: Node<'_>, src: &[u8]) -> String {
+    let Some(res) = fn_node.child_by_field_name("result") else {
+        return String::new();
+    };
+    if res.kind() == "parameter_list" {
+        for (_, ty) in extract_go_params(res, src) {
+            if !ty.is_empty() {
+                return ty;
+            }
+        }
+        String::new()
+    } else {
+        unwrap_type_name(node_text(res, src))
+    }
+}
+
+/// Return true if a Go method receiver parameter list uses a pointer receiver (`(p *Type)`).
+pub fn is_go_pointer_receiver(recv: Node<'_>, src: &[u8]) -> bool {
+    let mut cur = recv.walk();
+    for ch in recv.named_children(&mut cur) {
+        if ch.kind() == "parameter_declaration" {
+            if let Some(ty) = ch.child_by_field_name("type") {
+                if ty.kind() == "pointer_type" || node_text(ty, src).trim_start().starts_with('*') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Collect `(path, alias, line)` tuples from a Go `import_declaration` AST node.
+pub fn collect_go_import_specs(node: Node<'_>, src: &[u8]) -> Vec<(String, String, usize)> {
+    let mut out = Vec::new();
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "import_spec" {
+            let path = cur
+                .child_by_field_name("path")
+                .map(|p| strip_go_quotes(node_text(p, src)).to_string())
+                .unwrap_or_default();
+            if path.is_empty() {
+                continue;
+            }
+            let alias = cur
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src).trim().to_string())
+                .unwrap_or_default();
+            out.push((path, alias, cur.start_position().row + 1));
+            continue;
+        }
+        let mut c = cur.walk();
+        let children: Vec<_> = cur.named_children(&mut c).collect();
+        for ch in children.into_iter().rev() {
+            stack.push(ch);
+        }
+    }
+    out
+}
+
+/// Infer a Go expression's concrete type from composite literals (`&Queue{}`) or `@call:<target>` sentinel.
+pub fn infer_go_expr_type(
+    expr: Node<'_>,
+    src: &[u8],
+    types: &crate::ast_helpers::TypeEnv,
+    owner: &str,
+    recv_var: &str,
+) -> Option<String> {
     let cur = if expr.kind() == "unary_expression" {
         expr.child_by_field_name("operand")?
     } else {
@@ -83,20 +150,25 @@ pub fn infer_go_expr_type(expr: Node<'_>, src: &[u8]) -> Option<String> {
         }
         "call_expression" => {
             let func = cur.child_by_field_name("function")?;
-            let txt = node_text(func, src).trim();
-            let (qual, name) = match txt.rsplit_once('.') {
-                Some((q, c)) => (q, c),
-                None => ("", txt),
-            };
-            let stem = name.strip_prefix("New")?;
-            if stem.starts_with(|c: char| c.is_uppercase()) {
-                if qual.is_empty() {
-                    Some(stem.to_string())
-                } else {
-                    Some(format!("{qual}.{stem}"))
+            match func.kind() {
+                "identifier" => {
+                    let nm = node_text(func, src).trim();
+                    if nm.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{}{nm}", crate::ast_helpers::CALL_TYPE_PREFIX))
+                    }
                 }
-            } else {
-                None
+                "selector_expression" => {
+                    let (root, parts) = go_selector_chain(func, src)?;
+                    if parts.len() == 1 {
+                        let own_ov = (!recv_var.is_empty() && root == recv_var).then_some(owner);
+                        crate::ast_helpers::format_method_call_type(types, &root, own_ov, (".", &parts[0]))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             }
         }
         _ => None,

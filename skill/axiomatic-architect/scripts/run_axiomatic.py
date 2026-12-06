@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable zero-setup runner for the axiomatic-architect Agent Skill."""
+"""Portable runner for the axiomatic-architect Agent Skill (pure-Rust CLI)."""
 
 from __future__ import annotations
 
@@ -11,30 +11,65 @@ from pathlib import Path
 from typing import List
 
 
+def _find_local_binary(here: Path) -> Path | None:
+    candidates: List[Path] = []
+    exe_name = "axiomatic.exe" if os.name == "nt" else "axiomatic"
+    for parent in here.parents:
+        candidates.append(parent / "target" / "release" / exe_name)
+        candidates.append(parent / "target" / "debug" / exe_name)
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def main() -> int:
-    # 1. Prefer globally installed `axiomatic` CLI
+    # 1. Respect explicit AXIOMATIC_BIN override first
+    env_bin = os.environ.get("AXIOMATIC_BIN")
+    if env_bin:
+        cand = Path(env_bin)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return subprocess.call([str(cand), *sys.argv[1:]])
+
+    # 2. Prefer globally installed `axiomatic` binary (from PyPI wheel, Homebrew, or cargo install)
     exe = shutil.which("axiomatic")
     if exe:
         return subprocess.call([exe, *sys.argv[1:]])
 
-    # 2. Fallback to AXIOMATIC_SRC env var or ancestor `src/` directory when running from a checkout
-    candidates: List[Path] = []
-    env_src = os.environ.get("AXIOMATIC_SRC")
-    if env_src:
-        candidates.append(Path(env_src))
+    # 3. Fallback to a built binary in an ancestor checkout
     here = Path(__file__).resolve()
-    for parent in here.parents:
-        candidates.append(parent / "src")
+    local_bin = _find_local_binary(here)
+    if local_bin is not None:
+        return subprocess.call([str(local_bin), *sys.argv[1:]])
 
-    for src_dir in candidates:
-        if (src_dir / "axiomatic" / "cli.py").is_file():
-            sys.path.insert(0, str(src_dir))
-            from axiomatic.cli import main as cli_main  # type: ignore[import-not-found]
-
-            return int(cli_main(sys.argv[1:]))
+    # 3. Fallback to `cargo run --release` when running inside a source checkout
+    cargo = shutil.which("cargo")
+    if cargo:
+        for parent in here.parents:
+            manifest = parent / "Cargo.toml"
+            if manifest.is_file() and (parent / "crates" / "axiomatic-cli" / "Cargo.toml").is_file():
+                return subprocess.call(
+                    [
+                        cargo,
+                        "run",
+                        "--release",
+                        "--quiet",
+                        "--manifest-path",
+                        str(manifest),
+                        "--bin",
+                        "axiomatic",
+                        "--",
+                        *sys.argv[1:],
+                    ]
+                )
 
     sys.stderr.write(
-        "axiomatic CLI not found. Install via: uv tool install git+https://github.com/XindanZhang/axiomatic.git\n"
+        "axiomatic binary not found.\n"
+        "Install with zero Rust toolchain via:\n"
+        "  uv tool install axiomatic-code\n"
+        "  # or: pip install axiomatic-code\n"
+        "Or from source with Cargo:\n"
+        "  cargo install --git https://github.com/XindanZhang/axiomatic.git axiomatic-cli\n"
     )
     return 1
 

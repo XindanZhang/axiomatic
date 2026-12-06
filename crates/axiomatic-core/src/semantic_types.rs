@@ -24,6 +24,15 @@ pub struct SymbolDef {
     pub delegate_target: String,
     /// Declared instance/struct field names on types.
     pub fields: Vec<String>,
+    /// Declared return type name on functions/methods (unwrapped), empty if none/primitive.
+    #[serde(default)]
+    pub return_type: String,
+    /// AST-derived receiver mutation analysis for methods (`Some(true)` mutates, `Some(false)` read-only, `None` unknown/non-method).
+    #[serde(default)]
+    pub mutates_self: Option<bool>,
+    /// Declared field `(field_name, unwrapped_type)` pairs on class/struct types.
+    #[serde(default)]
+    pub field_types: Vec<(String, String)>,
     pub param_count: usize,
     pub line: usize,
     pub complexity: usize,

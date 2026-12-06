@@ -22,18 +22,13 @@ Run `axiomatic` (or fallback `python3 <skill_dir>/scripts/run_axiomatic.py`) on 
 axiomatic scan <REPO_PATH> --json-out /tmp/axiomatic_before.json
 ```
 
-If the repository is large (>40 files), also inspect specific subsystems with `--level depth:2` or `--level file --exclude ...`.
-Optionally generate the standalone interactive visual report so the user can inspect the DSM heatmap:
-
-```bash
-axiomatic report <REPO_PATH> -o axiomatic-report.html
-```
+If the repository is large (>40 files), also inspect specific subsystems with `--level depth:2` or `--level file --exclude ...` (add `--no-matrices` alongside `--json-out` to omit dense N×N matrices on large repos).
 
 Inspect **all 4 structural axes** from the scan output:
-1. **Axis 1 (MIT Axiom 1 — DSM)**: Are there `▲` upper-triangle feedback edges or coupled SCCs ("pirate-ship zones")? Note the **Zero-Cycle Minimal Cut Roadmap** and **What-If Highest-Leverage Cycle Cuts**.
+1. **Axis 1 (MIT Axiom 1 — DSM)**: Are there `▲` upper-triangle feedback edges or coupled SCCs ("pirate-ship zones")? Note the **Zero-Cycle Minimal Cut Roadmap** and **What-If Highest-Leverage Cycle Cuts**, plus fine-grained `symbol-tangle` SCC cycles.
 2. **Axis 2 (Harvard/MIT Economy)**: What is **Propagation Cost (%)** and **Core Ratio (%)**?
 3. **Axis 3 (Robert C. Martin SDP & Main Sequence)**: Are stable widely-used modules (`low I`) inverted to depend on unstable modules (`high I`)? Any complex concrete Zone-of-Pain foundations?
-4. **Axis 4 (Parnas / Ousterhout / Connascence & Structural Pain)**: Which modules top the **Structural Pain Score** (Complexity × Blast Radius)? Any shallow modules, God modules, mutable globals, cross-module private/wildcard imports, or `>=6` positional parameter functions (CoP)? If `deslop-please` findings are bridged, include its `field-leak` / `time-in-test` items.
+4. **Axis 4 (Parnas / Ousterhout / Connascence & Structural Pain)**: Which modules top the **Structural Pain Score** (Complexity × Blast Radius)? Any shallow modules, `pass-through-wrapper` facades, cross-module `field-leak` state mutations (including through factory/getter return types and custom in-repo mutating methods), God modules, mutable globals, private/wildcard imports, or `>=6` positional parameter functions (CoP)? If `deslop-please` findings are bridged, include its micro-structure items.
 
 ---
 

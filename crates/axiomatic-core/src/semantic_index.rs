@@ -9,6 +9,8 @@ use crate::semantic_types::SymbolDef;
 /// Resolved import edge map per file: `file_idx -> (raw_target -> target file indices)`.
 pub type ResolvedImportMap = Vec<HashMap<String, Vec<usize>>>;
 
+type UniqueStatefulMap = HashMap<&'static str, HashMap<String, Option<(usize, usize)>>>;
+
 /// Precomputed cross-file symbol, re-export, and Go-package lookup index.
 pub struct SemanticIndex {
     pub file_idx_by_rel: HashMap<String, usize>,
@@ -17,7 +19,7 @@ pub struct SemanticIndex {
     pub bindings_by_local: Vec<HashMap<String, Vec<usize>>>,
     pub go_pkg_syms: HashMap<(String, String), HashMap<String, usize>>,
     pub go_pkg_members: HashMap<(String, String), HashMap<String, usize>>,
-    pub unique_stateful_type: HashMap<(String, String), Option<(usize, usize)>>,
+    pub unique_stateful_type: UniqueStatefulMap,
     pub resolved_imports: ResolvedImportMap,
 }
 
@@ -64,6 +66,9 @@ fn promote_go_cross_file_receivers(source_files: &mut [ExtractedFileData]) {
             }
         }
     }
+    if go_receivers.is_empty() {
+        return;
+    }
     for sf in source_files.iter_mut() {
         if let Some(key) = go_pkg_key(sf) {
             if let Some(recv_set) = go_receivers.get(&key) {
@@ -90,40 +95,52 @@ impl SemanticIndex {
 
         let n = source_files.len();
         let mut file_idx_by_rel = HashMap::with_capacity(n);
-        let mut top_sym_by_file = vec![HashMap::new(); n];
-        let mut member_sym_by_file = vec![HashMap::new(); n];
-        let mut bindings_by_local: Vec<HashMap<String, Vec<usize>>> = vec![HashMap::new(); n];
+        let mut top_sym_by_file = Vec::with_capacity(n);
+        let mut member_sym_by_file = Vec::with_capacity(n);
+        let mut bindings_by_local: Vec<HashMap<String, Vec<usize>>> = Vec::with_capacity(n);
         let mut go_pkg_syms: HashMap<(String, String), HashMap<String, usize>> = HashMap::new();
         let mut go_pkg_members: HashMap<(String, String), HashMap<String, usize>> = HashMap::new();
-        let mut unique_stateful_type: HashMap<(String, String), Option<(usize, usize)>> = HashMap::new();
+        let mut unique_stateful_type: UniqueStatefulMap = HashMap::with_capacity(4);
 
         for (fi, sf) in source_files.iter().enumerate() {
             file_idx_by_rel.insert(sf.rel_path.clone(), fi);
             let pkg_k = go_pkg_key(sf);
-            let fam = lang_family(&sf.language).to_string();
-            for (si, sym) in sf.semantics.symbols.iter().enumerate() {
+            let fam = lang_family(&sf.language);
+            let syms = &sf.semantics.symbols;
+            let mut top_map = HashMap::with_capacity(syms.len());
+            let mut mem_map = HashMap::new();
+
+            for (si, sym) in syms.iter().enumerate() {
                 if sym.owner.is_empty() {
-                    top_sym_by_file[fi].entry(sym.name.clone()).or_insert(si);
+                    top_map.entry(sym.name.clone()).or_insert(si);
                     if let Some(ref k) = pkg_k {
                         go_pkg_syms.entry(k.clone()).or_default().entry(sym.name.clone()).or_insert(fi);
                     }
                     if sym.is_stateful && !sym.is_dto && !sym.is_abstract {
                         unique_stateful_type
-                            .entry((fam.clone(), sym.name.clone()))
+                            .entry(fam)
+                            .or_default()
+                            .entry(sym.name.clone())
                             .and_modify(|slot| *slot = None)
                             .or_insert(Some((fi, si)));
                     }
                 } else {
                     let full = format!("{}.{}", sym.owner, sym.name);
-                    member_sym_by_file[fi].entry(full.clone()).or_insert(si);
+                    mem_map.entry(full.clone()).or_insert(si);
                     if let Some(ref k) = pkg_k {
                         go_pkg_members.entry(k.clone()).or_default().entry(full).or_insert(fi);
                     }
                 }
             }
-            for (bi, ib) in sf.semantics.import_bindings.iter().enumerate() {
-                bindings_by_local[fi].entry(ib.local_name.clone()).or_default().push(bi);
+            top_sym_by_file.push(top_map);
+            member_sym_by_file.push(mem_map);
+
+            let ibs = &sf.semantics.import_bindings;
+            let mut bind_map: HashMap<String, Vec<usize>> = HashMap::with_capacity(ibs.len());
+            for (bi, ib) in ibs.iter().enumerate() {
+                bind_map.entry(ib.local_name.clone()).or_default().push(bi);
             }
+            bindings_by_local.push(bind_map);
         }
 
         Self {
@@ -152,10 +169,12 @@ impl SemanticIndex {
         if let Some(&si) = self.top_sym_by_file[file_idx].get(name) {
             return Some((file_idx, si));
         }
-        if let Some(pkg_k) = go_pkg_key(&source_files[file_idx]) {
-            if let Some(&sib_fi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(name)) {
-                if let Some(&si) = self.top_sym_by_file[sib_fi].get(name) {
-                    return Some((sib_fi, si));
+        if !self.go_pkg_syms.is_empty() {
+            if let Some(pkg_k) = go_pkg_key(&source_files[file_idx]) {
+                if let Some(&sib_fi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(name)) {
+                    if let Some(&si) = self.top_sym_by_file[sib_fi].get(name) {
+                        return Some((sib_fi, si));
+                    }
                 }
             }
         }
@@ -218,14 +237,36 @@ impl SemanticIndex {
         if src_fi == tgt_fi {
             return true;
         }
-        let tgt_pkg = go_pkg_key(&source_files[tgt_fi]);
+        let tgt_pkg = if self.go_pkg_syms.is_empty() {
+            None
+        } else {
+            go_pkg_key(&source_files[tgt_fi])
+        };
         if tgt_pkg.is_some() && go_pkg_key(&source_files[src_fi]) == tgt_pkg {
             return true;
         }
-        let mut visited: HashSet<usize> = HashSet::new();
+        // Fast 1-hop check without HashSet allocation
+        for targets in self.resolved_imports[src_fi].values() {
+            for &nxt in targets {
+                if nxt == tgt_fi || (tgt_pkg.is_some() && go_pkg_key(&source_files[nxt]) == tgt_pkg) {
+                    return true;
+                }
+            }
+        }
+        let mut visited: HashSet<usize> = HashSet::with_capacity(16);
         visited.insert(src_fi);
-        let mut frontier: Vec<usize> = vec![src_fi];
-        for _ in 0..8 {
+        let mut frontier: Vec<usize> = Vec::with_capacity(16);
+        for targets in self.resolved_imports[src_fi].values() {
+            for &nxt in targets {
+                if visited.insert(nxt) {
+                    frontier.push(nxt);
+                }
+            }
+        }
+        for _ in 1..8 {
+            if frontier.is_empty() {
+                break;
+            }
             let mut next = Vec::new();
             for cur in frontier {
                 for targets in self.resolved_imports[cur].values() {
@@ -238,9 +279,6 @@ impl SemanticIndex {
                         }
                     }
                 }
-            }
-            if next.is_empty() {
-                break;
             }
             frontier = next;
         }
@@ -274,6 +312,52 @@ impl SemanticIndex {
         (has_explicit, None)
     }
 
+    fn resolve_bare_in_file(
+        &self,
+        source_files: &[ExtractedFileData],
+        src_fi: usize,
+        name: &str,
+    ) -> Option<(usize, usize)> {
+        if let Some(&si) = self.top_sym_by_file[src_fi].get(name) {
+            return Some((src_fi, si));
+        }
+        let (has_explicit, hit) = self.resolve_explicit_bare_binding(source_files, src_fi, name);
+        if hit.is_some() {
+            return hit;
+        }
+        if has_explicit {
+            return None;
+        }
+        for ib in &source_files[src_fi].semantics.import_bindings {
+            if ib.is_wildcard {
+                if let Some(targets) = self.resolved_imports[src_fi].get(&ib.raw_target) {
+                    for &tfi in targets {
+                        if let Some(h) = self.resolve_exported_symbol(source_files, tfi, name, 0) {
+                            return Some(h);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.go_pkg_syms.is_empty() {
+            if let Some(pkg_k) = go_pkg_key(&source_files[src_fi]) {
+                if let Some(&tfi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(name)) {
+                    if let Some(&si) = self.top_sym_by_file[tfi].get(name) {
+                        return Some((tfi, si));
+                    }
+                }
+            }
+        }
+        for targets in self.resolved_imports[src_fi].values() {
+            for &tfi in targets {
+                if let Some(h) = self.resolve_exported_symbol(source_files, tfi, name, 0) {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+
     /// Resolve a type reference (`TaskQueue`, `store.Queue`, `queue::Queue`) visible in `src_fi`.
     pub fn resolve_type_in_file(
         &self,
@@ -294,50 +378,126 @@ impl SemanticIndex {
         if !qual.is_empty() {
             return self.resolve_qualified_type(source_files, src_fi, qual, base_name);
         }
-        if let Some(&si) = self.top_sym_by_file[src_fi].get(base_name) {
-            return Some((src_fi, si));
+        if let Some(hit) = self.resolve_bare_in_file(source_files, src_fi, base_name) {
+            return Some(hit);
         }
-        let (has_explicit, hit) = self.resolve_explicit_bare_binding(source_files, src_fi, base_name);
-        if hit.is_some() {
-            return hit;
-        }
-        // Explicit unresolved binding (e.g. external `from requests import Session` or `import { Cache } from "ext"`):
-        // never fall through to unrelated internal types.
-        if has_explicit {
-            return None;
-        }
-        for ib in &source_files[src_fi].semantics.import_bindings {
-            if ib.is_wildcard {
-                if let Some(targets) = self.resolved_imports[src_fi].get(&ib.raw_target) {
-                    for &tfi in targets {
-                        if let Some(h) = self.resolve_exported_symbol(source_files, tfi, base_name, 0) {
-                            return Some(h);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(pkg_k) = go_pkg_key(&source_files[src_fi]) {
-            if let Some(&tfi) = self.go_pkg_syms.get(&pkg_k).and_then(|m| m.get(base_name)) {
-                if let Some(&si) = self.top_sym_by_file[tfi].get(base_name) {
-                    return Some((tfi, si));
-                }
-            }
-        }
-        for targets in self.resolved_imports[src_fi].values() {
-            for &tfi in targets {
-                if let Some(h) = self.resolve_exported_symbol(source_files, tfi, base_name, 0) {
-                    return Some(h);
-                }
-            }
-        }
-        let key = (lang_family(&source_files[src_fi].language).to_string(), base_name.to_string());
-        if let Some(Some((ofi, osi))) = self.unique_stateful_type.get(&key) {
+        let fam = lang_family(&source_files[src_fi].language);
+        if let Some(Some((ofi, osi))) = self.unique_stateful_type.get(fam).and_then(|m| m.get(base_name)) {
             if self.is_import_reachable(source_files, src_fi, *ofi) {
                 return Some((*ofi, *osi));
             }
         }
         None
+    }
+
+    /// Resolve a member method `owner_name.member` defined on `owner_fi` (or same Go package).
+    pub fn resolve_member_symbol(
+        &self,
+        source_files: &[ExtractedFileData],
+        owner_fi: usize,
+        owner_name: &str,
+        member: &str,
+    ) -> Option<(usize, usize)> {
+        if self.member_sym_by_file[owner_fi].is_empty() && self.go_pkg_members.is_empty() {
+            return None;
+        }
+        let key = format!("{owner_name}.{member}");
+        if let Some(&si) = self.member_sym_by_file[owner_fi].get(&key) {
+            return Some((owner_fi, si));
+        }
+        if !self.go_pkg_members.is_empty() {
+            if let Some(pkg_k) = go_pkg_key(&source_files[owner_fi]) {
+                if let Some(&sib_fi) = self.go_pkg_members.get(&pkg_k).and_then(|m| m.get(&key)) {
+                    if let Some(&si) = self.member_sym_by_file[sib_fi].get(&key) {
+                        return Some((sib_fi, si));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_callee_symbol(
+        &self,
+        source_files: &[ExtractedFileData],
+        src_fi: usize,
+        qual: &str,
+        callee: &str,
+    ) -> Option<(usize, usize)> {
+        if qual.is_empty() {
+            return self.resolve_bare_in_file(source_files, src_fi, callee);
+        }
+        if let Some((tfi, tsi)) = self.resolve_type_in_file(source_files, src_fi, qual) {
+            let tname = &source_files[tfi].semantics.symbols[tsi].name;
+            if let Some(mhit) = self.resolve_member_symbol(source_files, tfi, tname, callee) {
+                return Some(mhit);
+            }
+        }
+        if let Some(hit) = self.resolve_qualified_type(source_files, src_fi, qual, callee) {
+            return Some(hit);
+        }
+        if source_files[src_fi].language == "rust" {
+            let suffix = format!("::{qual}");
+            for (raw_t, targets) in &self.resolved_imports[src_fi] {
+                if raw_t == qual || raw_t.ends_with(&suffix) || raw_t.starts_with(qual) {
+                    for &tfi in targets {
+                        if let Some(hit) = self.resolve_exported_symbol(source_files, tfi, callee, 0) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a call-assigned local's receiver type in one hop (`q = get_queue()`, `svc.getQueue()`, `Service::new()>fetch`).
+    pub fn resolve_call_return_type(
+        &self,
+        source_files: &[ExtractedFileData],
+        src_fi: usize,
+        call_expr: &str,
+    ) -> Option<(usize, usize)> {
+        let expr = call_expr.strip_prefix(crate::ast_helpers::CALL_TYPE_PREFIX).unwrap_or(call_expr);
+        if expr.is_empty() {
+            return None;
+        }
+        if let Some((recv, method)) = expr.split_once('>') {
+            let (rfi, rsi) = self
+                .resolve_type_in_file(source_files, src_fi, recv)
+                .filter(|&(fi, si)| {
+                    !matches!(source_files[fi].semantics.symbols[si].kind.as_str(), "fn" | "method")
+                })
+                .or_else(|| self.resolve_call_return_type(source_files, src_fi, recv))?;
+            let rname = &source_files[rfi].semantics.symbols[rsi].name;
+            let (mfi, msi) = self.resolve_member_symbol(source_files, rfi, rname, method)?;
+            let ret = &source_files[mfi].semantics.symbols[msi].return_type;
+            return (!ret.is_empty())
+                .then(|| self.resolve_type_in_file(source_files, mfi, ret))
+                .flatten();
+        }
+        let (qual, callee) = expr
+            .rsplit_once("::")
+            .or_else(|| expr.rsplit_once('.'))
+            .unwrap_or(("", expr));
+        if let Some((cfi, csi)) = self.resolve_callee_symbol(source_files, src_fi, qual, callee) {
+            let ret = &source_files[cfi].semantics.symbols[csi].return_type;
+            if let Some(hit) = (!ret.is_empty())
+                .then(|| self.resolve_type_in_file(source_files, cfi, ret))
+                .flatten()
+            {
+                return Some(hit);
+            }
+        }
+        if !qual.is_empty() && matches!(callee, "new" | "default" | "with_capacity" | "from") {
+            return self.resolve_type_in_file(source_files, src_fi, qual);
+        }
+        let stem = (source_files[src_fi].language == "go")
+            .then(|| callee.strip_prefix("New"))
+            .flatten()
+            .filter(|s| s.starts_with(|c: char| c.is_uppercase()))?;
+        let cand = if qual.is_empty() { stem.to_string() } else { format!("{qual}.{stem}") };
+        self.resolve_type_in_file(source_files, src_fi, &cand)
     }
 }
 
@@ -346,6 +506,9 @@ pub fn collect_go_same_package_edges(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
 ) -> Vec<(usize, usize, DependencyEvidence, String)> {
+    if index.go_pkg_syms.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut seen: HashSet<(usize, usize, usize, String)> = HashSet::new();
 

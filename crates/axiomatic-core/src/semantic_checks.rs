@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::ast_helpers::{is_mutating_method, is_readonly_method, CALL_TYPE_PREFIX};
 use crate::dsm_types::{DependencyEdge, DependencyEvidence};
 use crate::extract_types::{CodeSmellData, ExtractedFileData, RawImportData};
 use crate::rounding::{round_py, tree_distance};
@@ -31,13 +32,73 @@ fn access_verb(kind: &str) -> &'static str {
     }
 }
 
+/// Resolve field chain `parts[..len-1]` through declared `field_types` to check if the terminal
+/// `method` on an in-repo type has AST-determined `mutates_self = Some(flag)`.
+fn resolve_field_call_mutation(
+    source_files: &[ExtractedFileData],
+    index: &SemanticIndex,
+    owner: (usize, usize),
+    parts: &[&str],
+) -> Option<bool> {
+    if parts.len() < 2 {
+        return None;
+    }
+    let method = parts[parts.len() - 1];
+    let (mut cur_fi, mut cur_si) = owner;
+    for &field in &parts[..parts.len() - 1] {
+        let cur_sym = &source_files[cur_fi].semantics.symbols[cur_si];
+        let fty = cur_sym
+            .field_types
+            .iter()
+            .find(|(k, _)| k == field)
+            .map(|(_, v)| v.as_str())?;
+        let (next_fi, next_si) = index.resolve_type_in_file(source_files, cur_fi, fty)?;
+        cur_fi = next_fi;
+        cur_si = next_si;
+    }
+    let target_name = &source_files[cur_fi].semantics.symbols[cur_si].name;
+    let (mfi, msi) = index.resolve_member_symbol(source_files, cur_fi, target_name, method)?;
+    source_files[mfi].semantics.symbols[msi].mutates_self
+}
+
+fn classify_field_call_verb(
+    source_files: &[ExtractedFileData],
+    index: &SemanticIndex,
+    owner: (usize, usize),
+    src_lang: &str,
+    chain: &str,
+) -> Option<&'static str> {
+    let parts: Vec<&str> = chain.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    if let Some(mutates) = resolve_field_call_mutation(source_files, index, owner, &parts) {
+        return if mutates { Some("mutating call on") } else { None };
+    }
+    let method = parts[parts.len() - 1];
+    if is_mutating_method(src_lang, method) {
+        Some("mutating call on")
+    } else if parts.len() >= 3 && !is_readonly_method(method) {
+        Some("interior reach-in on")
+    } else {
+        None
+    }
+}
+
 fn check_single_field_access(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
     src_fi: usize,
     site: &FieldAccessSite,
 ) -> Option<(usize, String, CodeSmellData)> {
-    let (owner_fi, sym_idx) = index.resolve_type_in_file(source_files, src_fi, &site.receiver_type)?;
+    if site.access_kind == "self_field_call" {
+        return None;
+    }
+    let (owner_fi, sym_idx) = if let Some(call_expr) = site.receiver_type.strip_prefix(CALL_TYPE_PREFIX) {
+        index.resolve_call_return_type(source_files, src_fi, call_expr)?
+    } else {
+        index.resolve_type_in_file(source_files, src_fi, &site.receiver_type)?
+    };
     let src_sf = &source_files[src_fi];
     let owner_sf = &source_files[owner_fi];
     if owner_fi == src_fi || owner_sf.module_id == src_sf.module_id {
@@ -47,14 +108,20 @@ fn check_single_field_access(
     if !sym.is_stateful || sym.is_dto || sym.is_abstract {
         return None;
     }
-    let method_key = format!("{}.{}", sym.name, site.field);
-    if index.member_sym_by_file[owner_fi].contains_key(&method_key) {
+    if index
+        .resolve_member_symbol(source_files, owner_fi, &sym.name, &site.field)
+        .is_some()
+    {
         return None;
     }
     if !sym.fields.is_empty() && !sym.fields.contains(&site.field) && !site.field.starts_with('_') {
         return None;
     }
-    let verb = access_verb(&site.access_kind);
+    let verb = if site.access_kind == "field_call" {
+        classify_field_call_verb(source_files, index, (owner_fi, sym_idx), &src_sf.language, &site.chain)?
+    } else {
+        access_verb(&site.access_kind)
+    };
     let smell = CodeSmellData {
         kind: "field-leak".to_string(),
         file: src_sf.rel_path.clone(),
@@ -69,28 +136,114 @@ fn check_single_field_access(
     Some((owner_fi, owner_sf.module_id.clone(), smell))
 }
 
+/// Propagate `mutates_self = Some(true)` across receiver-field calls (`self.<f>.<m>()`) in a bounded fixpoint.
+fn propagate_self_field_mutations(source_files: &mut [ExtractedFileData], index: &SemanticIndex) {
+    let mut sites: Vec<(usize, usize, usize, usize, String)> = Vec::new();
+    for (fi, sf) in source_files.iter().enumerate() {
+        if !sf.semantics.has_ast_semantics || sf.semantics.field_accesses.is_empty() {
+            continue;
+        }
+        for site in &sf.semantics.field_accesses {
+            if site.access_kind != "self_field_call" || site.caller_owner.is_empty() {
+                continue;
+            }
+            let Some((_, meth_name)) = site.caller_symbol.rsplit_once('.') else { continue };
+            let Some((owner_fi, owner_si)) =
+                index.resolve_type_in_file(source_files, fi, &site.caller_owner)
+            else {
+                continue;
+            };
+            let Some((mfi, msi)) =
+                index.resolve_member_symbol(source_files, owner_fi, &site.caller_owner, meth_name)
+            else {
+                continue;
+            };
+            if source_files[mfi].semantics.symbols[msi].mutates_self != Some(true) {
+                sites.push((mfi, msi, owner_fi, owner_si, site.chain.clone()));
+            }
+        }
+    }
+    if sites.is_empty() {
+        return;
+    }
+    for _ in 0..6 {
+        let mut updates: Vec<(usize, usize)> = Vec::new();
+        for &(mfi, msi, owner_fi, owner_si, ref chain) in &sites {
+            if source_files[mfi].semantics.symbols[msi].mutates_self == Some(true) {
+                continue;
+            }
+            let parts: Vec<&str> = chain.split('.').collect();
+            if resolve_field_call_mutation(source_files, index, (owner_fi, owner_si), &parts)
+                == Some(true)
+            {
+                updates.push((mfi, msi));
+            }
+        }
+        if updates.is_empty() {
+            break;
+        }
+        for (mfi, msi) in updates {
+            source_files[mfi].semantics.symbols[msi].mutates_self = Some(true);
+        }
+    }
+}
+
+/// Return true if a method's `delegate_target` encapsulates a call onto a typed owned field
+/// whose target method resolves in-repo (`self.<field>.<method>()`).
+fn is_owned_field_encapsulation(
+    source_files: &[ExtractedFileData],
+    index: &SemanticIndex,
+    fi: usize,
+    owner_name: &str,
+    delegate_target: &str,
+) -> bool {
+    if owner_name.is_empty() || delegate_target.is_empty() {
+        return false;
+    }
+    let rest = delegate_target
+        .strip_prefix("self.")
+        .or_else(|| delegate_target.strip_prefix("this."))
+        .or_else(|| {
+            if source_files[fi].language == "go" && delegate_target.split('.').count() >= 3 {
+                delegate_target.split_once('.').map(|(_, tail)| tail)
+            } else {
+                None
+            }
+        });
+    let Some(chain) = rest else { return false };
+    let parts: Vec<&str> = chain.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let Some((owner_fi, owner_si)) = index.resolve_type_in_file(source_files, fi, owner_name) else {
+        return false;
+    };
+    resolve_field_call_mutation(source_files, index, (owner_fi, owner_si), &parts).is_some()
+}
+
 /// Detect cross-module `field-leak` smells and confirm `pass-through-wrapper` smells across all files.
 pub fn run_field_leak_and_wrapper_checks(
     source_files: &mut [ExtractedFileData],
     index: &SemanticIndex,
     report: &mut SemanticReport,
 ) {
+    propagate_self_field_mutations(source_files, index);
+
     let mut new_smells: Vec<(usize, CodeSmellData)> = Vec::new();
     let mut seen_leaks: HashSet<(usize, usize, String)> = HashSet::new();
 
-    for src_fi in 0..source_files.len() {
-        if !source_files[src_fi].semantics.has_ast_semantics {
+    for (src_fi, sf) in source_files.iter().enumerate() {
+        if !sf.semantics.has_ast_semantics || sf.semantics.field_accesses.is_empty() {
             continue;
         }
-        let accesses = source_files[src_fi].semantics.field_accesses.clone();
-        for site in &accesses {
+        for site in &sf.semantics.field_accesses {
             if let Some((_, owner_mod, smell)) =
                 check_single_field_access(source_files, index, src_fi, site)
             {
                 if seen_leaks.insert((src_fi, site.line, smell.symbol.clone())) {
                     report
                         .field_leak_edges
-                        .insert((source_files[src_fi].module_id.clone(), owner_mod));
+                        .insert((sf.module_id.clone(), owner_mod));
                     new_smells.push((src_fi, smell));
                 }
             }
@@ -98,12 +251,12 @@ pub fn run_field_leak_and_wrapper_checks(
     }
 
     let mut clear_pt: Vec<(usize, usize)> = Vec::new();
-    for fi in 0..source_files.len() {
-        if !source_files[fi].semantics.has_ast_semantics {
+    for (fi, sf) in source_files.iter().enumerate() {
+        if !sf.semantics.has_ast_semantics {
             continue;
         }
-        let rel = &source_files[fi].rel_path;
-        for (si, sym) in source_files[fi].semantics.symbols.iter().enumerate() {
+        let rel = &sf.rel_path;
+        for (si, sym) in sf.semantics.symbols.iter().enumerate() {
             if !sym.is_public || !sym.is_pass_through {
                 continue;
             }
@@ -118,7 +271,9 @@ pub fn run_field_leak_and_wrapper_checks(
                         "class" | "struct" | "enum"
                     )
                 });
-            if is_ctor_call {
+            if is_ctor_call
+                || is_owned_field_encapsulation(source_files, index, fi, &sym.owner, target)
+            {
                 clear_pt.push((fi, si));
                 continue;
             }
@@ -143,15 +298,20 @@ pub fn run_field_leak_and_wrapper_checks(
         }
     }
 
+    let mut cleared_files: HashSet<usize> = HashSet::new();
     for (fi, si) in clear_pt {
         source_files[fi].semantics.symbols[si].is_pass_through = false;
         source_files[fi].semantics.symbols[si].delegate_target.clear();
+        cleared_files.insert(fi);
+    }
+    for fi in cleared_files {
+        crate::ast_helpers::finalize_file_semantics(&mut source_files[fi].semantics);
     }
     for (fi, smell) in new_smells {
         source_files[fi].smells.push(smell);
     }
 
-    let mut mod_all_ast: HashMap<String, bool> = HashMap::new();
+    let mut mod_all_ast: HashMap<&str, bool> = HashMap::with_capacity(source_files.len());
     for sf in source_files.iter_mut() {
         let pt_cnt = sf
             .semantics
@@ -164,13 +324,13 @@ pub fn run_field_leak_and_wrapper_checks(
             *report.module_pass_throughs.entry(sf.module_id.clone()).or_insert(0) += pt_cnt;
         }
         mod_all_ast
-            .entry(sf.module_id.clone())
+            .entry(sf.module_id.as_str())
             .and_modify(|v| *v &= sf.semantics.has_ast_semantics)
             .or_insert(sf.semantics.has_ast_semantics);
     }
     for (m, covered) in mod_all_ast {
         if covered {
-            report.covered_modules.insert(m);
+            report.covered_modules.insert(m.to_string());
         }
     }
 }
@@ -216,19 +376,12 @@ fn is_import_site_contract_only(
     if !tgt_sf.semantics.has_ast_semantics {
         return tgt_sf.abstract_symbols > 0 && tgt_sf.concrete_symbols == 0;
     }
-    let bindings: Vec<_> = source_files[src_fi]
-        .semantics
-        .import_bindings
-        .iter()
-        .filter(|ib| ib.line == imp.line && ib.raw_target == imp.raw_target)
-        .collect();
-    if bindings.is_empty() {
-        return tgt_sf.semantics.is_schema_file;
-    }
-    if bindings.iter().all(|ib| ib.is_type_only) {
-        return true;
-    }
-    for ib in bindings {
+    let mut matched_any = false;
+    for ib in &source_files[src_fi].semantics.import_bindings {
+        if ib.line != imp.line || ib.raw_target != imp.raw_target {
+            continue;
+        }
+        matched_any = true;
         if ib.is_type_only {
             continue;
         }
@@ -257,11 +410,15 @@ fn is_import_site_contract_only(
             return false;
         }
     }
+    if !matched_any {
+        return tgt_sf.semantics.is_schema_file;
+    }
     true
 }
 
-struct SemEdgeAccum {
-    sites: HashMap<(String, usize, String, String), String>,
+struct SemEdgeAccum<'a> {
+    sites: HashMap<(&'a str, usize, &'a str, &'a str), &'a str>,
+    owned_sites: Vec<DependencyEvidence>,
     intrusive: bool,
     contract_only: bool,
 }
@@ -273,7 +430,7 @@ pub fn build_semantic_module_edges(
     go_same_pkg: Vec<(usize, usize, DependencyEvidence, String)>,
     report: &SemanticReport,
 ) -> Vec<DependencyEdge> {
-    let mut pairs: BTreeMap<(String, String), SemEdgeAccum> = BTreeMap::new();
+    let mut pairs: BTreeMap<(&str, &str), SemEdgeAccum<'_>> = BTreeMap::new();
 
     for (src_fi, sf) in source_files.iter().enumerate() {
         for imp in &sf.imports {
@@ -289,15 +446,16 @@ pub fn build_semantic_module_edges(
                 let contract =
                     !intr && is_import_site_contract_only(source_files, index, src_fi, tgt_fi, imp);
                 let acc = pairs
-                    .entry((sf.module_id.clone(), tgt_sf.module_id.clone()))
+                    .entry((sf.module_id.as_str(), tgt_sf.module_id.as_str()))
                     .or_insert_with(|| SemEdgeAccum {
                         sites: HashMap::with_capacity(1),
+                        owned_sites: Vec::new(),
                         intrusive: false,
                         contract_only: true,
                     });
                 acc.sites.insert(
-                    (sf.rel_path.clone(), imp.line, tgt_sf.rel_path.clone(), imp.raw_target.clone()),
-                    imp.kind.clone(),
+                    (sf.rel_path.as_str(), imp.line, tgt_sf.rel_path.as_str(), imp.raw_target.as_str()),
+                    imp.kind.as_str(),
                 );
                 acc.intrusive |= intr;
                 acc.contract_only &= contract;
@@ -306,35 +464,49 @@ pub fn build_semantic_module_edges(
     }
 
     for (src_fi, tgt_fi, ev, sym_name) in go_same_pkg {
-        let src_mod = source_files[src_fi].module_id.clone();
-        let tgt_mod = source_files[tgt_fi].module_id.clone();
+        let src_mod = source_files[src_fi].module_id.as_str();
+        let tgt_mod = source_files[tgt_fi].module_id.as_str();
         let is_contract = index.top_sym_by_file[tgt_fi]
             .get(&sym_name)
             .is_some_and(|&si| is_contract_symbol(&source_files[tgt_fi].semantics.symbols[si]));
         let acc = pairs.entry((src_mod, tgt_mod)).or_insert_with(|| SemEdgeAccum {
             sites: HashMap::with_capacity(1),
+            owned_sites: Vec::new(),
             intrusive: false,
             contract_only: true,
         });
-        acc.sites
-            .entry((ev.source_file, ev.line, ev.target_file, ev.raw_import))
-            .or_insert(ev.kind);
+        let dup = acc.sites.contains_key(&(
+            ev.source_file.as_str(),
+            ev.line,
+            ev.target_file.as_str(),
+            ev.raw_import.as_str(),
+        )) || acc.owned_sites.iter().any(|o| {
+            o.source_file == ev.source_file
+                && o.line == ev.line
+                && o.target_file == ev.target_file
+                && o.raw_import == ev.raw_import
+        });
+        if !dup {
+            acc.owned_sites.push(ev);
+        }
         acc.contract_only &= is_contract;
     }
 
+    let has_any_leaks = !report.field_leak_edges.is_empty();
     let mut edges = Vec::with_capacity(pairs.len());
     for ((src, dst), acc) in pairs {
-        let mut evidences: Vec<DependencyEvidence> = acc
-            .sites
-            .into_iter()
-            .map(|((source_file, line, target_file, raw_import), kind)| DependencyEvidence {
-                source_file,
-                target_file,
+        let mut evidences: Vec<DependencyEvidence> =
+            Vec::with_capacity(acc.sites.len() + acc.owned_sites.len());
+        for ((source_file, line, target_file, raw_import), kind) in acc.sites {
+            evidences.push(DependencyEvidence {
+                source_file: source_file.to_string(),
+                target_file: target_file.to_string(),
                 line,
-                raw_import,
-                kind,
-            })
-            .collect();
+                raw_import: raw_import.to_string(),
+                kind: kind.to_string(),
+            });
+        }
+        evidences.extend(acc.owned_sites);
         if evidences.len() > 1 {
             evidences.sort_by(|a, b| {
                 a.source_file
@@ -344,7 +516,8 @@ pub fn build_semantic_module_edges(
                     .then_with(|| a.raw_import.cmp(&b.raw_import))
             });
         }
-        let has_leak = report.field_leak_edges.contains(&(src.clone(), dst.clone()));
+        let has_leak =
+            has_any_leaks && report.field_leak_edges.contains(&(src.to_string(), dst.to_string()));
         let strength = if acc.intrusive || has_leak {
             "intrusive"
         } else if acc.contract_only {
@@ -353,10 +526,10 @@ pub fn build_semantic_module_edges(
             "model"
         };
         let weight = evidences.len();
-        let distance = tree_distance(&src, &dst);
+        let distance = tree_distance(src, dst);
         edges.push(DependencyEdge {
-            source: src,
-            target: dst,
+            source: src.to_string(),
+            target: dst.to_string(),
             weight,
             evidences,
             is_upper_triangle: false,

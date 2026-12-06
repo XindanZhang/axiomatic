@@ -1,4 +1,4 @@
-//! Streamed JSON writer for ScanResult (zero NxN RAM expansion) and compact HTML payload encoder.
+//! Streamed JSON writer for ScanResult (zero NxN RAM expansion) and FR x DP skeleton builder.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -9,7 +9,6 @@ use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
 use crate::dsm_types::ModuleMetrics;
-use crate::frdp_types::AxiomaticVerdict;
 use crate::scan_types::{LazyMatrices, ScanResult};
 
 fn byte_to_csv_table() -> &'static [&'static str; 256] {
@@ -191,47 +190,7 @@ pub fn write_scan_json<W: Write>(
     w.write_all(b"}\n")
 }
 
-/// Serialize slimmed `(scan, verdict)` payload to XSS-safe compact JSON for HTML embedding.
-pub fn encode_html_payload_json(
-    result: &ScanResult,
-    verdict: Option<&AxiomaticVerdict>,
-) -> Result<String, String> {
-    let mut modules_map = serde_json::Map::with_capacity(result.ordered_modules.len());
-    for m in &result.ordered_modules {
-        if let Some(mm) = result.modules.get(m) {
-            modules_map.insert(
-                m.clone(),
-                serde_json::to_value(mm).map_err(|e| e.to_string())?,
-            );
-        }
-    }
-    let scan_val = json!({
-        "repo_root": result.repo_root,
-        "timestamp": result.timestamp,
-        "summary": result.summary,
-        "ordered_modules": result.ordered_modules,
-        "modules": modules_map,
-        "edges": result.edges,
-        "coupled_blocks": result.coupled_blocks,
-        "smells": result.smells,
-        "what_if_cuts": result.what_if_cuts,
-        "actions": result.actions,
-        "zero_cycle_plan": result.zero_cycle_plan,
-        "external_findings": result.external_findings,
-        "suppressed_action_ids": result.suppressed_action_ids,
-    });
-    let payload = json!({
-        "scan": scan_val,
-        "verdict": verdict,
-    });
-    let compact = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    Ok(compact
-        .replace('<', "\\u003c")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029"))
-}
-
-/// Generate a pre-populated FR x DP JSON template grounded in discovered DPs (`pipeline.generate_fr_dp_skeleton`).
+/// Generate a pre-populated FR x DP JSON template grounded in discovered DPs.
 pub fn generate_fr_dp_skeleton(result: &ScanResult) -> Value {
     let mut dps = Vec::with_capacity(result.ordered_modules.len());
     let mut frs = Vec::with_capacity(result.ordered_modules.len());
