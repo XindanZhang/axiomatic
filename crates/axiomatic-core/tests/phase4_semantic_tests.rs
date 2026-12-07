@@ -1131,3 +1131,43 @@ fn phase7_rust_deref_self_or_pattern_and_go_func_type_parity() {
     assert_eq!(res.modules["pkg/dispatch"].max_function_complexity, 6);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn foreign_type_newtype_adapters_are_not_pass_through_but_module_forwarders_are() {
+    let root = make_temp_dir("pt-foreign-adapter");
+    write_file(
+        &root,
+        "src/fs.rs",
+        concat!(
+            "pub struct DirEntry {\n",
+            "    std: std::fs::DirEntry,\n",
+            "}\n",
+            "impl DirEntry {\n",
+            "    pub fn path(&self) -> std::path::PathBuf { self.std.path() }\n",
+            "    pub fn file_name(&self) -> std::ffi::OsString { self.std.file_name() }\n",
+            "}\n",
+        ),
+    );
+    write_file(&root, "src/engine.rs", "pub fn run(x: u32) -> u32 { if x > 1 { x * 2 } else { x } }\n");
+    write_file(
+        &root,
+        "src/api.rs",
+        concat!(
+            "use crate::engine;\n",
+            "pub fn run(x: u32) -> u32 { engine::run(x) }\n",
+        ),
+    );
+    let res = run_full_scan(&root, &default_file_cfg()).expect("scan succeeds");
+    let pts: Vec<&str> = res
+        .smells
+        .iter()
+        .filter(|s| s.kind == "pass-through-wrapper")
+        .map(|s| s.symbol.as_str())
+        .collect();
+    assert!(
+        !pts.iter().any(|s| s.starts_with("DirEntry.")),
+        "newtype over std type hides the dependency (adapter), not a pass-through: {pts:?}"
+    );
+    assert!(pts.contains(&"run"), "module-level forwarder must still be flagged: {pts:?}");
+    let _ = fs::remove_dir_all(&root);
+}
