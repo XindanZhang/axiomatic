@@ -26,7 +26,7 @@ use crate::scan_types::{
 };
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"AXMS";
-const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
 const HEADER_LEN: usize = 4 + 4 + 32 + 4 + 4 + 4;
 const DSM_PREVIEW_CAP: usize = 28;
 const PAIN_TOP_CAP: usize = 8;

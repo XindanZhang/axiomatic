@@ -8,7 +8,7 @@ use crate::ast_helpers::{is_mutating_method, is_readonly_method, CALL_TYPE_PREFI
 use crate::dsm_types::{DependencyEdge, DependencyEvidence};
 use crate::extract_types::{CodeSmellData, ExtractedFileData, RawImportData};
 use crate::rounding::{round_py, tree_distance};
-use crate::semantic_index::{is_contract_symbol, SemanticIndex};
+use crate::semantic_index::{is_contract_symbol, ImportTargets, SemanticIndex};
 use crate::semantic_types::{FieldAccessSite, SemanticReport};
 
 fn is_dunder(name: &str) -> bool {
@@ -429,16 +429,16 @@ struct SemEdgeAccum<'a> {
 pub fn build_semantic_module_edges(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
+    import_targets: &ImportTargets,
     go_same_pkg: Vec<(usize, usize, DependencyEvidence, String)>,
     report: &SemanticReport,
 ) -> Vec<DependencyEdge> {
     let mut pairs: BTreeMap<(&str, &str), SemEdgeAccum<'_>> = BTreeMap::new();
 
     for (src_fi, sf) in source_files.iter().enumerate() {
-        for imp in &sf.imports {
-            let Some(targets) = index.resolved_imports[src_fi].get(&imp.raw_target) else {
-                continue;
-            };
+        // Per-site targets: one `from pkg import a` line is evidence for `a` only, never for sibling
+        // submodules imported on other lines from the same `pkg`.
+        for (imp, targets) in sf.imports.iter().zip(&import_targets[src_fi]) {
             let intr = is_intrusive_raw_import(imp);
             for &tgt_fi in targets {
                 let tgt_sf = &source_files[tgt_fi];

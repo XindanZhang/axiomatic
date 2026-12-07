@@ -277,3 +277,36 @@ fn non_utf8_bytes_extract_and_scan_cleanly() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn python_from_package_import_counts_each_site_for_its_own_submodule_only() {
+    let dir = temp_dir("from-pkg-sites");
+    write_f(&dir, "pkg/__init__.py", "");
+    for m in ["a", "b", "c"] {
+        write_f(&dir, &format!("pkg/{m}.py"), "X = 1\n");
+    }
+    write_f(&dir, "main.py", "from pkg import a\nfrom pkg import b\nfrom pkg import c, a\n");
+
+    let res = run_full_scan(&dir, &scan_cfg("file", false, false)).expect("scan");
+    let mut sites: Vec<(String, Vec<usize>)> = res
+        .edges
+        .iter()
+        .filter(|e| e.source == "main")
+        .map(|e| (e.target.clone(), e.evidences.iter().map(|ev| ev.line).collect()))
+        .collect();
+    sites.sort();
+    // Each line is evidence only for the submodules it names (line 3 names both `c` and `a`).
+    assert_eq!(
+        sites,
+        vec![
+            ("pkg/a".to_string(), vec![1, 3]),
+            ("pkg/b".to_string(), vec![2]),
+            ("pkg/c".to_string(), vec![3]),
+        ]
+    );
+    for e in res.edges.iter().filter(|e| e.source == "main") {
+        assert_eq!(e.weight, e.evidences.len());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
