@@ -605,6 +605,29 @@ pub fn parse_struct_lit_path(toks: &[RsTok], src: &str, i: usize, start: usize, 
     (!t.is_empty()).then_some((t, ps))
 }
 
+/// Body of an item/statement-position brace macro `path::name! { ... }` (not `macro_rules!`).
+///
+/// Returns `(body_start, body_end, after)`: the token range inside the braces and the index past `}`.
+/// Such macros (`cfg_rt! { ... }`, `cfg_if! { ... }`, `thread_local! { ... }`) wrap ordinary items.
+pub fn item_brace_macro_body(toks: &[RsTok], src: &str, i: usize, end: usize) -> Option<(usize, usize, usize)> {
+    if i >= end || toks[i].kind != TokKind::Ident {
+        return None;
+    }
+    let mut j = i;
+    while j + 2 < end && toks[j + 1].kind == TokKind::ColonColon && toks[j + 2].kind == TokKind::Ident {
+        j += 2;
+    }
+    if toks[j].text(src) == "macro_rules" || j + 2 >= end || toks[j + 1].kind != TokKind::Bang {
+        return None;
+    }
+    let open = j + 2;
+    if toks[open].kind != TokKind::LBrace {
+        return None;
+    }
+    let close = toks[open].close as usize;
+    (close < end && close > open).then_some((open + 1, close, close + 1))
+}
+
 /// Check if `toks[i]` starts a Rust macro invocation `name!(...)` (excluding keywords like `if!(...)`).
 pub fn skip_macro_invocation(toks: &[RsTok], src: &str, i: usize, end: usize) -> Option<usize> {
     let w = toks[i].text(src);

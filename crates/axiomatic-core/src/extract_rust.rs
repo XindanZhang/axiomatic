@@ -5,7 +5,7 @@ use rustc_hash::FxHashSet as HashSet;
 use crate::ast_helpers::{finalize_file_semantics, unwrap_type_name_with_self, RefDeduper, TypeEnv};
 use crate::extract_rust_decls::{
     collect_type_ident_spans, count_match_arms, extract_let_binding, find_closure_pipe_end,
-    find_match_brace, find_stmt_end, find_use_end, is_expr_value_before, locate_closure_body,
+    find_match_brace, find_stmt_end, find_use_end, is_expr_value_before, item_brace_macro_body, locate_closure_body,
     parse_call_target, parse_const_static_hdr, parse_fn_sig, parse_impl_hdr, parse_mod_hdr,
     parse_struct_hdr, parse_struct_lit_path, parse_trait_hdr, skip_item_qualifiers,
     skip_macro_invocation, split_match_arms, ParsedCallTarget,
@@ -135,6 +135,13 @@ impl<'a> RustExtractor<'a> {
             let (is_pub, kw_i) = parse_visibility(&self.toks, self.src, i, end);
             if !self.include_tests && flags.cfg_test {
                 i = skip_item(&self.toks, kw_i, end);
+                continue;
+            }
+            if let Some((body_s, body_e, after)) = item_brace_macro_body(&self.toks, self.src, item_start, end) {
+                // Walk wrapped items in place: imports, fns and types inside `cfg_*! { ... }` are real code.
+                let inner_env = RsWalkEnv { depth: env.depth + 1, ..*env };
+                self.walk_block(body_s, body_e, &inner_env);
+                i = if after < end && self.toks[after].kind == TokKind::Semi { after + 1 } else { after };
                 continue;
             }
             if let Some((next_i, sub_opt)) = self.parse_item_hdr((item_start, kw_i, end), is_pub, &flags, env) {

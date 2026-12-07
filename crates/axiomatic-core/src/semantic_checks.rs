@@ -8,7 +8,7 @@ use crate::ast_helpers::{is_mutating_method, is_readonly_method, CALL_TYPE_PREFI
 use crate::dsm_types::{DependencyEdge, DependencyEvidence};
 use crate::extract_types::{CodeSmellData, ExtractedFileData, RawImportData};
 use crate::rounding::{round_py, tree_distance};
-use crate::semantic_index::{is_contract_symbol, SemanticIndex};
+use crate::semantic_index::{is_contract_symbol, ImportTargets, SemanticIndex};
 use crate::semantic_types::{FieldAccessSite, SemanticReport};
 
 fn is_dunder(name: &str) -> bool {
@@ -192,6 +192,22 @@ fn propagate_self_field_mutations(source_files: &mut [ExtractedFileData], index:
 
 /// Return true if a method's `delegate_target` encapsulates a call onto a typed owned field
 /// whose target method resolves in-repo (`self.<field>.<method>()`).
+/// Field chain of a receiver-field delegate (`self.f.m` / `this.f.m` / Go `recv.f.m`) -> `["f", "m"]`.
+fn owned_field_chain<'t>(source_files: &[ExtractedFileData], fi: usize, delegate_target: &'t str) -> Option<Vec<&'t str>> {
+    let chain = delegate_target
+        .strip_prefix("self.")
+        .or_else(|| delegate_target.strip_prefix("this."))
+        .or_else(|| {
+            if source_files[fi].language == "go" && delegate_target.split('.').count() >= 3 {
+                delegate_target.split_once('.').map(|(_, tail)| tail)
+            } else {
+                None
+            }
+        })?;
+    let parts: Vec<&str> = chain.split('.').collect();
+    (parts.len() >= 2).then_some(parts)
+}
+
 fn is_owned_field_encapsulation(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
@@ -202,25 +218,41 @@ fn is_owned_field_encapsulation(
     if owner_name.is_empty() || delegate_target.is_empty() {
         return false;
     }
-    let rest = delegate_target
-        .strip_prefix("self.")
-        .or_else(|| delegate_target.strip_prefix("this."))
-        .or_else(|| {
-            if source_files[fi].language == "go" && delegate_target.split('.').count() >= 3 {
-                delegate_target.split_once('.').map(|(_, tail)| tail)
-            } else {
-                None
-            }
-        });
-    let Some(chain) = rest else { return false };
-    let parts: Vec<&str> = chain.split('.').collect();
-    if parts.len() < 2 {
+    let Some(parts) = owned_field_chain(source_files, fi, delegate_target) else { return false };
+    let Some((owner_fi, owner_si)) = index.resolve_type_in_file(source_files, fi, owner_name) else {
+        return false;
+    };
+    resolve_field_call_mutation(source_files, index, (owner_fi, owner_si), &parts).is_some()
+}
+
+/// Forwarding to a direct field whose declared type is defined outside the repo (std / third-party).
+///
+/// Such a method is an adapter that hides the external dependency behind the owner's API (Parnas), e.g.
+/// a Rust newtype `DirEntry { std: std::fs::DirEntry }` exposing `path()`; it is not an in-repo layer
+/// that merely re-exposes another in-repo abstraction (Ousterhout pass-through).
+fn is_foreign_field_adapter(
+    source_files: &[ExtractedFileData],
+    index: &SemanticIndex,
+    fi: usize,
+    owner_name: &str,
+    delegate_target: &str,
+) -> bool {
+    if owner_name.is_empty() {
+        return false;
+    }
+    let Some(parts) = owned_field_chain(source_files, fi, delegate_target) else { return false };
+    if parts.len() != 2 {
         return false;
     }
     let Some((owner_fi, owner_si)) = index.resolve_type_in_file(source_files, fi, owner_name) else {
         return false;
     };
-    resolve_field_call_mutation(source_files, index, (owner_fi, owner_si), &parts).is_some()
+    let field_ty = source_files[owner_fi].semantics.symbols[owner_si]
+        .field_types
+        .iter()
+        .find(|(k, _)| k == parts[0])
+        .map(|(_, ty)| ty.as_str());
+    matches!(field_ty, Some(ty) if !ty.is_empty() && index.resolve_type_in_file(source_files, owner_fi, ty).is_none())
 }
 
 /// Detect cross-module `field-leak` smells and confirm `pass-through-wrapper` smells across all files.
@@ -275,6 +307,7 @@ pub fn run_field_leak_and_wrapper_checks(
                 });
             if is_ctor_call
                 || is_owned_field_encapsulation(source_files, index, fi, &sym.owner, target)
+                || is_foreign_field_adapter(source_files, index, fi, &sym.owner, target)
             {
                 clear_pt.push((fi, si));
                 continue;
@@ -429,16 +462,16 @@ struct SemEdgeAccum<'a> {
 pub fn build_semantic_module_edges(
     source_files: &[ExtractedFileData],
     index: &SemanticIndex,
+    import_targets: &ImportTargets,
     go_same_pkg: Vec<(usize, usize, DependencyEvidence, String)>,
     report: &SemanticReport,
 ) -> Vec<DependencyEdge> {
     let mut pairs: BTreeMap<(&str, &str), SemEdgeAccum<'_>> = BTreeMap::new();
 
     for (src_fi, sf) in source_files.iter().enumerate() {
-        for imp in &sf.imports {
-            let Some(targets) = index.resolved_imports[src_fi].get(&imp.raw_target) else {
-                continue;
-            };
+        // Per-site targets: one `from pkg import a` line is evidence for `a` only, never for sibling
+        // submodules imported on other lines from the same `pkg`.
+        for (imp, targets) in sf.imports.iter().zip(&import_targets[src_fi]) {
             let intr = is_intrusive_raw_import(imp);
             for &tgt_fi in targets {
                 let tgt_sf = &source_files[tgt_fi];

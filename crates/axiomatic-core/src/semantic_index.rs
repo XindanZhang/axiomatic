@@ -7,7 +7,13 @@ use crate::extract_types::ExtractedFileData;
 use crate::semantic_types::SymbolDef;
 
 /// Resolved import edge map per file: `file_idx -> (raw_target -> target file indices)`.
+///
+/// Targets of every import sharing a `raw_target` are merged (e.g. all `from pkg import X` lines map to
+/// the union of their submodules), which suits symbol lookup. Use [`ImportTargets`] for per-site edges.
 pub type ResolvedImportMap = Vec<HashMap<String, Vec<usize>>>;
+
+/// Per-import resolution: `file_idx -> import_idx (same order as `imports`) -> target file indices`.
+pub type ImportTargets = Vec<Vec<Vec<usize>>>;
 
 type UniqueStatefulMap = HashMap<&'static str, HashMap<String, Option<(usize, usize)>>>;
 
