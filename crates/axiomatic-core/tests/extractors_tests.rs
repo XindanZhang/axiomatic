@@ -162,6 +162,44 @@ mod tests {
 }
 
 #[test]
+fn rust_items_inside_brace_macros_are_extracted() {
+    let code = r##"
+cfg_rt! {
+    pub use crate::runtime::task::{JoinHandle, Id};
+
+    pub(crate) fn spawn(x: bool) -> i32 {
+        if x { 1 } else { 0 }
+    }
+}
+
+macro_rules! cfg_rt {
+    ($($item:item)*) => { use crate::never_imported; $( $item )* };
+}
+
+pub struct S;
+impl S {
+    cfg_trace! {
+        pub fn traced(&self, a: bool, b: bool) -> bool { a && b }
+    }
+}
+
+#[cfg(test)]
+cfg_rt! {
+    use crate::test_only::helper;
+}
+"##;
+    let sf = extract_single_text("src/task/mod.rs", code, "task", "rust", false);
+    let targets: Vec<&str> = sf.imports.iter().map(|i| i.raw_target.as_str()).collect();
+    assert!(targets.contains(&"crate::runtime::task::JoinHandle"), "{targets:?}");
+    assert!(targets.contains(&"crate::runtime::task::Id"), "{targets:?}");
+    assert!(!targets.iter().any(|t| t.contains("never_imported")), "macro_rules bodies are templates");
+    assert!(!targets.iter().any(|t| t.contains("test_only")), "#[cfg(test)] macros stay excluded");
+    assert!(sf.semantics.symbols.iter().any(|s| s.name == "spawn"));
+    assert!(sf.semantics.symbols.iter().any(|s| s.name.ends_with("traced")));
+    assert_eq!(sf.cyclomatic_complexity, 3); // 1 + `if` + `&&`
+}
+
+#[test]
 fn go_grouped_params_dot_imports_and_module_resolution() {
     let dir = temp_dir("go-mod");
     write_f(&dir, "go.mod", "module example.com/svc\n\ngo 1.22\n");
